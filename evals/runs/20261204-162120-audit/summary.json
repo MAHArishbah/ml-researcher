@@ -1,0 +1,12 @@
+{
+  "params": {
+    "cmd": "audit",
+    "thread": "fisher curvature",
+    "workers": 4
+  },
+  "summary": {
+    "briefs": 1,
+    "mean_supported": 1.0,
+    "unsupported_claims": 0
+  }
+}

@@ -6,6 +6,10 @@ Storage: LangGraph's SqliteSaver keeps a full copy of the state at every step of
 That is safe here: the SQLite saver stores channel values inline in each checkpoint and the graph uses no
 DeltaChannel, so the latest row stands on its own. Lost: stepping back to older steps, which the app never does.
 
+Attached images: files in ~/.ml_researcher/uploads, referenced by path from the questions. forget() deletes a
+conversation's images unless another conversation shows the same file; sweep_uploads() (at app start, and in
+--compact) deletes day-old images no conversation uses (stopped / failed turns that were never resent).
+
 Search: a contentless SQLite FTS5 table (message_search) holds only the word index, never the text; search_rows
 maps each index row to its message. Snippets are cut from the conversation itself, for the hits only. A
 conversation is re-indexed when its latest checkpoint changes (search_meta). No model calls.
@@ -15,7 +19,9 @@ conversation is re-indexed when its latest checkpoint changes (search_meta). No 
 import argparse
 import re
 import sqlite3
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from langchain_core.messages import HumanMessage, RemoveMessage
 
@@ -59,15 +65,54 @@ def idle_threads(conn: sqlite3.Connection, graph, busy: set) -> list:
     return out
 
 
-def forget(conn: sqlite3.Connection, saver, thread_id: str) -> None:
-    """Delete a conversation everywhere it is kept: checkpoints, search index, star."""
+def _thread_ids(conn: sqlite3.Connection) -> list:
+    try:
+        return [t for (t,) in conn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()]
+    except sqlite3.OperationalError:            # no table before the first message
+        return []
+
+
+def image_paths(saver, thread_id: str) -> set:
+    """Paths of the images attached to this conversation's questions (HumanMessage additional_kwargs)."""
+    tup = saver.get_tuple({"configurable": {"thread_id": thread_id}})
+    messages = (tup.checkpoint.get("channel_values") or {}).get("messages", []) if tup else []
+    return {str(p) for m in messages if isinstance(m, HumanMessage)
+            for p in (getattr(m, "additional_kwargs", None) or {}).get("images", [])}
+
+
+def images_in_use(conn: sqlite3.Connection, saver, skip: str | None = None) -> set:
+    """Every image path any conversation (except `skip`) still shows. Identical images share one file, so a
+    file is only deleted when no conversation uses it."""
+    return set().union(*(image_paths(saver, t) for t in _thread_ids(conn) if t != skip))
+
+
+def sweep_uploads(conn: sqlite3.Connection, saver, min_age_s: int = 86400) -> int:
+    """Delete attached images no conversation uses: from a stopped or failed turn that was never resent, or a
+    removed unanswered question. Only files older than min_age_s, so an image waiting to be resent (Stop puts
+    it back for the next question) is left alone. Returns how many files were deleted."""
+    from .vision import all_uploads, delete_uploads
+    used = {str(Path(p).resolve()) for p in images_in_use(conn, saver)}
+    cutoff = time.time() - min_age_s
+    old = [p for p in all_uploads() if str(p.resolve()) not in used and p.stat().st_mtime < cutoff]
+    return delete_uploads(old)
+
+
+def forget(conn: sqlite3.Connection, saver, thread_id: str) -> int:
+    """Delete a conversation everywhere it is kept: checkpoints, search index, star, and its attached images
+    with their cached transcripts (images another conversation also shows are kept). Returns images deleted."""
+    from .vision import delete_uploads
     _setup(conn)
+    mine = image_paths(saver, thread_id)
     saver.delete_thread(thread_id)
     _unindex(conn, thread_id)
     conn.execute("DELETE FROM search_meta WHERE thread_id = ?", (thread_id,))
     conn.execute("CREATE TABLE IF NOT EXISTS starred (thread_id TEXT PRIMARY KEY)")
     conn.execute("DELETE FROM starred WHERE thread_id = ?", (thread_id,))
     conn.commit()
+    if not mine:
+        return 0
+    used = {str(Path(p).resolve()) for p in images_in_use(conn, saver, skip=thread_id)}
+    return delete_uploads(p for p in mine if str(Path(p).resolve()) not in used)
 
 
 # ---------- search ----------
@@ -199,6 +244,7 @@ def compact() -> None:
         for key in ("messages", "summary_upto", "history_summary", "brief"):
             assert after.get(key) == before[t].get(key), f"{t}: {key} changed; restore a backup"
     print(f"pruned {removed} checkpoint rows in {len(threads)} conversations; every conversation unchanged")
+    print(f"deleted {sweep_uploads(conn, graph.checkpointer, min_age_s=0)} attached images no conversation uses")
     try:
         conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
         conn.execute("VACUUM")                      # rewrites the file; needs nobody else using it

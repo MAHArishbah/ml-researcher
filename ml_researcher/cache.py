@@ -113,6 +113,7 @@ def drop(key: str) -> None:
         hit = _caches.pop(key, None)
     if hit:
         try:
+            ratelimit.wait()                         # a request like any other: counts against the shared pace
             _client.caches.delete(name=hit[0])
         except Exception:
             pass

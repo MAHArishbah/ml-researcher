@@ -8,8 +8,9 @@ _MATH = re.compile(
     r"|(?P<env>\\begin\{(?P<name>equation|align|gather|multline)\*?\}.*?\\end\{(?P=name)\*?\})"  # bare environment
     r"|\\\((?P<i1>[^\n]+?)\\\)"                         # \( inline \)
     # $inline$ (pandoc rules): opening $ followed by non-space, closing $ preceded by
-    # non-space and not followed by a digit -> "$5 and $10" stays text
-    r"|(?<![\\$\w])\$(?=[^\s$])(?P<i2>(?:\\.|[^$\\\n])+?)(?<=[^\s\\])\$(?!\d)",
+    # non-space and not followed by a digit -> "$5 and $10" stays text. It may wrap onto the next line, but
+    # never across a blank line (a new paragraph).
+    r"|(?<![\\$\w])\$(?=[^\s$])(?P<i2>(?:\\.|[^$\\\n]|\n(?![ \t]*\n))+?)(?<=[^\s\\])\$(?!\d)",
     re.S)
 
 
@@ -18,7 +19,8 @@ def _display(body: str) -> str:
 
 
 def _inline(body: str) -> str:
-    body = body.strip().replace(r"\|", r"\Vert ").replace("|", r"\vert ")  # "|" would split table cells
+    body = re.sub(r"\s*\n\s*", " ", body.strip())                       # a wrapped $..$ becomes one line
+    body = body.replace(r"\|", r"\Vert ").replace("|", r"\vert ")        # "|" would split table cells
     return f"${body}$"
 
 

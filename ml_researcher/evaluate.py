@@ -238,30 +238,76 @@ def _print_table(title: str, summary: dict, modes: list):
             print(f"{key:<14}" + "".join(f"{'-' if v is None else f'{v:.3f}':>13}" for v in vals))
 
 
+MODES = {   # mode -> (hybrid, rerank, multi-query rewrites)
+    "vector": (False, False, 0), "hybrid": (True, False, 0), "rerank": (True, True, 0),
+    "multi": (True, False, 2), "multi-rerank": (True, True, 2)}
+
+
+def _use_index(name: str):
+    """--index: main (the app's notes index) or a pilot index (see `pilot`)."""
+    if name != "main":
+        store_chroma.NOTES = store_chroma.notes_index(f"notes_{name}", contextual=name.endswith("ctx"))
+        if store_chroma.NOTES.count() == 0:
+            raise SystemExit(f"index notes_{name} is empty: run `python -m ml_researcher.evaluate pilot` first")
+    print(f"index: {store_chroma.NOTES.name} ({store_chroma.NOTES.count():,} chunks)")
+
+
+def _rerank_failures() -> int:
+    return _rerank_counter["n"]
+
+
+_rerank_counter = {"n": 0}
+_rerank_real = rerank.rerank
+
+
+def _counting_rerank(*a, **k):
+    out = _rerank_real(*a, **k)
+    if out is None:                                   # a silent fallback to fused order would skew the scores
+        _rerank_counter["n"] += 1
+    return out
+
+
 def retrieval(args):
+    from . import expand
     golden = load_golden(args.golden)[: args.limit]
+    _use_index(args.index)
     modes = args.modes.split(",")
-    if "rerank" in modes and not rerank.available():
-        print("COHERE_API_KEY not set: skipping the rerank mode")
-        modes.remove("rerank")
+    unknown = [m for m in modes if m not in MODES]
+    if unknown:
+        raise SystemExit(f"unknown mode(s) {unknown}; use: {', '.join(MODES)}")
+    if any(MODES[m][1] for m in modes) and not rerank.available():
+        print("COHERE_API_KEY not set: skipping the rerank modes")
+        modes = [m for m in modes if not MODES[m][1]]
+    rerank.rerank = _counting_rerank
     run = _run_dir("retrieval")
     per_query, summary = [], {}
     kmax = max(KS)
     for mode in modes:
-        store_chroma.HYBRID = mode in ("hybrid", "rerank")   # search() reads these module flags per call
-        store_chroma.RERANK = mode == "rerank"
+        hybrid, use_rerank, n_alt = MODES[mode]
+        store_chroma.HYBRID, store_chroma.RERANK = hybrid, use_rerank   # search() reads these per call
         if store_chroma.HYBRID:
             store_chroma._keyword_index()                 # build BM25 once up front, not inside the threads
+        failures_before = _rerank_failures()
+        # Cohere throttles parallel calls (and a failed rerank silently keeps the fused order): rerank modes
+        # run one query at a time.
+        workers = 1 if use_rerank else args.workers
+
+        def run_one(it, n_alt=n_alt):
+            alts = expand.rewrites(it["question"], n_alt) if n_alt else ()
+            return store_chroma.search(it["question"], top_k=kmax, alternates=alts)
         t0 = time.monotonic()
-        with ThreadPoolExecutor(args.workers) as ex:
-            ranked = list(tqdm(ex.map(lambda it: store_chroma.search(it["question"], top_k=kmax), golden),
-                               total=len(golden), desc=f"retrieval ({mode})", dynamic_ncols=True))
+        with ThreadPoolExecutor(workers) as ex:
+            ranked = list(tqdm(ex.map(run_one, golden), total=len(golden), desc=f"retrieval ({mode})",
+                               dynamic_ncols=True))
         secs = time.monotonic() - t0
+        if (failed := _rerank_failures() - failures_before):
+            print(f"WARNING: {failed} rerank call(s) failed in mode {mode}; those queries used the fused order")
         scores = [_judge_results(it, res) for it, res in zip(golden, ranked, strict=True)]
         for it, res, sc in zip(golden, ranked, scores, strict=True):
             per_query.append({"qid": it["qid"], "type": it["type"], "mode": mode, "question": it["question"],
                               "retrieved": [f"{r['name']}#{r['id'].split(':')[1]}" for r in res], **sc})
-        summary[mode] = {"seconds_per_query": round(secs / max(len(golden), 1), 3)}
+        summary[mode] = {"seconds_per_query": round(secs / max(len(golden), 1), 3), "index": store_chroma.NOTES.name,
+                         "rerank_failures": _rerank_failures() - failures_before}
         for level in ("chunk", "file"):
             summary[mode][level] = {
                 g: _mean([sc[level] for it, sc in zip(golden, scores, strict=True) if g in ("all", it["type"])])
@@ -282,8 +328,11 @@ def retrieval(args):
 ANSWER_PROMPT = prompt("EVAL_ANSWER")
 
 
+NEIGHBORS = {"n": 0}             # --neighbors: the best n hits come with the chunks around them
+
+
 def _answer(item: dict, top_k: int) -> dict:
-    hits = store_chroma.search(item["question"], top_k=top_k)
+    hits = store_chroma.search(item["question"], top_k=top_k, neighbors=NEIGHBORS["n"])
     contexts = [h["text"] for h in hits]                  # exactly what the agent's notes tool sees
     notes = "\n\n".join(f"[{n}] ({h['name']})\n{h['text']}" for n, h in enumerate(hits, 1))
     reply = ANSWERER.invoke([SystemMessage(ANSWER_PROMPT),
@@ -362,6 +411,7 @@ def _evaluate_one(item: dict, top_k: int, judge) -> dict:
 
 def generation(args):
     golden = load_golden(args.golden)[: args.limit]
+    NEIGHBORS["n"] = args.neighbors
     judge = _deepeval_judge()
     run = Path(args.resume) if args.resume else _run_dir("generation")
     partial = run / "per_query.jsonl"
@@ -401,6 +451,142 @@ def generation(args):
     _save(run, rows, summary, vars(args))
 
 
+# ---------------------------------------------------------------- pilot indexes (context headers A/B)
+
+def _gold_paths(golden: list) -> list:
+    paths = {e["path"] for it in golden for e in it["evidence"]}
+    return sorted(p for p in paths if Path(p).exists())
+
+
+def pilot(args):
+    """Two small indexes over the SAME files (every file a golden question comes from), differing only in how
+    chunks are embedded, so the retrieval eval compares like with like:
+      notes_pilot_base  vectors copied from the main index (no API calls)
+      notes_pilot_ctx   chunks re-embedded with context headers (1 summary call per file + 1 call per chunk)
+    Resumable: files already in notes_pilot_ctx are skipped, so an interrupted run picks up where it stopped."""
+    golden = load_golden(args.golden)
+    paths = _gold_paths(golden)
+    main_idx = store_chroma.notes_index("notes", contextual=False)
+    base = store_chroma.notes_index("notes_pilot_base", contextual=False)
+    ctx = store_chroma.notes_index("notes_pilot_ctx", contextual=True)
+
+    have_base = set(base.indexed_files())
+    for p in paths:                                   # copy, page by page (big books have >1000 chunks)
+        if p in have_base:
+            continue
+        got = main_idx.collection().get(where={"path": p}, include=["embeddings", "documents", "metadatas"])
+        for s in range(0, len(got["ids"]), 1000):
+            base.collection().upsert(ids=got["ids"][s:s + 1000], embeddings=got["embeddings"][s:s + 1000],
+                                     documents=got["documents"][s:s + 1000],
+                                     metadatas=got["metadatas"][s:s + 1000])
+    base_counts = {}
+    for m in base.get_all(["metadatas"])["metadatas"]:
+        base_counts[m["path"]] = base_counts.get(m["path"], 0) + 1
+    print(f"{base.name}: {base.count():,} chunks from {len(base_counts)} files (copied, no API calls)")
+
+    done = set(ctx.indexed_files())
+    todo = [p for p in paths if p not in done]
+    n_chunks = sum(base_counts.get(p, 0) for p in todo)
+    print(f"{ctx.name}: {len(done)} files done, {len(todo)} to go: about {len(todo) + n_chunks:,} requests "
+          f"(~{(len(todo) + n_chunks) / max(config.BATCH_RPS, 0.01) / 60:.0f} min at {config.BATCH_RPS}/s)")
+    if args.dry_run:
+        return
+    from . import context
+    for p in tqdm(todo, desc="pilot ctx index", dynamic_ncols=True):
+        mtime = Path(p).stat().st_mtime
+        context.FAILURES.clear()
+        n = ctx.upsert_file(Path(p), mtime)
+        if context.FAILURES:                          # embedded without its summary: not a fair comparison
+            ctx.delete_paths([p])                     # so it is redone on the next run
+            name, err = context.FAILURES[0]
+            raise SystemExit(f"\nSTOPPED: the summary for {name} failed ({err[:200]}). Nothing is lost: "
+                             "finished files are kept; run `evaluate pilot` again later to resume.")
+        if n != base_counts.get(p, n):
+            print(f"\nWARNING: {Path(p).name}: {n} chunks now vs {base_counts[p]} in the main index (file changed "
+                  "since it was indexed?); its questions can't be compared fairly")
+    print(f"{ctx.name}: {ctx.count():,} chunks")
+
+
+# ---------------------------------------------------------------- router regression set
+
+ROUTER_SET = EVAL_DIR / "router.jsonl"
+
+
+def router_eval(args):
+    """Labelled messages (evals/router.jsonl: history, message, expected route) through the real router.
+    One fast model call per item, paced. Prints accuracy, a confusion table and every miss."""
+    from langchain_core.messages import AIMessage
+
+    from . import graph
+    graph._notice = lambda message: None              # no stream writer outside a graph run
+    items = [json.loads(line) for line in Path(args.set).read_text().splitlines() if line.strip()][: args.limit]
+    print(f"{len(items)} router items: {len(items)} fast model calls at {config.BATCH_RPS}/s")
+
+    def route(it):
+        hist = [HumanMessage(t) if r == "user" else AIMessage(t) for r, t in it["history"]]
+        brief = next((t for r, t in reversed(it["history"]) if r == "assistant"), None)
+        state = {"messages": [*hist, HumanMessage(it["message"])], "topic": "natural gradient" if hist else "",
+                 "brief": brief}
+        return graph.router(state)["route"]
+    with ThreadPoolExecutor(args.workers) as ex:
+        got = list(tqdm(ex.map(route, items), total=len(items), desc="router", dynamic_ncols=True))
+    rows = [{**it, "got": g, "ok": g == it["expected"]} for it, g in zip(items, got, strict=True)]
+    routes = sorted({r["expected"] for r in rows} | {r["got"] for r in rows})
+    print(f"\naccuracy {sum(r['ok'] for r in rows) / len(rows):.0%} ({sum(r['ok'] for r in rows)}/{len(rows)})")
+    print("expected \\ got  " + "".join(f"{x:>10}" for x in routes))
+    for e in routes:
+        print(f"{e:<15}" + "".join(f"{sum(r['expected'] == e and r['got'] == x for r in rows):>10}" for x in routes))
+    for r in rows:
+        if not r["ok"]:
+            print(f"  MISS {r['id']}: expected {r['expected']}, got {r['got']}: {r['message']!r}")
+    summary = {"accuracy": round(sum(r["ok"] for r in rows) / len(rows), 3),
+               "per_route": {e: round(sum(r["ok"] for r in rows if r["expected"] == e)
+                                      / max(1, sum(r["expected"] == e for r in rows)), 3) for e in routes}}
+    _save(_run_dir("router"), rows, summary, vars(args))
+    if summary["accuracy"] < args.min_accuracy:
+        raise SystemExit(f"router accuracy {summary['accuracy']:.0%} is below --min-accuracy {args.min_accuracy:.0%}")
+
+
+# ---------------------------------------------------------------- brief audit
+
+def audit_eval(args):
+    """Audit the latest brief of every saved conversation (or --thread): one judge call each, paced."""
+    import sqlite3
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from . import audit
+    from .config import CHECKPOINT_DB
+    from .graph import build_graph
+    conn = sqlite3.connect(str(CHECKPOINT_DB), check_same_thread=False)
+    graph = build_graph(SqliteSaver(conn))
+    threads = [args.thread] if args.thread else \
+        [t for (t,) in conn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()]
+    todo = []
+    for t in threads:
+        values = graph.get_state({"configurable": {"thread_id": t}}).values
+        if values.get("brief") and audit.findings_of(values).strip():
+            todo.append((t, values))
+    print(f"{len(todo)} briefs to audit: {len(todo)} judge calls at {config.BATCH_RPS}/s")
+    rows = []
+    for t, values in tqdm(todo, desc="audit", dynamic_ncols=True):
+        try:
+            res = audit.audit_brief(values["brief"], audit.findings_of(values))
+        except Exception as e:
+            print(f"  {t}: audit failed: {type(e).__name__}: {str(e)[:200]}")
+            continue
+        rows.append({"thread_id": t, "topic": values.get("topic"), **res})
+        print(f"  {t}: {res['supported']}/{res['supported'] + res['unsupported']} claims supported")
+        for c in res["claims"]:
+            if c["verdict"] == "unsupported":
+                print(f"     UNSUPPORTED [{c['source']}] {c['claim']} -- {c['evidence']}")
+    scored = [r["score"] for r in rows if r["score"] is not None]
+    summary = {"briefs": len(rows), "mean_supported": round(sum(scored) / len(scored), 3) if scored else None,
+               "unsupported_claims": sum(r["unsupported"] for r in rows)}
+    print(f"\n{summary}")
+    _save(_run_dir("audit"), rows, summary, vars(args))
+
+
 # ---------------------------------------------------------------- helpers + CLI
 
 def _run_dir(kind: str) -> Path:
@@ -431,17 +617,32 @@ def main():
         p = sub.add_parser(name, help=helptext)
         p.add_argument("--golden", default=str(GOLDEN))
         p.add_argument("--limit", type=int, default=None, help="only the first N questions")
+    pl = sub.add_parser("pilot", help="build the two pilot indexes for the context-headers A/B test")
+    pl.add_argument("--golden", default=str(GOLDEN))
+    pl.add_argument("--dry-run", action="store_true", help="only print how many requests it would make")
+    ro = sub.add_parser("router", help="router regression set (evals/router.jsonl)")
+    ro.add_argument("--set", default=str(ROUTER_SET))
+    ro.add_argument("--limit", type=int, default=None)
+    ro.add_argument("--min-accuracy", type=float, default=0.0, help="exit with an error below this (e.g. 0.95)")
+    au = sub.add_parser("audit", help="check saved briefs' claims against their findings")
+    au.add_argument("--thread", default=None, help="only this conversation")
     for p in sub.choices.values():
         p.add_argument("--workers", type=int, default=WORKERS, help="parallel LLM / search calls")
     sub.choices["retrieval"].add_argument("--modes", default="rerank,hybrid,vector",
-                                          help="comma list of: rerank (hybrid + Cohere), hybrid, vector")
+                                          help="comma list of: " + ", ".join(MODES)
+                                               + " (multi = 2 extra rewordings per question)")
+    sub.choices["retrieval"].add_argument("--index", default="main",
+                                          help="main, pilot_base or pilot_ctx (see the pilot command)")
     sub.choices["generation"].add_argument("--top-k", type=int, default=5, help="passages given to the answerer")
+    sub.choices["generation"].add_argument("--neighbors", type=int, default=0,
+                                           help="the best N passages also get the chunk before and after them")
     sub.choices["generation"].add_argument("--resume", default=None,
                                            help="run folder of an interrupted generation run: skip finished questions")
     args = ap.parse_args()
     setup_logging(app="evaluate")
     ratelimit.batch_mode()                       # long jobs: steady, low request rate
-    {"build": build, "retrieval": retrieval, "generation": generation}[args.cmd](args)
+    {"build": build, "retrieval": retrieval, "generation": generation, "pilot": pilot, "router": router_eval,
+     "audit": audit_eval}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,9 @@ Choose answer for follow-ups about a study brief already in the conversation
 (explain a section, compare papers, make a quiz, suggest a study order) and for small talk.
 Choose research whenever the user points to their notes, their code or a source that isn't quoted in the
 conversation ("it's in my notes", "check my GLM notes", "how did I implement this"): only research can search them.
+Choose export when the user wants a reply, the brief or the conversation as a file: "give me a PDF", "export
+this", "can I download this", "save it as a document". Careful: in ML, "pdf" usually means a probability density
+function ("derive the pdf of a Gaussian", "what is the pdf of X") — that is a question, not export.
 Current research topic: {topic}
 
 === PLANNER ===
@@ -198,6 +201,50 @@ Surrounding text for context:
 === VISION_OCR ===
 > vision.caption (ingest): transcribes a scanned page.
 This is a scanned page. Transcribe all text exactly, keeping paragraphs and lists. Write equations as LaTeX. Briefly describe any figures in [brackets] where they appear.
+
+=== DOC_CONTEXT ===
+> context.doc_summary (ingest, CONTEXT_HEADERS=true): one summary per document, embedded with each of its chunks.
+> {file} = file name, {excerpt} = its opening and samples from the rest.
+Write 1-2 sentences that say what this document is (book, lecture notes, paper, slides, personal notes, ...) and the main topics it covers, naming the key methods and terms. This summary is attached to every passage of the document to make it findable by search, so be specific and do not describe formatting.
+
+File: {file}
+<document_excerpt>
+{excerpt}
+</document_excerpt>
+
+=== AUDIT ===
+> audit.audit_brief: checks a finished study brief against the findings it was written from.
+You check a study brief written by an ML research assistant against the research findings it was based on.
+List the brief's factual claims that are SPECIFIC TO A SOURCE: what a named paper, repo, video, note file or code file says, shows, proposes, reports or contains; numbers, results, dates, authors, links. Skip standard textbook knowledge (definitions, well-known derivations), opinions and study advice: those may come from the model itself.
+For each source-specific claim give a verdict:
+- supported: the findings say this (quote the shortest supporting phrase).
+- unsupported: the findings don't say it, or say something different (explain in one short sentence).
+Check at most 25 claims, the most important first. Judge only against the findings; don't use your own knowledge of the papers.
+
+=== STUDY_ANSWER ===
+> study.model_answer: the reference answer to a Self-test question, written from the brief it came from.
+Answer this self-test question from a study brief, as a model answer a student can check themselves against. Base it on the brief; add standard ML background only where the brief is silent. Be complete but compact: the key points, any formula in LaTeX ($...$, $$...$$), at most about 200 words.
+
+=== STUDY_CHECK ===
+> study.check_answer: grades a student's answer against the reference answer.
+You grade a student's answer to a machine-learning self-test question against a reference answer. Judge the substance, not the wording; an answer can be correct with different notation or examples. Suggest a spaced-repetition grade: again (wrong or mostly missing), hard (partly right, important gaps), good (right with minor gaps), easy (complete and precise).
+
+=== QUERY_REWRITE ===
+> expand.rewrites (MULTI_QUERY>0): other ways to phrase a notes search. {n} = how many, {query} = the search.
+Rewrite this search over a student's machine-learning notes in {n} different ways, so that together they find passages the original wording would miss: use synonyms and the full names of acronyms, the standard textbook terminology, and the words a derivation or definition of the answer would contain. Keep every rewrite short (under 20 words) and about exactly the same thing.
+
+Search: {query}
+
+=== VISION_QUESTION ===
+> vision.describe_image (chat): reads an image the user attached to a question. Written once per image and cached,
+> so it must not depend on the question: any later question about the same image reuses it.
+The user attached this image to a question for a machine-learning study assistant that can only read text. Write a complete transcript and description of the image, so the assistant can answer any question about it without seeing it:
+- Copy all visible text exactly, keeping lines and lists.
+- Write every equation in LaTeX ($...$ inline, $$...$$ for display).
+- For diagrams, charts and figures: say what they show, the labels, axes and key values, and how the parts connect.
+- For handwriting or a photo of a screen, page or whiteboard, transcribe it as faithfully as you can and mark unreadable parts as [unclear].
+- Leave nothing out: small labels, legends, footnotes and annotations matter.
+Do not explain or answer anything. Only transcribe and describe the image.
 
 === EVAL_RULES ===
 > evaluate: shared rules for golden-set questions, inserted into EVAL_SINGLE and EVAL_MULTI as {rules}.

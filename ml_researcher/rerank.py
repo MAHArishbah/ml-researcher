@@ -3,7 +3,7 @@ import logging
 import threading
 import time
 
-from .config import COHERE_API_KEY, RERANK_MODEL
+from .config import COHERE_API_KEY, COHERE_RPM, RERANK_MODEL
 
 log = logging.getLogger("ml_researcher.rerank")
 _client, _lock = None, threading.Lock()
@@ -32,10 +32,28 @@ def _is_retryable(e: Exception) -> bool:
     return code == 429 or (code is not None and code >= 500) or code is None   # None = network/timeout
 
 
+_next_slot, _pace_lock = 0.0, threading.Lock()
+
+
+def _pace() -> None:
+    """Space Cohere calls COHERE_RPM per minute apart (a Trial key allows 10/min; past that calls fail with 429
+    and search silently falls back to the fused order)."""
+    global _next_slot
+    if COHERE_RPM <= 0:
+        return
+    with _pace_lock:
+        now = time.monotonic()
+        start = max(now, _next_slot)
+        _next_slot = start + 60 / COHERE_RPM
+    if start > now:
+        time.sleep(start - now)
+
+
 def rerank(query: str, docs: list, top_n: int) -> list | None:
     """[(index into docs, relevance score)] best first, or None if reranking failed (caller keeps its order)."""
     last_err = None
     for attempt in range(RETRIES):
+        _pace()                                     # every attempt, retries included
         try:
             res = _cohere().rerank(model=RERANK_MODEL, query=query, documents=docs, top_n=top_n)
             return [(r.index, round(r.relevance_score, 4)) for r in res.results]

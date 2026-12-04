@@ -3,8 +3,8 @@ import requests
 from googleapiclient.discovery import build
 import html
 
-from . import codeindex, vectordb
-from .config import GITHUB_TOKEN,YOUTUBE_API_KEY
+from . import codeindex, expand, vectordb
+from .config import GITHUB_TOKEN, MULTI_QUERY, NEIGHBOR_HITS, VECTOR_BACKEND, YOUTUBE_API_KEY
 
 def arxiv_search(query:str,max_results: int =5) ->dict:
     """Search arXiv for research papers.
@@ -38,7 +38,10 @@ def search_local_notes(query: str, top_k: int = 5, file_type: str = "") -> dict:
         if vectordb.count() == 0:
             return {"status": "error",
                     "message": "Notes index is empty. Run: python -m ml_researcher.ingest <folder>"}
-        return {"status": "ok", "hits": vectordb.search(query, min(top_k, 10), file_type)}
+        extra = {}
+        if VECTOR_BACKEND != "rag_engine":            # multi-query + wider passages: local Chroma index only
+            extra = {"alternates": expand.rewrites(query, MULTI_QUERY), "neighbors": NEIGHBOR_HITS}
+        return {"status": "ok", "hits": vectordb.search(query, min(top_k, 10), file_type, **extra)}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 

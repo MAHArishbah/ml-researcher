@@ -1,0 +1,189 @@
+"""Replies as PDF: markdown -> pandoc -> XeLaTeX, so equations are typeset by real LaTeX.
+
+Needs (once, in WSL):
+    sudo apt install pandoc texlive-xetex texlive-latex-extra texlive-fonts-recommended lmodern
+
+The reply goes through render.to_streamlit_md first (\\( \\) and \\[ \\] become $ / $$, a currency $ stays
+literal), the same text the chat renders. Safety: raw LaTeX in the reply is NOT passed through (markdown
+without raw_tex), pandoc runs with --sandbox (it reads no files and fetches no URLs beyond its own arguments;
+remote images become their alt text), and XeLaTeX runs without shell-escape.
+If the LaTeX doesn't compile (a model wrote math LaTeX can't parse), it is built again with math left as plain
+text; if that fails too, the "PDF" is a one-page note saying why. Clicking download never errors.
+
+    python -m ml_researcher.export          # self-test: writes export_test.pdf
+"""
+import functools
+import logging
+import re
+import shutil
+import subprocess
+import tempfile
+from datetime import date
+from pathlib import Path
+
+from .render import to_streamlit_md
+
+log = logging.getLogger("ml_researcher.export")
+
+PANDOC = shutil.which("pandoc")
+ENGINE = next((e for e in ("xelatex", "lualatex") if shutil.which(e)), None)
+AVAILABLE = bool(PANDOC and ENGINE)
+INSTALL = "sudo apt install pandoc texlive-xetex texlive-latex-extra texlive-fonts-recommended lmodern"
+TIMEOUT = 120                      # s per pandoc run (the first XeLaTeX run builds its font cache: slow)
+
+# long code lines wrap instead of running off the page
+HEADER = r"""
+\usepackage{fvextra}
+\DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,breakanywhere,commandchars=\\\{\}}
+"""
+
+
+def _font(*names: str) -> str | None:
+    """First of these fonts that is installed (fc-list), so a machine without it still gets a PDF."""
+    if not shutil.which("fc-list"):
+        return None
+    try:
+        have = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return next((n for n in names if n in have), None)
+
+
+@functools.cache
+def _font_vars() -> list:
+    out = []
+    for var, names in (("mainfont", ("DejaVu Serif", "Noto Serif")), ("sansfont", ("DejaVu Sans", "Noto Sans")),
+                       ("monofont", ("DejaVu Sans Mono", "Noto Mono"))):
+        if name := _font(*names):
+            out += ["-V", f"{var}={name}"]
+    return out
+
+
+def _pandoc(md: str, title: str, out: Path, tmp: Path, math: bool) -> tuple[bool, str]:
+    header = tmp / "header.tex"
+    header.write_text(HEADER)
+    reader = "markdown-raw_tex-raw_attribute" + ("" if math else "-tex_math_dollars")
+    cmd = [PANDOC, "-f", reader, "-o", str(out), f"--pdf-engine={ENGINE}", "--sandbox",
+           "-H", str(header), "-M", f"title={title}", "-M", f"date={date.today():%d %B %Y}",
+           "-V", "geometry:margin=2cm", "-V", "fontsize=11pt", "-V", "colorlinks=true",
+           "-V", "linkcolor=blue", "-V", "urlcolor=blue", *_font_vars()]
+    try:
+        r = subprocess.run(cmd, input=md, capture_output=True, text=True, timeout=TIMEOUT, cwd=tmp)
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {TIMEOUT} s"
+    ok = r.returncode == 0 and out.exists() and out.stat().st_size > 0
+    return ok, r.stderr[-1500:]
+
+
+@functools.lru_cache(maxsize=32)
+def to_pdf(markdown: str, title: str = "ML Researcher") -> bytes:
+    """PDF bytes for one reply. Never raises: see the module docstring for the fallbacks."""
+    if not AVAILABLE:
+        return _note_pdf(f"PDF export needs pandoc and XeLaTeX. Install them in WSL with: {INSTALL}")
+    md = to_streamlit_md(markdown)
+    with tempfile.TemporaryDirectory(prefix="mlr-pdf-") as d:
+        tmp = Path(d)
+        out = tmp / "reply.pdf"
+        ok, err = _pandoc(md, title, out, tmp, math=True)
+        if not ok:
+            log.warning("pdf export failed, retrying without math: %s", err[-300:], extra={"json_fields": {
+                "event": "pdf_export_error", "stage": "math", "error": err[-1000:]}})
+            ok, err = _pandoc(md, title, out, tmp, math=False)
+        if ok:
+            return out.read_bytes()
+    log.error("pdf export failed: %s", err[-300:], extra={"json_fields": {
+        "event": "pdf_export_error", "stage": "plain", "error": err[-1000:]}})
+    return _note_pdf("Sorry, this reply could not be turned into a PDF. Use Copy for the text; "
+                     "the app log has the error (event pdf_export_error).")
+
+
+def _note_pdf(text: str) -> bytes:
+    """A minimal one-page PDF showing `text` (no dependencies), so a failed export still downloads a readable
+    file instead of a broken one."""
+    lines = []
+    for para in text.split("\n"):
+        while len(para) > 90:
+            cut = para.rfind(" ", 0, 90)
+            cut = cut if cut > 0 else 90
+            lines.append(para[:cut])
+            para = para[cut:].lstrip()
+        lines.append(para)
+    esc = [re.sub(r"([\\()])", r"\\\1", ln.encode("latin-1", "replace").decode("latin-1")) for ln in lines]
+    stream = "BT /F1 11 Tf 56 780 Td 14 TL " + " ".join(f"({ln}) '" for ln in esc) + " ET"
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R "
+            "/Resources << /Font << /F1 5 0 R >> >> >>",
+            f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    pdf, offsets = "%PDF-1.4\n", []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(pdf.encode("latin-1")))
+        pdf += f"{i} 0 obj\n{body}\nendobj\n"
+    xref = len(pdf.encode("latin-1"))
+    pdf += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n" + "".join(f"{o:010d} 00000 n \n" for o in offsets)
+    pdf += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    return pdf.encode("latin-1")
+
+
+def _safe(thread: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", thread).strip("-") or "conversation"
+
+
+def file_name(thread: str, n: int | None = None) -> str:
+    """Safe download name: <conversation>-reply-<n>.pdf, or <conversation>.pdf for the whole conversation."""
+    return f"{_safe(thread)}-reply-{n}.pdf" if n is not None else f"{_safe(thread)}.pdf"
+
+
+def conversation_markdown(messages: list) -> str:
+    """A whole conversation as one markdown document: each question (typed text; attached images are noted, with
+    what the model read from them) and each reply under its own heading. Headings inside replies are pushed down
+    two levels so they sit under the reply's heading."""
+    from langchain_core.messages import HumanMessage
+
+    from .llm import text_of
+    parts, q, r = [], 0, 0
+    for m in messages:
+        text = text_of(m)
+        if isinstance(m, HumanMessage):
+            q += 1
+            extra = getattr(m, "additional_kwargs", None) or {}
+            typed = extra.get("typed")
+            body = text if typed is None else typed
+            if extra.get("images"):
+                n = len(extra["images"])
+                body += (f"\n\n*({n} image{'s' if n > 1 else ''} attached; what the model read from "
+                         f"{'them' if n > 1 else 'it'}:)*\n\n" + text[len(typed or ""):].strip())
+            parts.append(f"# Question {q}\n\n{body}")
+        else:
+            r += 1
+            body = re.sub(r"^(#{1,4}) ", lambda h: "#" * min(len(h[1]) + 2, 6) + " ", text, flags=re.M)
+            parts.append(f"# Reply {r}\n\n{body}")
+    return "\n\n".join(parts)
+
+
+SAMPLE = r"""## Fisher information
+
+The Fisher information is $F(\theta) = \mathbb{E}\left[\nabla_\theta \log p(x\mid\theta)\,
+\nabla_\theta \log p(x\mid\theta)^\top\right]$, and with \(\theta \in \mathbb{R}^d\):
+
+\[ \tilde\nabla L = F^{-1} \nabla L \]
+
+| Method | Cost | Note |
+|---|---|---|
+| SGD | $O(d)$ | costs \$0 |
+| Natural gradient | $O(d^3)$ | uses $F^{-1}$ |
+
+```python
+def natural_gradient(grad, fisher, damping=1e-3):  # a deliberately long line to check that code wraps instead of running off the page
+    return np.linalg.solve(fisher + damping * np.eye(len(grad)), grad)
+```
+
+Greek in prose: θ, λ, ∇ — and a link: [Amari 1998](https://doi.org/10.1162/089976698300017746).
+"""
+
+if __name__ == "__main__":
+    print("pandoc:", PANDOC, "| engine:", ENGINE, "| fonts:", _font_vars())
+    data = to_pdf(SAMPLE, "Export self-test")
+    Path("export_test.pdf").write_bytes(data)
+    print(f"export_test.pdf: {len(data):,} bytes ({'typeset' if len(data) > 5000 else 'fallback note'})")

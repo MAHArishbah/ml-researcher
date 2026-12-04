@@ -1,7 +1,7 @@
 """Streamlit UI for the research agent:  streamlit run ui.py
 
-Two pages in the sidebar: Researcher (the chat, app_pages/researcher.py) and Dashboard (the local log
-dashboard, app_pages/dashboard.py).
+Three pages in the sidebar: Researcher (the chat, app_pages/researcher.py), Review (spaced repetition of the
+briefs' Self-test questions, app_pages/review.py) and Dashboard (the local log dashboard, app_pages/dashboard.py).
 """
 import streamlit as st
 
@@ -16,5 +16,6 @@ st.html("""<style>
 
 st.navigation([
     st.Page("app_pages/researcher.py", title="Researcher", icon="🔬", default=True),
+    st.Page("app_pages/review.py", title="Review", icon="🔁"),
     st.Page("app_pages/dashboard.py", title="Dashboard", icon="📈"),
 ]).run()

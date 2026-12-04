@@ -39,14 +39,29 @@ def _ms(seconds: Optional[float]) -> Optional[int]:
     return None if seconds is None else round(seconds * 1000)
 
 
+def sources_found(result: dict) -> dict:
+    """What a finished researcher / follow-up found: links its tools returned and the user's own files it read."""
+    links = list(dict.fromkeys(u for u in result.get("allowed_urls") or [] if isinstance(u, str)))
+    files = list(dict.fromkeys(
+        f"{h.get('rel_path') or h.get('name')} :: {h['symbol']}" if h.get("symbol") else h.get("name", "")
+        for h in result.get("source_hits") or [] if isinstance(h, dict)))
+    return {"links": links, "files": [f for f in files if f]} if links or files else {}
+
+
 def run_turn(graph, thread_id: str, prompt: str,
              on_step: Optional[Callable[[str, str], None]] = None,
              on_token: Optional[Callable[[str], None]] = None,
              should_stop: Optional[Callable[[], bool]] = None,
-             on_notice: Optional[Callable[[str], None]] = None) -> str:
+             on_notice: Optional[Callable[[str], None]] = None,
+             images: Optional[list] = None,
+             on_sources: Optional[Callable[[str, dict], None]] = None) -> str:
     """Stream one turn. on_step(node, status) after each node; on_token(text_so_far) per reply chunk.
     should_stop() is polled on every stream event; True aborts the turn with TurnCancelled.
     on_notice(message) receives status messages from inside the graph (e.g. "Google is busy, retrying in 30 s").
+    on_sources(node, {"links": [...], "files": [...]}) as each researcher finishes: the links and own files it found.
+    images: paths of images attached to the question (vision.save_upload). The graph is text-only, so each is
+    turned into a transcript by the vision model and appended to the question; the message keeps the paths and
+    the typed text in additional_kwargs ("images", "typed") so the UI can show them.
     Returns the final reply text; re-raises any error after logging it."""
     ids = {"request_id": uuid.uuid4().hex[:12], "thread_id": thread_id}
     cfg = {"configurable": ids}                      # request_id also reaches the per-tool-call log lines
@@ -56,9 +71,27 @@ def run_turn(graph, thread_id: str, prompt: str,
     reply_tokens, usage = 0, {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0,
                                 "reasoning_tokens": 0}
     status, error_code, error = "ok", None, None
+    images, typed = [str(p) for p in images or []], prompt
     try:
+        if images:
+            from .vision import describe_image
+            if on_notice:
+                on_notice("Reading the attached image…")
+            parts = []
+            for i, path in enumerate(images, 1):
+                started_at = time.monotonic()
+                parts.append(f"\n\n<attached_image n={i}>\n{describe_image(path)}\n</attached_image>")
+                log.info("step vision ok", extra={"json_fields": {
+                    **ids, "event": "step", "node": "vision", "status": "ok",
+                    "duration_ms": _ms(time.monotonic() - started_at)}})
+                if on_step:
+                    on_step("vision", "ok")
+                if should_stop and should_stop():
+                    raise TurnCancelled()
+            prompt = typed + "".join(parts)
+        message = HumanMessage(prompt, additional_kwargs={"images": images, "typed": typed} if images else {})
         # "tasks" = node start/finish events, "messages" = (token chunk, metadata) from every LLM call
-        for mode, data in graph.stream({"messages": [HumanMessage(prompt)]}, cfg,
+        for mode, data in graph.stream({"messages": [message]}, cfg,
                                        stream_mode=["tasks", "messages", "custom"]):
             if should_stop and should_stop():
                 raise TurnCancelled()
@@ -89,6 +122,8 @@ def run_turn(graph, thread_id: str, prompt: str,
                     "error": str(data["error"])[:300] if data.get("error") else None}})
                 if on_step:
                     on_step(data["name"], step_status)
+                if on_sources and (found := sources_found(result)):
+                    on_sources(data["name"], found)
                 continue
 
             chunk, meta = data
@@ -137,13 +172,14 @@ def run_turn(graph, thread_id: str, prompt: str,
                   "tpot_ms": None if tpot is None else round(tpot * 1000, 2),
                   "reply_tokens": reply_tokens, **usage,
                   "steps": len(steps), "step_errors": sum(s["status"] != "ok" for s in steps),
-                  "prompt_chars": len(prompt), "reply_chars": len(text)}
+                  "prompt_chars": len(prompt), "reply_chars": len(text), "images": len(images)}
         if LOG_PROMPTS:
             fields["prompt"] = prompt[:500]
         log.log(logging.ERROR if status == "error" else logging.INFO,
                 "request %s %s %sms", status, fields["route"], fields["latency_ms"],
                 extra={"json_fields": fields})
     reply = text_of(values["messages"][-1])
-    if MEMORY_AUTO:                                  # long-term memory: mined after the reply, off the critical path
+    if MEMORY_AUTO and values.get("route") != "export":    # long-term memory, off the critical path ("give me
+                                                           # a PDF" has nothing to learn from)
         threading.Thread(target=memory.after_turn, args=(prompt, reply, thread_id), daemon=True).start()
     return reply

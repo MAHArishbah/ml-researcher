@@ -107,10 +107,14 @@ LOG_TO_GCP=true                          # optional, see Monitoring
 | `FILE_WORKERS` | `2` | files indexed in parallel |
 | `HYBRID_SEARCH` | `true` | combine BM25 keyword search with vector search |
 | `HNSW_EF_SEARCH` | `100` | Chroma search breadth |
+| `MULTI_QUERY` | `0` | extra rewordings per notes search (see Retrieval upgrades) |
+| `NEIGHBOR_HITS` | `0` | best hits returned with the chunks around them |
+| `CONTEXT_HEADERS` | `false` | embed chunks with a document summary (own collection: needs a re-index) |
 | `COHERE_API_KEY` | (none) | turns on reranking; without it, search keeps the fused order |
 | `RERANK` | `true` | use the Cohere reranker when a key is set |
 | `RERANK_MODEL` | `rerank-v5.0-pro` | Cohere rerank model |
 | `RERANK_CANDIDATES` | `15` | candidates from fused vector + keyword search that the reranker orders; the top 5 are returned |
+| `COHERE_RPM` | `9` | rerank calls per minute (a Cohere Trial key allows 10; past that, calls fail and search keeps the fused order); `0` = no limit |
 | `MAIN_MODEL`, `RESEARCHER_MODEL` | Gemini 3.8 Flash, 3.5 Flash Lite | `provider:model` (`google_genai:…` or `anthropic:…`); a bare name means Gemini |
 | `JUDGE_MODEL`, `VISION_MODEL` | `MAIN_MODEL`, `RESEARCHER_MODEL` | eval judge and question writer; image captions (any multimodal model) |
 | `CODE_DIRS` | `/mnt/e/AI_ML/Prac` | folders of your own code for the code index (comma-separated) |
@@ -206,18 +210,49 @@ streamlit run ui.py
 
 - Conversations are saved; switch between them or start new ones from the sidebar. A conversation's name is its id (`thread_id` in the logs), so **Start** with an existing name reopens that conversation instead of making a new one. **☆ Star** moves the current conversation to a separate **★ Starred** picker (and out of **Conversations**); **★ Starred** moves it back. Stars are kept in a `starred` table in `checkpoints.sqlite`.
 - **🔍 Search** (sidebar, or **Ctrl+K**) opens a search palette over the page. While the box is empty it lists recent conversations; as you type, it searches every message of every conversation (or only the current one), grouped by conversation, with the matching words in bold and an icon for your question or a reply. Plain words match word stems (*batch* finds *batching*); `"exact phrases"` and `prefix*` work too. Click a result to open that conversation scrolled to the message; Esc closes the palette. The index is a contentless SQLite FTS5 table (`message_search`) in `checkpoints.sqlite`: it holds only the word index, never a copy of the text, and snippets are cut from the conversation itself for the results shown. It is refreshed for any conversation that changed since the last search, with no model calls.
-- **🗑 Delete conversation** (sidebar, with a confirm step) removes a conversation's messages, search entries and star for good. It's disabled while a turn is running there.
+- **🗑 Delete conversation** (sidebar, with a confirm step) removes a conversation's messages, search entries, star, the memories learned from it, its review questions and its attached images (an image another conversation also shows is kept) for good. It's disabled while a turn is running there.
 - **Only the latest state is kept.** LangGraph saves a checkpoint after every step of every turn; once a turn finishes, the conversation's older checkpoints and the researchers' sub-run checkpoints are deleted (`prune` in `conversations.py`), and the app does the same for every idle conversation when it starts. Storage then grows with the number of messages, not with turns × steps. Stop and failure rollback still work, since a running conversation is never pruned; what's lost is stepping back to older steps, which the app never does.
 - Replies stream in as they're written, with LaTeX rendered. If a reply call is retried, the text from the failed attempt is cleared instead of staying above the new one.
 - **⏹ Stop** cancels a reply mid-way and puts your prompt back in the box to edit. A turn that **fails** (for example after every retry timed out) is undone the same way: the conversation is left unchanged, the error is shown, and your question is back in the box to resend.
 - **One turn per conversation at a time.** Sending in a conversation whose turn is still running in another tab is refused (the question goes back in the box): two turns started from the same saved state would overwrite each other's reply. The terminal chat (`ml_researcher.chat`) doesn't take part in this check.
 - **Unanswered questions.** A turn that dies without being undone (the app restarted mid-turn, say) leaves its question with no reply. A conversation holding such questions shows a warning with **Remove unanswered questions**; a question left at the end goes back in the box.
-- **Copy** under every prompt and reply opens its raw text (markdown and LaTeX source) with a copy icon.
-- The sidebar shows the search queries used and the raw findings from each source.
-- You can download the last reply as Markdown.
+- **Copy** under every prompt opens its raw text (markdown and LaTeX source) with a copy icon; under every reply the menu is **Copy / PDF** and also has **⬇ PDF** (see PDF export below).
+- While a research turn runs, each finished researcher lists what it found (links, your files) under its step.
+- **📚 Your files cited here** under a reply lists the notes and code files it names, each with **Open** (downloads the file, so it works from a phone too) and, for the latest research turn, the passages the researchers actually read from it.
+- The sidebar shows the search queries used and the raw findings from each source, and **🔍 Check the brief's claims**: an LLM judge checks what the latest brief says about each paper, repo, video and note against the findings it was written from, and lists unsupported claims (one model call, on click).
+- You can download the last reply as Markdown, or the **whole conversation as one PDF**.
 - **↑ / ↓** in the chat box step through this conversation's earlier prompts (on the first / last line of the box).
-- The sidebar has two pages: **Researcher** (the chat) and **Dashboard** (the local log dashboard, see Monitoring).
+- Starting or switching a conversation puts the cursor in the chat box (not on touch screens, where it would pop up the keyboard).
+- The sidebar has three pages: **Researcher** (the chat), **Review** (spaced repetition, below) and **Dashboard** (the local log dashboard, see Monitoring).
 - **«** at the top of the sidebar collapses it; **»** at the top left opens it again.
+
+### Images in questions
+
+Attach images with **📎** in the chat box (on a phone it also offers the camera and gallery), by pasting a screenshot (**Ctrl+V**) or dropping files on the box, or take a photo with **📷 Camera** above it (the browser allows the camera on `localhost` or `https` only). PNG, JPEG, WebP, GIF, BMP and iPhone HEIC (via `pillow-heif`) are accepted.
+
+- Each image is saved to `~/.ml_researcher/uploads/` (turned upright, at most 2048 px), named by its content hash, so the same image is stored once.
+- The graph is text-only, so at the start of the turn the vision model (`VISION_MODEL`) writes a transcript of each image (all text, equations as LaTeX, figures described) and it is appended to your question. Router, planner, researchers, search and memory all work from it. The transcript doesn't depend on the question and is cached by image, so an image goes to the vision model once.
+- On the turn the image is sent, the reply model (synthesizer or answer) also gets the **image itself**, read from disk at call time and placed outside the prompt cache; later turns use the transcript only.
+- The conversation stores the image's path, not its bytes. Your question shows a thumbnail and a collapsed **What the model read from the image**.
+- **Stop** or a failed turn keeps the images for the resend. Images no conversation uses (from a turn that was never resent) are deleted after a day, when the app starts.
+
+### PDF export
+
+**Copy / PDF → ⬇ PDF** under any reply, or **⬇ Whole conversation (PDF)** under the last one, makes a PDF with the equations typeset by LaTeX. Asking in the chat ("give me a pdf of this", "export this") routes to a short reply that points to these buttons instead of starting research; "pdf" in the probability-density sense is still a question. Needs (once):
+
+```bash
+sudo apt install pandoc texlive-xetex texlive-latex-extra texlive-fonts-recommended lmodern
+```
+
+The PDF is built only when clicked (about 3 s) and cached. Raw LaTeX in a reply is not executed and pandoc runs sandboxed. If a reply's math doesn't compile, the PDF is made with the math as plain text; if that fails too, you get a one-page note and the error is logged (`pdf_export_error`). `python -m ml_researcher.export` writes a self-test PDF.
+
+### Review (spaced repetition)
+
+Every study brief ends with three **Self-test** questions. The **Review** page collects them from all your conversations (no model calls) into `~/.ml_researcher/study.sqlite` and asks the ones that are due:
+
+- Write an answer and **✓ Check my answer** (the model grades it against a model answer and suggests a grade), or just **Show answer**. The model answer is written once from the question's own brief and stored.
+- Grade yourself **Again / Hard / Good / Easy**; each button shows when the question comes back. Scheduling is SM-2: a question you get wrong returns in 10 minutes, one you know moves out to days, then weeks.
+- **Skip this question for good** hides it. Deleting a conversation deletes its questions.
 
 **Terminal:**
 
@@ -341,6 +376,27 @@ Reasons for every score are saved in `per_query.jsonl`, so you can see why a que
 
 Run evaluations after an ingest has finished. While an ingest is running, every search rebuilds the BM25 keyword index, which takes about 7 s, so runs are slow, and the index keeps changing under the evaluation.
 
+**Request budget.** Every eval command runs in batch mode: model and embedding calls at `BATCH_RPS` (1/s), plus the shared limit across processes. Each command prints how many requests it will make before it starts. Rough costs:
+
+| Command | Google requests | Cohere |
+|---|---|---|
+| `retrieval` (per mode, 100 questions) | 100 query embeddings (cached across modes in one run); `multi` modes add 100 rewrite calls + 200 embeddings | 100 per rerank mode, run one at a time |
+| `generation --limit 30` | about 8 per question (answer + DeepEval judge calls) | 30 |
+| `router` | 1 per item (35) | none |
+| `audit` | 1 per brief | none |
+| `pilot` | 1 summary per file + 1 embedding per chunk (about 6,200; `--dry-run` prints it) | none |
+
+**Retrieval upgrades** (all off by default; turn one on only once an eval shows it helps):
+- **Multi-query** (`MULTI_QUERY=2`): each notes search is reworded twice by the fast model (synonyms, acronyms spelled out, textbook terms); all wordings are searched and fused, then reranked against the original. Eval modes `multi` and `multi-rerank`.
+- **Wider passages** (`NEIGHBOR_HITS=2`): search still matches small chunks, but the best 2 hits come back with the chunk before and after them, merged without the overlap. Local reads only. It doesn't change what is found, so it is measured with `generation --neighbors 2`.
+- **Context headers** (`CONTEXT_HEADERS=true`): every chunk is embedded with a 1-2 sentence summary of its document (one model call per document, cached in `doc_context.json`). It uses its own collection (`ml_notes_ctx_…`), so turning it on means a full re-index (the next ingest fills it: about 44k embedding requests, ~12 h at 1/s) and turning it off goes straight back. To measure it first without that cost, `evaluate pilot` builds two small indexes over the same 120 files the golden questions come from: `pilot_base` (vectors copied from the main index, free) and `pilot_ctx` (re-embedded with headers); then compare `retrieval --index pilot_base` with `retrieval --index pilot_ctx`. `pilot` is resumable.
+
+**Router regression set** (`evals/router.jsonl`): 35 labelled messages, with and without a brief in the conversation, covering research, answer and export, plus traps such as "derive the pdf of a Gaussian". `python -m ml_researcher.evaluate router --min-accuracy 0.95` exits with an error below 95%, so it can guard prompt edits.
+
+**Brief audit:** `python -m ml_researcher.evaluate audit [--thread NAME]` checks every saved conversation's latest brief (the only one whose findings are kept) the same way as the sidebar button, and reports the share of supported source claims.
+
+**Tests:** `python -m pytest` (about 15 s) runs the unit tests in `tests/`: rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, the export route, the runner, study scheduling and conversation search. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes.
+
 ### Results (29 October 2026)
 
 Retrieval on the 100-question golden set (75 single-hop, 25 multi-hop), with 42,527 chunks in the index (the questions were sampled when it held 39,154). Chunk level: the exact gold passage must be retrieved.
@@ -379,6 +435,36 @@ Retrieval on the 100-question golden set (75 single-hop, 25 multi-hop), with 42,
 - **30 questions give wide error bars,** and only 6 of them are multi-hop.
 
 A judge from another provider (`JUDGE_MODEL=anthropic:…`) and harder, human-checked questions would give a more trustworthy number.
+
+### Results (4 December 2026): retrieval upgrades
+
+None of the three upgrades helped on the golden set, so all stay off.
+
+**Multi-query** (main index, 44,022 chunks, 100 questions, chunk level):
+
+| Mode | hit@1 | hit@3 | hit@5 | hit@10 | MRR |
+|---|---|---|---|---|---|
+| hybrid | 0.40 | 0.60 | 0.67 | 0.81 | 0.522 |
+| hybrid + multi-query | 0.30 | 0.53 | 0.63 | 0.73 | 0.433 |
+| rerank (current) | **0.44** | **0.69** | **0.83** | **0.84** | **0.583** |
+| rerank + multi-query | 0.43 | 0.66 | 0.79 | 0.80 | 0.562 |
+
+Each rewording adds a vector and a keyword ranking to the fusion, so rewordings outvote the original and pull in related-but-wrong passages. The golden questions are written from the passages, so their wording already matches the notes; multi-query might still help questions phrased very differently from your notes, which this set doesn't test.
+
+**Context headers** (pilot indexes over the same 120 files, 97 questions: three files chunk differently now than when the main index was built, so their questions were left out):
+
+| Index | Mode | hit@1 | hit@3 | hit@5 | hit@10 | MRR |
+|---|---|---|---|---|---|---|
+| plain chunks | hybrid | **0.495** | **0.804** | **0.897** | **0.959** | **0.659** |
+| with document summary | hybrid | 0.474 | 0.753 | 0.887 | 0.928 | 0.627 |
+| plain chunks | rerank | **0.691** | **0.918** | **0.959** | **0.969** | **0.806** |
+| with document summary | rerank | 0.670 | 0.897 | 0.928 | 0.938 | 0.783 |
+
+Slightly worse everywhere: one summary shared by every chunk of a document pulls that document's chunks toward each other, which makes the right chunk harder to tell from its neighbours. (Scores are higher than on the main index because the pilot holds 6,089 chunks, not 44,022.) No full re-index was done.
+
+**Wider passages** (generation, 30 questions): faithfulness 0.988 → 1.000, relevancy 0.984 → 0.978, correctness 0.972 → 0.969 with the best 2 hits widened, for about 50% more text per answer. Both runs are at the ceiling of this set, so no gain can be shown.
+
+**Router:** 100% (35/35). **Brief audit** ("fisher curvature"): 10/10 source claims supported.
 
 ## Performance
 
@@ -429,8 +515,10 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 
 | Path | What it does |
 |---|---|
-| `ui.py` | Streamlit entry point (`streamlit run ui.py`): registers the two pages and keeps the sidebar's collapse button visible |
-| `app_pages/researcher.py` | the **Researcher** page: the chat, with streaming replies, ⏹ Stop, copy buttons, ↑/↓ prompt history, LaTeX rendering, conversations and message search in the sidebar, one turn per conversation at a time |
+| `ui.py` | Streamlit entry point (`streamlit run ui.py`): registers the three pages and keeps the sidebar's collapse button visible |
+| `app_pages/researcher.py` | the **Researcher** page: the chat, with streaming replies, ⏹ Stop, copy buttons, ↑/↓ prompt history, LaTeX rendering, conversations and message search in the sidebar, one turn per conversation at a time; image attachments, PDF buttons, the Sources panel and the brief check |
+| `app_pages/review.py` | the **Review** page: spaced repetition over the briefs' Self-test questions |
+| `app_pages/shared.py` | the conversation store + graph shared by the pages (one per app process) |
 | `ml_researcher/chat.py` | terminal chat |
 | `ml_researcher/memory.py` | long-term memory (Generative Agents): memories in Chroma, the key-value profile, recall by recency + importance + relevance, extraction after each turn, reflection, `/remember` |
 | `ml_researcher/conversations.py` | conversation storage: pruning checkpoint history, deleting a conversation, message search (contentless SQLite FTS5 index), finding and removing unanswered questions; `--compact` for the one-time shrink |
@@ -465,7 +553,13 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `ml_researcher/ingest.py` | indexing pipeline (LangGraph map-reduce over files), incremental by modification time; `--code` indexes your code |
 | `ml_researcher/codeindex.py` | your code as a separate index: structure-aware chunks, secret-file skipping and redaction |
 | `ml_researcher/readers.py` | PDF, DOCX, PPTX and Markdown readers; paragraph- and sentence-aware chunking |
-| `ml_researcher/vision.py` | image captions with any multimodal model (`VISION_MODEL`), with cache |
+| `ml_researcher/vision.py` | image captions with any multimodal model (`VISION_MODEL`), with cache; saving, transcribing and deleting images attached to questions |
+| `ml_researcher/export.py` | replies and whole conversations as PDF (pandoc + XeLaTeX), with fallbacks |
+| `ml_researcher/study.py` | Self-test questions as review cards: extraction, SM-2 scheduling, model answers, answer checks |
+| `ml_researcher/audit.py` | checks a brief's source claims against its findings |
+| `ml_researcher/sources.py` | which of your files a reply cites (for the Sources panel) |
+| `ml_researcher/context.py` | document summaries for contextual chunk headers (`CONTEXT_HEADERS`) |
+| `ml_researcher/expand.py` | query rewrites for multi-query search (`MULTI_QUERY`) |
 | `ml_researcher/embeddings.py` | Gemini embeddings, with retry |
 | `ml_researcher/store_chroma.py`, `hybrid.py` | local vector store; BM25 keyword search and rank fusion |
 | `ml_researcher/rerank.py` | Cohere reranker: 15 fused candidates down to the top 5 |
@@ -476,7 +570,9 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 
 | Path | What it does |
 |---|---|
-| `ml_researcher/evaluate.py` | golden-set builder; retrieval metrics; DeepEval generation metrics (resumable) |
+| `ml_researcher/evaluate.py` | golden-set builder; retrieval metrics (incl. multi-query modes and pilot indexes); DeepEval generation metrics (resumable); router regression set; brief audit |
+| `tests/` | unit tests (`python -m pytest`), no network |
+| `evals/router.jsonl` | labelled messages for the router regression set |
 | `evals/golden.jsonl`, `evals/runs/` | the 100-question golden set, and every eval run's `summary.json` and `per_query.jsonl` |
 | `ml_researcher/logging_config.py`, `log_report.py` | logging setup (local JSON file and Cloud Logging); local p50/p95 summary |
 | `ml_researcher/log_data.py` | reads the local log into DataFrames (requests, steps, retried calls) for the dashboard |

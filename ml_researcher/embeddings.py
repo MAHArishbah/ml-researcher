@@ -14,8 +14,22 @@ def _is_retryable(e:Exception)->bool:
         return e.code==429 or e.code >= 500
     return isinstance(e,httpx.TransportError)
 
+_query_cache:dict={}          # query text -> vector: a repeated search (retries, eval modes) costs no request
+QUERY_CACHE_MAX=2048
+
 def embed(text:str,kind:str) -> np.ndarray:
-    """kind = 'doc' (text already prefixed with title) or 'query'. Returns a unit-norm vector."""
+    """kind = 'doc' (text already prefixed with title) or 'query'. Returns a unit-norm vector.
+    Query vectors are cached in memory (documents are embedded once at ingest anyway)."""
+    if kind=="query" and text in _query_cache:
+        return _query_cache[text].copy()
+    v=_embed(text,kind)
+    if kind=="query":
+        if len(_query_cache)>=QUERY_CACHE_MAX:
+            _query_cache.pop(next(iter(_query_cache)))   # drop the oldest
+        _query_cache[text]=v
+    return v.copy()
+
+def _embed(text:str,kind:str) -> np.ndarray:
     payload=f"task: search result | query: {text}" if kind =="query" else text
     last_err:Exception| None =None
     for attempt in range(5):

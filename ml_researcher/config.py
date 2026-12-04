@@ -32,6 +32,10 @@ EMBED_WORKERS = int(os.getenv("EMBED_WORKERS", "4"))
 FILE_WORKERS = int(os.getenv("FILE_WORKERS", "2"))
 HYBRID = os.getenv("HYBRID_SEARCH", "true").lower() == "true"
 HNSW_EF_SEARCH = int(os.getenv("HNSW_EF_SEARCH", "100"))
+# Retrieval upgrades (see README "Retrieval upgrades"):
+CONTEXT_HEADERS = os.getenv("CONTEXT_HEADERS", "false").lower() == "true"   # embed chunks with a document summary
+MULTI_QUERY = int(os.getenv("MULTI_QUERY", "0"))                         # extra rewordings per notes search (0 = off)
+NEIGHBOR_HITS = int(os.getenv("NEIGHBOR_HITS", "0"))                     # top hits returned with the chunks around them
 LLM_RPS = float(os.getenv("LLM_RPS") or os.getenv("GEMINI_RPS", "5"))  # max model calls/s per process; 0 = no limit
 # Max silence (s) on a model connection before the call is abandoned and retried (same model, same prompt).
 # Streaming answers that keep sending tokens never hit it; only a request that gets no reply does.
@@ -46,6 +50,7 @@ RERANK = os.getenv("RERANK", "true").lower() == "true"            # needs COHERE
 RERANK_MODEL = os.getenv("RERANK_MODEL", "rerank-v5.0-pro")
 RERANK_CANDIDATES = int(os.getenv("RERANK_CANDIDATES", "15"))     # fused hits sent to the reranker
 COHERE_API_KEY = os.getenv("COHERE_API_KEY", "")
+COHERE_RPM = float(os.getenv("COHERE_RPM", "9"))   # rerank calls per minute; a Trial key allows 10 (0 = no limit)
 CHECKPOINT_DB = Path(os.path.expanduser(os.getenv("CHECKPOINT_DB", "~/.ml_researcher/checkpoints.sqlite")))
 
 MEMORY_FILE = Path(os.path.expanduser(os.getenv("MEMORY_FILE", "~/.ml_researcher/memory.json")))  # profile facts

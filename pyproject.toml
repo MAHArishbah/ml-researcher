@@ -23,3 +23,8 @@ known-first-party = ["ml_researcher"]
 [tool.ruff.lint.per-file-ignores]
 "scripts/*" = ["E402"]   # sys.path tweak before importing ml_researcher
 "ml_researcher/vectordb.py" = ["F401"]   # re-exports the chosen backend; --fix would delete them
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]          # test_readers.py in the root is a manual script, not a test
+pythonpath = ["."]
+filterwarnings = ["ignore::DeprecationWarning", "ignore::UserWarning"]

@@ -1,25 +1,28 @@
 """Researcher page (registered in ui.py): the chat with the research agent."""
 import json
+import logging
+import re
 import queue
-import sqlite3
 import threading
 import time
+from pathlib import Path
 
 import streamlit as st
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from ml_researcher import conversations, memory, vectordb
-from ml_researcher.config import CHECKPOINT_DB, private_dir
-from ml_researcher.graph import build_graph
+from app_pages.shared import backend, list_threads
+from ml_researcher import audit, conversations, export, memory, sources, study, vectordb
 from ml_researcher.llm import text_of
 from ml_researcher.logging_config import setup_logging
 from ml_researcher.render import to_streamlit_md
 from ml_researcher.runner import REPLY_NODES, TurnCancelled, run_turn
+from ml_researcher.vision import UPLOAD_TYPES, save_upload
 
 setup_logging(app="ui")
 
 STEP_LABELS = {
+    "vision": "Read the attached image",
     "router": "Decided: research or answer",
     "planner": "Planned searches",
     "arxiv_researcher": "Searched arXiv",
@@ -32,6 +35,7 @@ STEP_LABELS = {
     "followup": "Follow-up search or Python check",
     "synthesizer": "Wrote study brief",
     "answer": "Answered from conversation",
+    "export_help": "Pointed to the PDF button",
 }
 FINDINGS = [("arxiv_findings", "arXiv"), ("local_findings", "My notes"), ("code_findings", "My code"),
             ("github_findings", "GitHub"), ("youtube_findings", "YouTube")]
@@ -60,30 +64,10 @@ class StoppableSaver(SqliteSaver):
 
 
 @st.cache_resource
-def backend():
-    """One SQLite saver + compiled graph shared by all browser sessions."""
-    private_dir(CHECKPOINT_DB.parent)
-    saver = SqliteSaver(sqlite3.connect(str(CHECKPOINT_DB), check_same_thread=False))
-    saver.lock = threading.RLock()           # re-entrant: StoppableSaver holds it around super().put
-    return saver, build_graph(checkpointer=saver)
-
-
-@st.cache_resource
 def running() -> dict:
     """Conversations with a turn in progress, shared by every tab and session of this app. Two turns on one
     conversation both start from the same checkpoint and the later save drops the other's reply."""
     return {"threads": set(), "lock": threading.Lock()}
-
-
-def list_threads(saver) -> list:
-    """Thread ids, most recently used first (checkpoint ids are time-ordered)."""
-    try:
-        with saver.lock:
-            rows = saver.conn.execute("SELECT thread_id FROM checkpoints GROUP BY thread_id "
-                                      "ORDER BY MAX(checkpoint_id) DESC").fetchall()
-        return [r[0] for r in rows]
-    except sqlite3.OperationalError:        # table not created before the first message
-        return []
 
 
 def starred_threads(saver) -> set:
@@ -106,10 +90,12 @@ def pick_thread(key: str):
     """A conversation picker changed: make its choice the current conversation."""
     if st.session_state.get(key):
         st.session_state.thread = st.session_state[key]
+        st.session_state.focus_chat = True
 
 
 def pick_conversation(thread_id: str):
     st.session_state.thread = thread_id
+    st.session_state.focus_chat = True
 
 
 def open_hit(thread_id: str, idx: int):
@@ -129,8 +115,24 @@ setTimeout(() => {
 </script>
 """
 
+# puts the caret in the chat box (after starting or switching a conversation); retries until the box is drawn.
+# Not on touch screens: focusing there pops up the on-screen keyboard over the conversation.
+FOCUS_CHAT_JS = """
+<script>
+(() => {
+  const w = window.parent && window.parent.document ? window.parent : window;
+  if (w.matchMedia && w.matchMedia("(hover: none) and (pointer: coarse)").matches) return;
+  let tries = 0;
+  const t = setInterval(() => {
+    const box = w.document.querySelector('[data-testid="stChatInputTextArea"]');
+    if (box || ++tries > 40) { clearInterval(t); if (box) box.focus(); }
+  }, 50);
+})();
+</script>
+"""
 
-def run_in_background(turn_graph, thread_id: str, prompt: str, stop: threading.Event,
+
+def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, stop: threading.Event,
                       events: queue.Queue):
     """Worker thread: runs the turn and reports progress as (kind, value) events. No st.* calls here."""
     try:
@@ -138,16 +140,39 @@ def run_in_background(turn_graph, thread_id: str, prompt: str, stop: threading.E
                          on_step=lambda node, s: events.put(("step", (node, s))),
                          on_token=lambda text: events.put(("token", text)),
                          should_stop=stop.is_set,
-                         on_notice=lambda message: events.put(("notice", message)))
+                         on_notice=lambda message: events.put(("notice", message)),
+                         images=images,
+                         on_sources=lambda node, found: events.put(("sources", (node, found))))
         events.put(("done", reply))
     except Exception as e:
         if not stop.is_set():
             events.put(("error", e))
 
 
-def copy_button(text: str, key: str):
-    """'Copy' menu with the raw text (markdown + LaTeX source) in a code block, which has a copy icon."""
-    with st.popover("Copy", icon=":material/content_copy:", type="tertiary", key=key):
+def found_line(node: str, found: dict) -> str:
+    """One status line under a finished researcher: up to 4 links / own files it found, then a count."""
+    items = [f"[{_short(u)}]({u})" for u in found.get("links", [])] + [f"`{f}`" for f in found.get("files", [])]
+    more = f" +{len(items) - 4} more" if len(items) > 4 else ""
+    return "&nbsp;&nbsp;&nbsp;↳ " + " · ".join(items[:4]) + more
+
+
+def _short(url: str) -> str:
+    """arxiv.org/abs/2401.12345 / github.com/a/b / youtube.com/watch?v=x, without the scheme."""
+    return re.sub(r"^https?://(www\.)?", "", url).rstrip("/")[:60].replace("[", "(").replace("]", ")")
+
+
+def copy_button(text: str, key: str, reply_no: int | None = None):
+    """'Copy' menu with the raw text (markdown + LaTeX source) in a code block, which has a copy icon.
+    reply_no (assistant replies only): the menu also has '⬇ PDF', the reply typeset by pandoc + XeLaTeX. The PDF
+    is built only when that button is clicked (a callable `data`, run off the script thread) and cached."""
+    with st.popover("Copy / PDF" if reply_no else "Copy", icon=":material/content_copy:", type="tertiary", key=key):
+        if reply_no:
+            thread = st.session_state.thread
+            title = f"{thread}: reply {reply_no}"
+            st.download_button("⬇ PDF", data=lambda: export.to_pdf(text, title), mime="application/pdf",
+                               file_name=export.file_name(thread, reply_no), key=f"{key}_pdf", on_click="ignore",
+                               help="Download this reply as a PDF, equations typeset with LaTeX"
+                               if export.AVAILABLE else f"PDF export needs pandoc + XeLaTeX: {export.INSTALL}")
         st.code(text, language="markdown", wrap_lines=True)
 
 
@@ -236,6 +261,73 @@ def search_dialog():
     st.caption("Esc to close")
 
 
+@st.cache_resource(ttl=600, show_spinner=False)
+def indexed_names() -> dict:
+    """File name -> paths for every file in the notes and code indexes (refreshed every 10 minutes)."""
+    from ml_researcher import codeindex
+    paths = []
+    for index_files in (vectordb.indexed_files, codeindex.indexed_files):
+        try:
+            paths += list(index_files())
+        except Exception:                            # an index that isn't built yet
+            pass
+    return sources.name_index(paths)
+
+
+def _download(path: str):
+    return lambda: Path(path).read_bytes()
+
+
+def sources_panel(text: str, key: str):
+    """Under a reply: the user's own files it cites, each downloadable, with the passages the researchers read
+    from it (kept for the latest research turn only)."""
+    found = sources.cited(text, indexed_names())
+    if not found:
+        return
+    hits = values.get("source_hits") or []
+    with st.expander(f"📚 Your files cited here ({len(found)})"):
+        for f_no, (name, paths) in enumerate(found):
+            for p_no, path in enumerate(paths):
+                left, right = st.columns([5, 1])
+                left.markdown(f"**{name}**")
+                left.caption(str(Path(path).parent))
+                right.download_button("Open", data=_download(path), file_name=name, key=f"{key}_{f_no}_{p_no}",
+                                      on_click="ignore", disabled=not Path(path).exists(),
+                                      icon=":material/download:", help="Download this file to open it")
+                for h in sources.passages(hits, [path]):
+                    where = f"{h['symbol']} · line {h['line']}" if h.get("symbol") else f"passage {h.get('chunk', 0) + 1}"
+                    st.caption(f"Read by the researcher: {where}")
+                    st.markdown(to_streamlit_md(h["text"][:1500] + ("…" if len(h["text"]) > 1500 else "")))
+        if not hits:
+            st.caption("Passages are kept for the latest research turn only; the files can still be opened.")
+
+
+def brief_panel(values: dict):
+    """Sidebar: check the latest brief's source claims against its findings (one judge call, on click)."""
+    key = f"audit_{st.session_state.thread}_{hash(values['brief'])}"
+    if st.button("🔍 Check the brief's claims", key=f"btn_{key}", type="tertiary",
+                 help="An LLM judge checks what the brief says about each paper, repo, video and note "
+                      "against the findings it was written from (one model call)"):
+        with st.spinner("Checking claims…"):
+            try:
+                st.session_state[key] = audit.audit_brief(values["brief"], audit.findings_of(values))
+            except Exception as e:
+                st.session_state[key] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
+    if not (res := st.session_state.get(key)):
+        return
+    if "error" in res:
+        st.caption(f"Check failed: {res['error']}")
+        return
+    checked = res["supported"] + res["unsupported"]
+    label = (f"✓ All {checked} source claims supported" if not res["unsupported"] else
+             f"⚠ {res['unsupported']} of {checked} source claims unsupported")
+    with st.expander(label, expanded=bool(res["unsupported"])):
+        for c in sorted(res["claims"], key=lambda c: c["verdict"] == "supported"):
+            mark = "✓" if c["verdict"] == "supported" else "⚠"
+            st.markdown(to_streamlit_md(f"{mark} **{c['source']}**: {c['claim']}"))   # model text: never as HTML
+            st.caption(to_streamlit_md(c["evidence"]))
+
+
 def memory_panel():
     """Sidebar view of long-term memory: every profile fact and memory, each deletable."""
     with st.expander("🧠 Memory"):
@@ -264,8 +356,32 @@ def memory_panel():
 
 
 def stop_and_edit():
-    """Stop button callback (runs at the start of the next script run): put the prompt back for editing."""
+    """Stop button callback (runs at the start of the next script run): put the prompt back for editing,
+    and keep its images for the resend."""
     st.session_state.chat_box = st.session_state.get("pending_prompt", "")
+    st.session_state.pending_images = st.session_state.get("pending_turn_images", [])
+    st.session_state.focus_chat = True
+
+
+def user_bubble(m):
+    """A question: the typed text, its images, and (collapsed) what the vision model read from them."""
+    extra = getattr(m, "additional_kwargs", None) or {}
+    typed = extra.get("typed")
+    st.markdown(to_streamlit_md(text_of(m) if typed is None else typed))
+    if not extra.get("images"):
+        return
+    shown = [p for p in extra["images"] if Path(p).exists()]
+    if shown:
+        st.image(shown, width=320)
+    if len(shown) < len(extra["images"]):
+        st.caption("(an attached image is no longer on disk)")
+    with st.expander("What the model read from the image"):
+        st.markdown(to_streamlit_md(text_of(m)[len(typed or ""):].strip()))
+
+
+def drop_attachments():
+    st.session_state.pending_images = []
+    st.session_state.cam_n = st.session_state.get("cam_n", 0) + 1     # a new key clears the camera widget
 
 
 def roll_back(stop: threading.Event, pre_turn, thread_id: str):
@@ -282,9 +398,15 @@ def roll_back(stop: threading.Event, pre_turn, thread_id: str):
 @st.cache_resource
 def prune_at_start() -> int:
     """Once per app process: drop the checkpoint history of every idle conversation (only its latest state is
-    ever shown). Conversations saved in the last few minutes are skipped: a terminal-chat turn may be running."""
+    ever shown). Conversations saved in the last few minutes are skipped: a terminal-chat turn may be running.
+    Also deletes attached images older than a day that no conversation uses (stopped/failed turns)."""
     with saver.lock:
-        return conversations.prune(saver.conn, conversations.idle_threads(saver.conn, graph, set()))
+        removed = conversations.prune(saver.conn, conversations.idle_threads(saver.conn, graph, set()))
+        try:
+            conversations.sweep_uploads(saver.conn, saver)
+        except Exception as e:                       # housekeeping only: never block the app from starting
+            logging.getLogger("ml_researcher.ui").warning("upload sweep failed: %s", e)
+        return removed
 
 
 saver, graph = backend()
@@ -301,6 +423,7 @@ with st.sidebar:
         name = st.text_input("New conversation", placeholder="e.g. ggn-fisher")
         if st.form_submit_button("Start") and name.strip():
             st.session_state.thread = name.strip()
+            st.session_state.focus_chat = True
     stars = starred_threads(saver)
     options = threads if st.session_state.thread in threads else [st.session_state.thread] + threads
     starred, general = [t for t in options if t in stars], [t for t in options if t not in stars]  # newest first
@@ -322,14 +445,16 @@ with st.sidebar:
         busy_here = st.session_state.thread in reg["threads"]
     if st.session_state.thread in threads:
         with st.popover("🗑 Delete conversation", type="tertiary", disabled=busy_here):
-            st.write(f"Delete **{st.session_state.thread}**: its messages, search entries and star. "
-                     "This can't be undone.")
+            st.write(f"Delete **{st.session_state.thread}**: its messages, search entries, star, memories "
+                     "learned from it, review questions and attached images. This can't be undone.")
             if st.button("Delete for good", type="primary", key="delete_confirm"):
                 with saver.lock:
                     conversations.forget(saver.conn, saver, st.session_state.thread)
                 memory.forget_thread(st.session_state.thread)          # and what was learned from it
+                study.forget_thread(study.connect(), st.session_state.thread)   # and its review questions
                 remaining = list_threads(saver)
                 st.session_state.thread = remaining[0] if remaining else "default"
+                st.session_state.focus_chat = True
                 st.rerun()
     if st.button("Search", icon=":material/search:", key="open_search", type="tertiary", shortcut="Ctrl+K",
                  help="Search every message in every conversation (Ctrl+K)"):
@@ -354,6 +479,8 @@ with st.sidebar:
             if values.get(key):
                 with st.expander(f"Raw findings: {label}"):
                     st.markdown(to_streamlit_md(values[key]))
+    if values.get("brief"):                       # (older conversations may have a brief but no topic)
+        brief_panel(values)
     if values.get("memory_used"):
         with st.expander("Memories used in the last turn"):
             for m in values["memory_used"]:
@@ -364,13 +491,20 @@ with st.sidebar:
 st.subheader(f"Conversation: {st.session_state.thread}")
 messages = values.get("messages", [])
 focus = st.session_state.pop("focus", None)                     # (thread, position) of a clicked search hit
+replies = 0                                                     # numbers the replies: reply 1, 2, ... (PDF names)
 for n, m in enumerate(messages):
     with st.chat_message("user" if isinstance(m, HumanMessage) else "assistant"):
         if focus == (st.session_state.thread, n):
             st.html('<div id="search-hit"></div>')
             st.caption("🔎 Search result")
-        st.markdown(to_streamlit_md(text_of(m)))
-        copy_button(text_of(m), key=f"copy_{st.session_state.thread}_{n}")
+        if isinstance(m, HumanMessage):
+            user_bubble(m)
+        else:
+            st.markdown(to_streamlit_md(text_of(m)))
+            sources_panel(text_of(m), key=f"src_{st.session_state.thread}_{n}")
+        is_reply = not isinstance(m, HumanMessage)
+        replies += is_reply
+        copy_button(text_of(m), key=f"copy_{st.session_state.thread}_{n}", reply_no=replies if is_reply else None)
 if focus and focus[0] == st.session_state.thread:
     st.html(SCROLL_TO_HIT_JS, unsafe_allow_javascript=True)
 
@@ -396,8 +530,15 @@ if st.session_state.pop("turn_refused", False):
                "Your question is back in the box.")
 
 if messages and not isinstance(messages[-1], HumanMessage):
-    st.download_button("Download last reply (.md)", text_of(messages[-1]),
-                       file_name=f"{st.session_state.thread}.md", mime="text/markdown")
+    left, right, _ = st.columns([1, 1, 3])
+    left.download_button("Download last reply (.md)", text_of(messages[-1]),
+                         file_name=f"{st.session_state.thread}.md", mime="text/markdown")
+    convo_md, convo_title = export.conversation_markdown(messages), f"Conversation: {st.session_state.thread}"
+    right.download_button("⬇ Whole conversation (PDF)", data=lambda: export.to_pdf(convo_md, convo_title),
+                          file_name=export.file_name(st.session_state.thread), mime="application/pdf",
+                          on_click="ignore", key=f"convo_pdf_{st.session_state.thread}",
+                          help="Every question and reply in one PDF, equations typeset with LaTeX"
+                          if export.AVAILABLE else f"PDF export needs pandoc + XeLaTeX: {export.INSTALL}")
 
 if failure := st.session_state.pop("failed_turn", None):      # set by a failed turn just before its rerun
     st.error(f"That turn failed and was undone, so the conversation is unchanged. Your question is back in the "
@@ -405,14 +546,18 @@ if failure := st.session_state.pop("failed_turn", None):      # set by a failed 
 if (restore := st.session_state.pop("restore_prompt", None)) is not None:
     st.session_state.chat_box = restore                         # before the chat box is drawn, so it shows
 
-past_prompts = [text_of(m) for m in messages if isinstance(m, HumanMessage)]
+past_prompts = [(m.additional_kwargs or {}).get("typed", text_of(m))     # typed text, not image transcripts
+                for m in messages if isinstance(m, HumanMessage)]
 st.html(PROMPT_HISTORY_JS % json.dumps(past_prompts).replace("</", "<\\/"), unsafe_allow_javascript=True)
 
-def chat_turn(prompt: str):
+def chat_turn(prompt: str, images: list):
     """Run one turn in a worker thread, streaming its steps and reply; undo it if it fails or is stopped."""
     st.session_state.pending_prompt = prompt
+    st.session_state.pending_turn_images = images            # Stop / failure gives them back for the resend
     with st.chat_message("user"):
         st.markdown(to_streamlit_md(prompt))
+        if images:
+            st.image(images, width=320)
     with st.chat_message("assistant"):
         status = st.status("Working…", expanded=True)
         reply = st.empty()
@@ -425,7 +570,7 @@ def chat_turn(prompt: str):
         stop, events = threading.Event(), queue.Queue()
         turn_graph = graph.copy({"checkpointer": StoppableSaver(saver, stop)})
         threading.Thread(target=run_in_background, daemon=True,
-                         args=(turn_graph, st.session_state.thread, prompt, stop, events)).start()
+                         args=(turn_graph, st.session_state.thread, prompt, images, stop, events)).start()
 
         text, final, failed, last_draw = "", None, None, 0.0
         try:
@@ -451,6 +596,8 @@ def chat_turn(prompt: str):
                 elif kind == "notice":                 # e.g. "Google is busy, retrying in 30 s..."
                     status.update(label=value, state="running", expanded=True)
                     status.write(f"\u23f3 {value}")
+                elif kind == "sources":                # what a researcher just found, as it finishes
+                    status.markdown(found_line(*value))
                 # an st.* call at least every REDRAW_SECS is what lets a Stop click interrupt this loop
                 if kind is None or time.monotonic() - last_draw > REDRAW_SECS:
                     reply.markdown(to_streamlit_md(text) + " ▌")   # unfinished $..$ stays plain until closed
@@ -464,6 +611,7 @@ def chat_turn(prompt: str):
             roll_back(stop, pre_turn, st.session_state.thread)
             st.session_state.failed_turn = f"{type(failed).__name__}: {failed}"
             st.session_state.restore_prompt = prompt
+            st.session_state.pending_images = images
             st.rerun()
         reply.markdown(to_streamlit_md(final))
         with saver.lock:                     # the turn is saved: its step-by-step history isn't needed any more
@@ -471,10 +619,47 @@ def chat_turn(prompt: str):
     st.rerun()                               # redraw history + sidebar from the saved state
 
 
-if prompt := st.chat_input("Ask about an ML topic, or follow up on a brief", key="chat_box"):
-    if (note := memory.command(prompt)) is not None:      # /remember: stored, not sent as a turn
+# ---------- attachments ----------
+# 📎 in the chat box opens the device's own picker: files/photos on a computer, and on a phone also "Take photo".
+# 📷 Camera uses the browser camera (any device with one; the browser needs localhost or https for it).
+# Images from a stopped/failed turn wait in pending_images and go with the next question.
+st.session_state.setdefault("cam_n", 0)
+st.session_state.pending_images = [p for p in st.session_state.get("pending_images", [])
+                                   if Path(p).exists()]      # its file may have been deleted with a conversation
+if bad := st.session_state.pop("image_error", None):
+    st.error(f"Not sent: {bad}. Your question is back in the box.")
+with st.popover("📷 Camera", type="tertiary", help="Take a photo with this device's camera"):
+    photo = st.camera_input("Take a photo", key=f"cam_{st.session_state.cam_n}", label_visibility="collapsed")
+if photo or st.session_state.pending_images:
+    count = len(st.session_state.pending_images) + bool(photo)
+    left, right = st.columns([10, 1])
+    left.caption(f"📎 {count} image{'s' if count > 1 else ''} will be sent with your next question")
+    if st.session_state.pending_images:
+        left.image(st.session_state.pending_images, width=80)
+    right.button("✕", key="drop_images", type="tertiary", help="Don't send these images", on_click=drop_attachments)
+
+sent = st.chat_input("Ask about an ML topic, or follow up on a brief  (📎, paste or drop images)", key="chat_box",
+                     accept_file="multiple", file_type=UPLOAD_TYPES)
+if st.session_state.pop("focus_chat", False):
+    st.html(FOCUS_CHAT_JS, unsafe_allow_javascript=True)
+
+if sent:
+    prompt = (sent.text or "").strip()
+    try:
+        new = [str(save_upload(f.getvalue())) for f in sent.files] + ([str(save_upload(photo.getvalue()))]
+                                                                         if photo else [])
+    except ValueError as e:
+        st.session_state.image_error = e
+        st.session_state.restore_prompt = prompt
+        st.rerun()
+    images = list(st.session_state.pending_images) + new
+    if not prompt and not images:
+        st.stop()
+    prompt = prompt or "Explain this image."
+    if not images and (note := memory.command(prompt)) is not None:      # /remember: stored, not sent as a turn
         st.session_state.memory_note = note
         st.rerun()
+    drop_attachments()                       # they go with this turn; Stop / failure puts them back
     thread = st.session_state.thread
     with reg["lock"]:                        # one turn per conversation at a time, across tabs and sessions
         refused = thread in reg["threads"]
@@ -482,9 +667,10 @@ if prompt := st.chat_input("Ask about an ML topic, or follow up on a brief", key
     if refused:
         st.session_state.turn_refused = True
         st.session_state.restore_prompt = prompt
+        st.session_state.pending_images = images
         st.rerun()
     try:
-        chat_turn(prompt)
+        chat_turn(prompt, images)
     finally:                                 # done, failed, stopped or tab closed: the conversation is free again
         with reg["lock"]:
             reg["threads"].discard(thread)
