@@ -36,6 +36,7 @@ STEP_LABELS = {
     "synthesizer": "Wrote study brief",
     "answer": "Answered from conversation",
     "export_help": "Pointed to the PDF button",
+    "math_check": "Checked the math with SymPy",
 }
 FINDINGS = [("arxiv_findings", "arXiv"), ("local_findings", "My notes"), ("code_findings", "My code"),
             ("github_findings", "GitHub"), ("youtube_findings", "YouTube")]

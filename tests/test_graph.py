@@ -93,3 +93,39 @@ def test_sources_found():
            "source_hits": [{"name": "n.pdf"}, {"name": "n.pdf"}, {"name": "t.py", "rel_path": "p/t.py", "symbol": "fit"}]}
     assert runner.sources_found(res) == {"links": ["https://arxiv.org/abs/1"], "files": ["n.pdf", "p/t.py :: fit"]}
     assert runner.sources_found({"arxiv_findings": "text"}) == {}
+
+
+def test_math_check_trigger():
+    many = "$$a$$ $$b$$ $$c$$"
+    assert g.wants_math_check(many, "explain diffusion", "auto")
+    assert not g.wants_math_check("$$a$$", "what is the ELBO", "auto")
+    assert g.wants_math_check("$$a$$", "derive the ELBO from scratch", "auto")
+    assert not g.wants_math_check(many, "x", "off") and g.wants_math_check("no math", "x", "always")
+    assert not g.wants_math_check(many + "\n## Math check\n", "derive", "always")   # never twice
+
+
+def test_parse_checks_and_section():
+    out = ("CHECK || VERIFIED || E[x_0|x_t] = K_t x_t\n"
+           "CHECK || WRONG || v = \\dot\\alpha s || The correct form is $v = \\frac{\\dot\\alpha}{\\alpha}(x+s)$.\n"
+           "CHECK || UNCHECKED || p(x) = ... || needs a numeric integral\n"
+           "CHECK || VERIFIED || E[x_0|x_t] = K_t x_t\n")
+    checks = g.parse_checks(out)
+    assert [c[0] for c in checks] == ["VERIFIED", "WRONG", "UNCHECKED"]          # duplicate dropped
+    sec = g.math_section(checks)
+    assert sec.startswith("## Math check") and "**1 verified**, **1 wrong**, 1 not checked" in sec
+    assert "✗ $v = \\dot\\alpha s$ is wrong. The correct form" in sec
+
+
+def test_math_check_replaces_the_reply_in_place(monkeypatch):
+    from ml_researcher.sandbox import SandboxRun
+    brief = "## Core idea\n$$a$$\n$$b$$\n$$c$$"
+    reply = AIMessage(content=brief, id="r1")
+    run = SandboxRun(code="import sympy", output="CHECK || VERIFIED || a = a\n", prose="")
+    monkeypatch.setattr(g, "SANDBOX", SimpleNamespace(run=lambda system, text: run))
+    monkeypatch.setattr(g, "_notice", lambda m: None)
+    out = g.math_check({"messages": [HumanMessage("explain"), reply], "brief": brief})
+    assert out["messages"][0].id == "r1" and "## Math check" in out["messages"][0].content
+    assert out["brief"] == out["messages"][0].content                           # brief stays == its message
+    no_code = SandboxRun(code="", output="CHECK || VERIFIED || a = a\n", prose="")
+    monkeypatch.setattr(g, "SANDBOX", SimpleNamespace(run=lambda system, text: no_code))
+    assert g.math_check({"messages": [HumanMessage("explain"), reply], "brief": brief}) == {}   # nothing ran

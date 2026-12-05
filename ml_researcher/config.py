@@ -46,6 +46,8 @@ REPLY_TIMEOUT = float(os.getenv("REPLY_TIMEOUT", "90"))          # answer + synt
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "90"))            # captions, judge, article condensing, summaries
 FAST_LLM_TIMEOUT = float(os.getenv("FAST_LLM_TIMEOUT", "45"))  # router, planner, reviewer, researchers (normally 2-10 s)
 SANDBOX_TIMEOUT = float(os.getenv("SANDBOX_TIMEOUT", "180"))   # Python checks: code runs before any reply comes back
+MATH_CHECK = os.getenv("MATH_CHECK", "auto").lower()   # re-derive key results after a reply: auto | always | off
+MATH_CHECK_MAX = int(os.getenv("MATH_CHECK_MAX", "12"))  # results re-derived per reply
 BATCH_RPS = float(os.getenv("BATCH_RPS", "1"))       # stricter pace for batch jobs (ingest, evaluate)
 RERANK = os.getenv("RERANK", "true").lower() == "true"            # needs COHERE_API_KEY
 RERANK_MODEL = os.getenv("RERANK_MODEL", "rerank-v5.0-pro")

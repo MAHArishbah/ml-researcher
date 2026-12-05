@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
 from . import cache, memory, urlreader, websearch
-from .config import MAIN_MODEL, SUMMARY_TRIGGER_TOKENS
+from .config import MAIN_MODEL, MATH_CHECK, MATH_CHECK_MAX, SUMMARY_TRIGGER_TOKENS
 from .guards import (action_key, call_key, digest, filter_urls, find_urls, is_empty, outcome, source_urls,
                      suspicious)
 from .llm import FAST_LLM, MAIN_LLM, RESEARCH_LLM, chat_model, provider_of, structured, text_of
@@ -802,6 +802,89 @@ def answer(state: ResearchState) -> dict:
     return {"messages": [AIMessage(content=_only_known_links(text_of(reply), seen, "answer"))], **update}
 
 
+# ---------- math check (after the reply is written) ----------
+MATH_CHECK_PROMPT = prompt("MATH_CHECK", n=MATH_CHECK_MAX)
+MAX_MATH_TEXT = 60_000                   # characters of the reply sent to the sandbox
+_DISPLAY_MATH = re.compile(r"\$\$|\\\[|\\begin\{(?:equation|align|gather)")
+_DERIVE_WORDS = re.compile(r"\b(deriv\w*|prove|proof|show that|from scratch|closed.form)\b", re.I)
+_CHECK_LINE = re.compile(r"CHECK\s*\|\|\s*(VERIFIED|WRONG|UNCHECKED)\s*\|\|\s*(.+?)\s*(?:\|\|\s*(.*))?$", re.M)
+MATH_HEADING = "## Math check"
+
+
+def wants_math_check(reply: str, request: str, mode: str = MATH_CHECK) -> bool:
+    """auto: a reply with real derivations (3+ display equations, or 1+ when the user asked to derive / prove)."""
+    if mode == "off" or MATH_HEADING in reply:
+        return False
+    if mode == "always":
+        return True
+    blocks = len(_DISPLAY_MATH.findall(reply))
+    return blocks >= 6 or (blocks >= 1 and bool(_DERIVE_WORDS.search(request)))   # "$$" counts twice per block
+
+
+def parse_checks(text: str) -> list:
+    """[(status, result, note)] from the sandbox's CHECK lines (each result once, first verdict wins)."""
+    seen, out = set(), []
+    for status, result, note in _CHECK_LINE.findall(text):
+        key = result.strip()[:200]
+        if key and key not in seen:
+            seen.add(key)
+            out.append((status, result.strip(), (note or "").strip()))
+    return out
+
+
+def math_section(checks: list) -> str:
+    """The '## Math check' section appended to the reply: wrong results first, with their correct form."""
+    wrong = [c for c in checks if c[0] == "WRONG"]
+    ok = [c for c in checks if c[0] == "VERIFIED"]
+    skipped = [c for c in checks if c[0] == "UNCHECKED"]
+    lines = [MATH_HEADING, "",
+             f"The key results above were re-derived independently with SymPy in a sandbox: **{len(ok)} verified**"
+             + (f", **{len(wrong)} wrong**" if wrong else "") + (f", {len(skipped)} not checked" if skipped else "")
+             + "."]
+    if wrong:
+        lines += ["", "**Corrections** (these replace the versions above):"]
+        lines += [f"- ✗ ${r}$ is wrong. {n}" for _, r, n in wrong]
+    if ok:
+        lines += ["", "Verified: " + "; ".join(f"${r}$" for _, r, _ in ok)]
+    if skipped:
+        lines += ["", "Not checked: " + "; ".join(f"${r}$ ({n})" if n else f"${r}$" for _, r, n in skipped)]
+    return "\n".join(lines)
+
+
+def math_check(state: ResearchState) -> dict:
+    """Re-derive the reply's key results with SymPy in the hosted sandbox and append a '## Math check' section
+    (verified results, and corrections for wrong ones). Runs only for replies with real derivations; any
+    failure leaves the reply as it is."""
+    last = state["messages"][-1] if state["messages"] else None
+    if SANDBOX is None or not isinstance(last, AIMessage):
+        return {}
+    reply = text_of(last)
+    if not wants_math_check(reply, _request(state)):
+        return {}
+    _notice("Checking the math (re-deriving key results with SymPy)…")
+    t0 = time.monotonic()
+    try:
+        run = SANDBOX.run(MATH_CHECK_PROMPT, f"<text>\n{reply[:MAX_MATH_TEXT]}\n</text>")
+    except Exception as e:
+        log.warning("math check failed: %s", e, extra={"json_fields": {
+            "event": "math_check", "status": "error", "error": f"{type(e).__name__}: {str(e)[:200]}"}})
+        return {}
+    checks = parse_checks(f"{run.output}\n{run.prose}")
+    log.info("math check: %d results", len(checks), extra={"json_fields": {
+        "event": "math_check", "status": "ok" if checks else "empty", "ran_code": bool(run.code),
+        "verified": sum(c[0] == "VERIFIED" for c in checks), "wrong": sum(c[0] == "WRONG" for c in checks),
+        "unchecked": sum(c[0] == "UNCHECKED" for c in checks),
+        "duration_ms": round((time.monotonic() - t0) * 1000)}})
+    if not checks or not run.code:                     # no code ran: nothing was really verified
+        return {}
+    _flag("math check", run.output + run.prose)
+    text = f"{reply.rstrip()}\n\n{math_section(checks)}"
+    update = {"messages": [AIMessage(content=text, id=last.id)]}   # same id: replaces the reply in place
+    if state.get("brief") and text_of(last) == state["brief"]:
+        update["brief"] = text                         # keep brief == its message (the answer step relies on it)
+    return update
+
+
 EXPORT_REPLY = ("I can't attach files in the chat, but every reply can be saved as a PDF: open the "
                 "**Copy / PDF** menu under the reply you want and click **⬇ PDF**. Equations are typeset with "
                 "LaTeX. The menu is under every reply, so you can save the study brief or any follow-up answer. "
@@ -829,6 +912,7 @@ def build_graph(checkpointer=None):
     g.add_node("followup", followup)
     g.add_node("synthesizer", synthesizer)
     g.add_node("answer", answer)
+    g.add_node("math_check", math_check)
     g.add_node("export_help", export_help)
 
     g.add_edge(START, "router")
@@ -840,7 +924,8 @@ def build_graph(checkpointer=None):
     g.add_edge([*RESEARCHERS, "web_researcher"], "reviewer")   # waiting edge: fan-in after all of them
     g.add_conditional_edges("reviewer", after_review, ["followup", "synthesizer"])
     g.add_edge("followup", "reviewer")            # runs after every follow-up of the round has finished
-    g.add_edge("synthesizer", END)
-    g.add_edge("answer", END)
+    g.add_edge("synthesizer", "math_check")      # a no-op unless the reply has real derivations
+    g.add_edge("answer", "math_check")
+    g.add_edge("math_check", END)
     g.add_edge("export_help", END)
     return g.compile(checkpointer=checkpointer)

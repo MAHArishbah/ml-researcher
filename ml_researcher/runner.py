@@ -120,7 +120,7 @@ def run_turn(graph, thread_id: str, prompt: str,
                 log.info("step %s %s", data["name"], step_status, extra={"json_fields": {
                     **ids, "event": "step", **step,
                     "error": str(data["error"])[:300] if data.get("error") else None}})
-                if on_step:
+                if on_step and not (data["name"] == "math_check" and not result):   # skipped: nothing to show
                     on_step(data["name"], step_status)
                 if on_sources and (found := sources_found(result)):
                     on_sources(data["name"], found)

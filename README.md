@@ -236,6 +236,12 @@ Attach images with **📎** in the chat box (on a phone it also offers the camer
 - The conversation stores the image's path, not its bytes. Your question shows a thumbnail and a collapsed **What the model read from the image**.
 - **Stop** or a failed turn keeps the images for the resend. Images no conversation uses (from a turn that was never resent) are deleted after a day, when the app starts.
 
+### Math check
+
+After a brief or answer with real derivations (6 or more display equations, or any when you ask to derive or prove something), one sandbox call re-derives its key results **independently** with SymPy (at most `MATH_CHECK_MAX`, default 12, favouring the last step of each derivation and the conclusions drawn from it) and appends a **Math check** section: how many results were verified, and for each wrong one the correct formula and the step where the text slipped. The reply has already streamed by then; the status shows "Checking the math…" and the section appears when it finishes. It runs in the provider's hosted sandbox (nothing executes locally) and adds roughly 1-2 minutes to derivation-heavy turns. If it fails or no code ran, the reply is left as it is. `MATH_CHECK=off` turns it off, `always` checks every reply. Log event: `math_check` (verified / wrong / unchecked counts).
+
+On the posterior-mean brief of 5 December it found both errors a manual review had found (the VP velocity and the Example 2 flow-matching velocity) and verified the other key results.
+
 ### PDF export
 
 **Copy / PDF → ⬇ PDF** under any reply, or **⬇ Whole conversation (PDF)** under the last one, makes a PDF with the equations typeset by LaTeX. Asking in the chat ("give me a pdf of this", "export this") routes to a short reply that points to these buttons instead of starting research; "pdf" in the probability-density sense is still a question. Needs (once):
