@@ -67,7 +67,15 @@ class StoppableSaver(SqliteSaver):
 def running() -> dict:
     """Conversations with a turn in progress, shared by every tab and session of this app. Two turns on one
     conversation both start from the same checkpoint and the later save drops the other's reply."""
-    return {"threads": set(), "lock": threading.Lock()}
+    return {"threads": {}, "lock": threading.Lock()}         # conversation -> token of the turn holding it
+
+
+def release(thread_id: str, token: object) -> None:
+    """Free a conversation, but only if this turn still holds it (a later turn may hold it by now)."""
+    reg = running()
+    with reg["lock"]:
+        if reg["threads"].get(thread_id) is token:
+            del reg["threads"][thread_id]
 
 
 def starred_threads(saver) -> set:
@@ -133,8 +141,10 @@ FOCUS_CHAT_JS = """
 
 
 def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, stop: threading.Event,
-                      events: queue.Queue):
-    """Worker thread: runs the turn and reports progress as (kind, value) events. No st.* calls here."""
+                      events: queue.Queue, token: object):
+    """Worker thread: runs the turn and reports progress as (kind, value) events. No st.* calls here.
+    It frees the conversation when the turn really ends: a page run that was cut off can't let a second turn
+    start on the same conversation while this one is still working."""
     try:
         reply = run_turn(turn_graph, thread_id, prompt,
                          on_step=lambda node, s: events.put(("step", (node, s))),
@@ -147,6 +157,8 @@ def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, sto
     except Exception as e:
         if not stop.is_set():
             events.put(("error", e))
+    finally:
+        release(thread_id, token)
 
 
 def found_line(node: str, found: dict) -> str:
@@ -550,7 +562,7 @@ past_prompts = [(m.additional_kwargs or {}).get("typed", text_of(m))     # typed
                 for m in messages if isinstance(m, HumanMessage)]
 st.html(PROMPT_HISTORY_JS % json.dumps(past_prompts).replace("</", "<\\/"), unsafe_allow_javascript=True)
 
-def chat_turn(prompt: str, images: list):
+def chat_turn(prompt: str, images: list, token: object):
     """Run one turn in a worker thread, streaming its steps and reply; undo it if it fails or is stopped."""
     st.session_state.pending_prompt = prompt
     st.session_state.pending_turn_images = images            # Stop / failure gives them back for the resend
@@ -570,7 +582,8 @@ def chat_turn(prompt: str, images: list):
         stop, events = threading.Event(), queue.Queue()
         turn_graph = graph.copy({"checkpointer": StoppableSaver(saver, stop)})
         threading.Thread(target=run_in_background, daemon=True,
-                         args=(turn_graph, st.session_state.thread, prompt, images, stop, events)).start()
+                         args=(turn_graph, st.session_state.thread, prompt, images, stop, events, token)).start()
+        st.session_state.turn_started = True
 
         text, final, failed, last_draw = "", None, None, 0.0
         try:
@@ -604,6 +617,7 @@ def chat_turn(prompt: str, images: list):
                     last_draw = time.monotonic()
         except BaseException:                # Stop click, another widget, or the tab was closed
             roll_back(stop, pre_turn, st.session_state.thread)
+            release(st.session_state.thread, token)    # stopped: it can't save any more, so the next turn may start
             raise
 
         stop_slot.empty()
@@ -638,8 +652,10 @@ if photo or st.session_state.pending_images:
         left.image(st.session_state.pending_images, width=80)
     right.button("✕", key="drop_images", type="tertiary", help="Don't send these images", on_click=drop_attachments)
 
+# submit_mode="disable": no new message while a turn runs (Streamlit's default lets one start alongside it);
+# ⏹ Stop is how a running turn is interrupted.
 sent = st.chat_input("Ask about an ML topic, or follow up on a brief  (📎, paste or drop images)", key="chat_box",
-                     accept_file="multiple", file_type=UPLOAD_TYPES)
+                     accept_file="multiple", file_type=UPLOAD_TYPES, submit_mode="disable")
 if st.session_state.pop("focus_chat", False):
     st.html(FOCUS_CHAT_JS, unsafe_allow_javascript=True)
 
@@ -660,17 +676,19 @@ if sent:
         st.session_state.memory_note = note
         st.rerun()
     drop_attachments()                       # they go with this turn; Stop / failure puts them back
-    thread = st.session_state.thread
+    thread, token = st.session_state.thread, object()
     with reg["lock"]:                        # one turn per conversation at a time, across tabs and sessions
         refused = thread in reg["threads"]
-        reg["threads"].add(thread)
+        if not refused:
+            reg["threads"][thread] = token
     if refused:
         st.session_state.turn_refused = True
         st.session_state.restore_prompt = prompt
         st.session_state.pending_images = images
         st.rerun()
+    st.session_state.turn_started = False
     try:
-        chat_turn(prompt, images)
-    finally:                                 # done, failed, stopped or tab closed: the conversation is free again
-        with reg["lock"]:
-            reg["threads"].discard(thread)
+        chat_turn(prompt, images, token)
+    finally:                                 # the worker frees the conversation when the turn ends; if it never
+        if not st.session_state.get("turn_started"):    # started, free it here
+            release(thread, token)

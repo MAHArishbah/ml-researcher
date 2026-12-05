@@ -15,6 +15,7 @@ def _spec(value: str) -> str:
 
 MAIN_MODEL = _spec(os.getenv("MAIN_MODEL") or os.getenv("RESEARCH_MODEL", "gemini-3.8-flash"))   # router, planner,
 RESEARCHER_MODEL = _spec(os.getenv("RESEARCHER_MODEL") or MAIN_MODEL)     # reviewer, synthesizer, answers | researchers
+RESEARCHER_EFFORT = os.getenv("RESEARCHER_EFFORT", "low")   # researchers' thinking: minimal | low | medium | high
 JUDGE_MODEL = _spec(os.getenv("JUDGE_MODEL") or MAIN_MODEL)               # evaluate: golden-set writer + DeepEval judge
 VISION_MODEL = _spec(os.getenv("VISION_MODEL") or RESEARCHER_MODEL)       # image captions during ingest
 WEB_SEARCH = os.getenv("WEB_SEARCH", "true").lower() == "true"          # allow /web questions (Gemini grounding)

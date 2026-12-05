@@ -12,7 +12,8 @@ import httpx
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 
-from .config import FAST_LLM_TIMEOUT, LLM_TIMEOUT, LOCATION, MAIN_MODEL, PROJECT, REPLY_TIMEOUT, RESEARCHER_MODEL
+from .config import (FAST_LLM_TIMEOUT, LLM_TIMEOUT, LOCATION, MAIN_MODEL, PROJECT, REPLY_TIMEOUT, RESEARCHER_EFFORT,
+                     RESEARCHER_MODEL)
 from .ratelimit import PACER
 
 PROVIDERS = ("google_genai", "anthropic")
@@ -73,7 +74,7 @@ def structured(llm, schema):
 # limit is REPLY_TIMEOUT (90 s)
 MAIN_LLM = chat_model(MAIN_MODEL, timeout=REPLY_TIMEOUT)
 FAST_LLM = chat_model(MAIN_MODEL, effort="low", timeout=FAST_LLM_TIMEOUT)
-RESEARCH_LLM = chat_model(RESEARCHER_MODEL, effort="low", timeout=FAST_LLM_TIMEOUT)    # tool-calling researchers
+RESEARCH_LLM = chat_model(RESEARCHER_MODEL, effort=RESEARCHER_EFFORT, timeout=FAST_LLM_TIMEOUT)    # tool-calling researchers
 
 
 def text_of(msg) -> str:
