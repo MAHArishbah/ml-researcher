@@ -628,3 +628,7 @@ All runtime data lives in `~/.ml_researcher/`: the vector database, saved conver
 - **`403 PERMISSION_DENIED`:** check `GOOGLE_CLOUD_PROJECT` and that the Vertex AI API is enabled.
 - **Indexing is slow or runs out of memory:** close VS Code; its language server can use several GB of WSL's memory. Lower `FILE_WORKERS` if you see many `429` (rate limit) errors.
 - **`chroma browse` shows nothing:** it can't read the database while an ingest is writing to it. Use `inspect_db.py`, or wait for the ingest to finish.
+
+## License
+
+[MIT](LICENSE): free to use, modify and distribute, with the copyright notice kept.
