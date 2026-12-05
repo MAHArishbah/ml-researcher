@@ -85,8 +85,9 @@ GOOGLE_GENAI_USE_VERTEXAI=TRUE
 GOOGLE_CLOUD_LOCATION=global
 MAIN_MODEL=google_genai:gemini-3.8-flash          # router, planner, reviewer, synthesizer, answers
                                                   # (gemini-3.7-flash if 3.8 drops requests: see Troubleshooting)
-RESEARCHER_MODEL=google_genai:gemini-3.5-flash-lite   # the 5 researchers + image captions
-                                                      # (gemini-3.5-flash follows the report formats more reliably)
+RESEARCHER_MODEL=google_genai:gemini-3.5-flash   # the 5 researchers + image captions
+                                                  # (3.7 Flash researchers made research turns ~2x slower: 4 s per call)
+RESEARCHER_EFFORT=low                             # researchers' thinking: minimal (3.5 only) | low | medium | high
 # Claude instead: MAIN_MODEL=anthropic:claude-sonnet-5-5 and ANTHROPIC_API_KEY=...  (embeddings stay on Gemini)
 EMBED_MODEL=gemini-embedding-2
 EMBED_DIM=768
@@ -115,7 +116,9 @@ LOG_TO_GCP=true                          # optional, see Monitoring
 | `RERANK_MODEL` | `rerank-v5.0-pro` | Cohere rerank model |
 | `RERANK_CANDIDATES` | `15` | candidates from fused vector + keyword search that the reranker orders; the top 5 are returned |
 | `COHERE_RPM` | `9` | rerank calls per minute (a Cohere Trial key allows 10; past that, calls fail and search keeps the fused order); `0` = no limit |
-| `MAIN_MODEL`, `RESEARCHER_MODEL` | Gemini 3.8 Flash, 3.5 Flash Lite | `provider:model` (`google_genai:…` or `anthropic:…`); a bare name means Gemini |
+| `MAIN_MODEL`, `RESEARCHER_MODEL` | Gemini 3.8 Flash, 3.5 Flash | `provider:model` (`google_genai:…` or `anthropic:…`); a bare name means Gemini |
+| `RESEARCHER_EFFORT` | `low` | researchers' thinking level: `minimal` (3.5 Flash only; 3.7 Flash rejects it), `low`, `medium`, `high` |
+| `MATH_CHECK`, `MATH_CHECK_MAX` | `auto`, `12` | re-derive the key results of derivation-heavy replies with SymPy (see Math check): `auto`, `always` or `off`; results checked per reply |
 | `JUDGE_MODEL`, `VISION_MODEL` | `MAIN_MODEL`, `RESEARCHER_MODEL` | eval judge and question writer; image captions (any multimodal model) |
 | `CODE_DIRS` | `/mnt/e/AI_ML/Prac` | folders of your own code for the code index (comma-separated) |
 | `WEB_SEARCH` | `true` | allow `/web` questions (Gemini Google Search, Gemini models only, strict guardrails) |
@@ -214,7 +217,7 @@ streamlit run ui.py
 - **Only the latest state is kept.** LangGraph saves a checkpoint after every step of every turn; once a turn finishes, the conversation's older checkpoints and the researchers' sub-run checkpoints are deleted (`prune` in `conversations.py`), and the app does the same for every idle conversation when it starts. Storage then grows with the number of messages, not with turns × steps. Stop and failure rollback still work, since a running conversation is never pruned; what's lost is stepping back to older steps, which the app never does.
 - Replies stream in as they're written, with LaTeX rendered. If a reply call is retried, the text from the failed attempt is cleared instead of staying above the new one.
 - **⏹ Stop** cancels a reply mid-way and puts your prompt back in the box to edit. A turn that **fails** (for example after every retry timed out) is undone the same way: the conversation is left unchanged, the error is shown, and your question is back in the box to resend.
-- **One turn per conversation at a time.** Sending in a conversation whose turn is still running in another tab is refused (the question goes back in the box): two turns started from the same saved state would overwrite each other's reply. The terminal chat (`ml_researcher.chat`) doesn't take part in this check.
+- **One turn per conversation at a time.** The chat box is disabled while a turn runs (Streamlit's default would let a resend start a second turn alongside the first); use **⏹ Stop** to change the question. Sending in a conversation whose turn is still running in another tab is refused (the question goes back in the box): two turns started from the same saved state would overwrite each other's reply. The conversation is freed by the turn itself when it ends, or as soon as Stop rolls it back. The terminal chat (`ml_researcher.chat`) doesn't take part in this check.
 - **Unanswered questions.** A turn that dies without being undone (the app restarted mid-turn, say) leaves its question with no reply. A conversation holding such questions shows a warning with **Remove unanswered questions**; a question left at the end goes back in the box.
 - **Copy** under every prompt opens its raw text (markdown and LaTeX source) with a copy icon; under every reply the menu is **Copy / PDF** and also has **⬇ PDF** (see PDF export below).
 - While a research turn runs, each finished researcher lists what it found (links, your files) under its step.
@@ -238,7 +241,7 @@ Attach images with **📎** in the chat box (on a phone it also offers the camer
 
 ### Math check
 
-After a brief or answer with real derivations (6 or more display equations, or any when you ask to derive or prove something), one sandbox call re-derives its key results **independently** with SymPy (at most `MATH_CHECK_MAX`, default 12, favouring the last step of each derivation and the conclusions drawn from it) and appends a **Math check** section: how many results were verified, and for each wrong one the correct formula and the step where the text slipped. The reply has already streamed by then; the status shows "Checking the math…" and the section appears when it finishes. It runs in the provider's hosted sandbox (nothing executes locally) and adds roughly 1-2 minutes to derivation-heavy turns. If it fails or no code ran, the reply is left as it is. `MATH_CHECK=off` turns it off, `always` checks every reply. Log event: `math_check` (verified / wrong / unchecked counts).
+After a brief or answer with real derivations (3 or more display equations, or any when you ask to derive, prove or work something out from scratch), one sandbox call re-derives its key results **independently** with SymPy (at most `MATH_CHECK_MAX`, default 12, favouring the last step of each derivation and the conclusions drawn from it) and appends a **Math check** section: how many results were verified, and for each wrong one the correct formula and the step where the text slipped. The reply has already streamed by then; the status shows "Checking the math…" and the section appears when it finishes. It runs in the provider's hosted sandbox (nothing executes locally) and adds roughly 1-2 minutes to derivation-heavy turns. If it fails or no code ran, the reply is left as it is. `MATH_CHECK=off` turns it off, `always` checks every reply. Log event: `math_check` (verified / wrong / unchecked counts).
 
 On the posterior-mean brief of 5 December it found both errors a manual review had found (the VP velocity and the Example 2 flow-matching velocity) and verified the other key results.
 
@@ -613,6 +616,8 @@ All runtime data lives in `~/.ml_researcher/`: the vector database, saved conver
     || echo "no reply"; done
   ```
   On 1 November, 20–40% of `gemini-3.8-flash` requests were dropped from three different networks while `gemini-3.7-flash` and the 3.5–3.6 models dropped none. Google's status page stayed green. Switch the main model in `.env` to one that drops nothing, restart, and try the newer model again later. A real quota limit looks different: an instant `429 RESOURCE_EXHAUSTED`.
+- **`403 PERMISSION_DENIED: Access requires an eligible paid billing account in a supported region`.** The model is gated: on 5 December 2026 `gemini-4-neon` returned this for a project on promotional credits, even though Model Garden lists it. Upgrading the billing account may move charges off your credits (Google's free-trial credit doesn't cover the Gemini platform for accounts that sign up or upgrade on or after 16 November 2026), so check **Billing → Credits** first. Switch `MAIN_MODEL` back to a Flash model.
+- **Every turn fails with `429 RESOURCE_EXHAUSTED` on a newly released model.** New models often start with very little capacity for a project: on 5 December 2026 `gemini-4-hydrogen` refused most calls of each turn. Don't keep resending (each turn is several refused requests); switch back to a Flash model and try again in a few days, or check **IAM & Admin → Quotas** for the model's per-minute limit.
 - **`Network is unreachable` (Errno 101) or `ConnectError` in the log.** The machine briefly had no route out; this comes from the Linux kernel, not from Google. If it keeps happening, restart WSL's network with `wsl --shutdown` in PowerShell.
 - **`oauth2.googleapis.com ... Read timed out`** or "network error during authentication". The hourly renewal of your gcloud access token got no reply. The router falls back to routing in code; resend if a later step failed.
 
