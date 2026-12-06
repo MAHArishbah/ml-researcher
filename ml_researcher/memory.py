@@ -14,7 +14,6 @@ last_accessed = now, so what keeps being useful stays fresh. Reflection: once th
 reflection add up to MEMORY_REFLECT_AT importance, the model writes up to 3 insights that cite them; they are
 stored as kind=reflection and recalled like any other memory.
 """
-import json
 import logging
 import re
 import threading
@@ -26,7 +25,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from .config import (EMBED_DIM, EMBED_MODEL, MEMORY_CANDIDATES, MEMORY_DECAY, MEMORY_FILE, MEMORY_REFLECT_AT,
-                     MEMORY_TOP_K, MEMORY_WEIGHTS, private_dir)
+                     MEMORY_TOP_K, MEMORY_WEIGHTS, read_json, write_json)
 from .embeddings import embed
 from .llm import RESEARCH_LLM, structured
 from .prompts import prompt
@@ -81,23 +80,17 @@ def _collection():
 # ---------- profile (key-value JSON) ----------
 
 def profile() -> dict:
-    try:
-        data = json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+    with _lock:
+        data = read_json(MEMORY_FILE)
     return {k: v for k, v in data.items() if not k.startswith("_")}        # "_..." keys are bookkeeping
 
 
 def _raw() -> dict:
-    try:
-        return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+    return read_json(MEMORY_FILE)
 
 
 def _save(data: dict) -> None:
-    private_dir(MEMORY_FILE.parent)
-    MEMORY_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_json(MEMORY_FILE, data, indent=2)
 
 
 def set_profile(key: str, value: str | None) -> None:
@@ -130,13 +123,15 @@ def add(text: str, importance: int, kind: str, thread_id: str = "", sources: lis
         col.add(ids=[mid], embeddings=[vector], documents=[text],
                 metadatas=[{"importance": int(importance), "kind": kind, "created": now, "last_accessed": now,
                             "thread_id": thread_id, "sources": ",".join(sources or [])}])
+        should_reflect = False
         if kind != "reflection":                    # what reflection is about: events, not earlier insights
             data = _raw()
             data["_since_reflection"] = data.get("_since_reflection", 0) + int(importance)
             _save(data)
+            should_reflect = data["_since_reflection"] >= MEMORY_REFLECT_AT
     log.info("memory added", extra={"json_fields": {"event": "memory_write", "memory_id": mid, "kind": kind,
                                                     "importance": importance}})
-    if kind != "reflection" and _raw().get("_since_reflection", 0) >= MEMORY_REFLECT_AT:
+    if should_reflect:
         reflect()
     return mid
 
@@ -248,15 +243,18 @@ def command(text: str) -> str | None:
 
 def all_memories() -> list:
     """Every memory, newest first, for the sidebar."""
-    got = _collection().get(include=["documents", "metadatas"])
+    with _lock:
+        got = _collection().get(include=["documents", "metadatas"])
     rows = [{"id": i, "text": d, **m} for i, d, m in zip(got["ids"], got["documents"], got["metadatas"], strict=True)]
     return sorted(rows, key=lambda r: -r["created"])
 
 
 def delete(memory_id: str) -> None:
-    _collection().delete(ids=[memory_id])
+    with _lock:
+        _collection().delete(ids=[memory_id])
 
 
 def forget_thread(thread_id: str) -> None:
     """Delete the memories that came from one conversation (when that conversation is deleted)."""
-    _collection().delete(where={"thread_id": thread_id})
+    with _lock:
+        _collection().delete(where={"thread_id": thread_id})

@@ -7,7 +7,7 @@ and the reviewer's python follow-ups are dropped.
 """
 import warnings
 from dataclasses import dataclass
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -40,12 +40,19 @@ class GeminiSandbox:
     code_execution_result blocks."""
 
     def __init__(self, spec: str):
-        from .llm import chat_model
+        self.spec = spec
         self.name = f"gemini code execution ({spec})"
-        self.llm = chat_model(spec, effort="low", timeout=SANDBOX_TIMEOUT).bind_tools([{"code_execution": {}}])
+        self._llm = None
+
+    def _model(self):
+        if self._llm is None:
+            from .llm import chat_model
+            llm = chat_model(self.spec, effort="low", timeout=SANDBOX_TIMEOUT)
+            self._llm = llm.bind_tools([{"code_execution": {}}])
+        return self._llm
 
     def run(self, system: str, prompt: str) -> SandboxRun:
-        reply = self.llm.invoke([SystemMessage(system), HumanMessage(prompt)])
+        reply = self._model().invoke([SystemMessage(system), HumanMessage(prompt)])
         code, out, prose = [], [], []
         for b in _blocks(reply.content):
             if isinstance(b, str):
@@ -63,15 +70,21 @@ class AnthropicSandbox:
     """Claude's server-side code execution tool: server_tool_use blocks carry the code (or shell command),
     *code_execution_tool_result blocks carry stdout/stderr."""
 
-    TOOL = {"type": "code_execution_20260521", "name": "code_execution"}
+    TOOL: ClassVar[dict] = {"type": "code_execution_20260521", "name": "code_execution"}
 
     def __init__(self, spec: str):
-        from .llm import chat_model
+        self.spec = spec
         self.name = f"claude code execution ({spec})"
-        self.llm = chat_model(spec, effort="low", timeout=SANDBOX_TIMEOUT).bind_tools([self.TOOL])
+        self._llm = None
+
+    def _model(self):
+        if self._llm is None:
+            from .llm import chat_model
+            self._llm = chat_model(self.spec, effort="low", timeout=SANDBOX_TIMEOUT).bind_tools([self.TOOL])
+        return self._llm
 
     def run(self, system: str, prompt: str) -> SandboxRun:
-        reply = self.llm.invoke([SystemMessage(system), HumanMessage(prompt)])
+        reply = self._model().invoke([SystemMessage(system), HumanMessage(prompt)])
         code, out, prose = [], [], []
         for b in _blocks(reply.content):
             if isinstance(b, str):

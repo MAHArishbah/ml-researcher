@@ -1,0 +1,17 @@
+{
+  "params": {
+    "cmd": "router",
+    "set": "/mnt/e/AI_ML/Prac/researchAgent/evals/router.jsonl",
+    "limit": null,
+    "min_accuracy": 0.0,
+    "workers": 2
+  },
+  "summary": {
+    "accuracy": 1.0,
+    "per_route": {
+      "answer": 1.0,
+      "export": 1.0,
+      "research": 1.0
+    }
+  }
+}

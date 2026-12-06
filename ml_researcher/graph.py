@@ -39,7 +39,7 @@ from . import cache, memory, urlreader, websearch
 from .config import MAIN_MODEL, MATH_CHECK, MATH_CHECK_MAX, SUMMARY_TRIGGER_TOKENS
 from .guards import (action_key, call_key, digest, filter_urls, find_urls, is_empty, outcome, source_urls,
                      suspicious)
-from .llm import FAST_LLM, MAIN_LLM, RESEARCH_LLM, chat_model, provider_of, structured, text_of
+from .llm import FAST_LLM, MAIN_LLM, RESEARCH_LLM, LazyChatModel, provider_of, structured, text_of
 from .prompts import prompt
 from .sandbox import get_sandbox
 from .tools import arxiv_search, github_search, search_local_notes, search_my_code, youtube_search
@@ -47,7 +47,7 @@ from .tools import arxiv_search, github_search, search_local_notes, search_my_co
 log = logging.getLogger("ml_researcher.graph")
 # low effort like FAST_LLM, but the 90 s silence limit: summarising an article part or a long conversation is
 # one non-streamed call whose reply only arrives when it is complete. Shares the rate limiter like every model.
-LONG_LLM = chat_model(MAIN_MODEL, effort="low")
+LONG_LLM = LazyChatModel(lambda: MAIN_MODEL, effort="low")
 
 MAX_TOOL_CALLS = 3               # per researcher run: the suggested query + up to 2 refinements
 MAX_REPEATS = 2                  # repeated calls/results before the researcher must stop searching
@@ -418,8 +418,14 @@ def _log_tool(name: str, args: dict, result, started: float | None = None) -> No
 
 def make_researcher(tool, source: str, report: str):
     name = tool.__name__
-    llm = RESEARCH_LLM.bind_tools([tool])
     base = prompt("RESEARCHER", source=source, tool=name, report=report)
+    cached = {"src": None, "bound": None}
+
+    def _tool_llm():
+        if cached["src"] is not RESEARCH_LLM:
+            cached["src"] = RESEARCH_LLM
+            cached["bound"] = RESEARCH_LLM.bind_tools([tool])
+        return cached["bound"]
 
     def call_model(state: ToolLoopState) -> dict:
         attempts = state.get("attempts", [])
@@ -430,7 +436,7 @@ def make_researcher(tool, source: str, report: str):
             msg = RESEARCH_LLM.invoke([SystemMessage(f"{base}\n\n{FINAL_NOTE}"),
                                        HumanMessage(f"{state['task']}\n\nTool results:\n{results or '(none)'}")])
             return {"messages": [msg], "stop": True}
-        return {"messages": [llm.invoke([SystemMessage(base + _attempt_history(attempts))] + state["messages"])]}
+        return {"messages": [_tool_llm().invoke([SystemMessage(base + _attempt_history(attempts))] + state["messages"])]}
 
     def run_tools(state: ToolLoopState) -> dict:
         attempts, repeats = list(state.get("attempts", [])), state.get("repeats", 0)
@@ -724,8 +730,11 @@ SYNTH_PROMPT = prompt("SYNTH")
 
 def synthesizer(state: ResearchState) -> dict:
     images = _image_blocks(state)                    # this turn's attached images, if any
-    reply, key = _busy_retry("synthesizer", lambda: _research_call(state, MAIN_LLM, SYNTH_PROMPT, images=images))
-    cache.drop(key)                                  # last use of this turn's findings cache
+    key = cache.key_for("research", BRIEF_SYSTEM, [HumanMessage(_first_pass(state))])
+    try:
+        reply, _ = _busy_retry("synthesizer", lambda: _research_call(state, MAIN_LLM, SYNTH_PROMPT, images=images))
+    finally:
+        cache.drop(key)                              # last use of this turn's findings cache
     allowed = (state.get("allowed_urls") or []) + ([state["page_url"]] if state.get("page_url") else [])
     brief = _only_known_links(text_of(reply), allowed, "synthesizer")
     return {"brief": brief, "messages": [AIMessage(content=brief)]}
@@ -805,7 +814,10 @@ def answer(state: ResearchState) -> dict:
 # ---------- math check (after the reply is written) ----------
 MATH_CHECK_PROMPT = prompt("MATH_CHECK", n=MATH_CHECK_MAX)
 MAX_MATH_TEXT = 60_000                   # characters of the reply sent to the sandbox
-_DISPLAY_MATH = re.compile(r"\$\$|\\\[|\\begin\{(?:equation|align|gather)")
+_CODE_SPAN = re.compile(r"```.*?```|`[^`\n]+`", re.S)
+_DISPLAY_MATH = re.compile(
+    r"\$\$.+?\$\$|\\\[.+?\\\]|\\begin\{(?P<env>equation|align|gather|multline)\*?\}.*?\\end\{(?P=env)\*?\}",
+    re.S)
 _DERIVE_WORDS = re.compile(r"\b(deriv\w*|prove|proof|show that|from scratch|closed.form)\b", re.I)
 _CHECK_LINE = re.compile(r"CHECK\s*\|\|\s*(VERIFIED|WRONG|UNCHECKED)\s*\|\|\s*(.+?)\s*(?:\|\|\s*(.*))?$", re.M)
 MATH_HEADING = "## Math check"
@@ -817,8 +829,9 @@ def wants_math_check(reply: str, request: str, mode: str = MATH_CHECK) -> bool:
         return False
     if mode == "always":
         return True
-    blocks = len(_DISPLAY_MATH.findall(reply))
-    return blocks >= 6 or (blocks >= 1 and bool(_DERIVE_WORDS.search(request)))   # "$$" counts twice per block
+    prose = _CODE_SPAN.sub("", reply)
+    blocks = sum(1 for _ in _DISPLAY_MATH.finditer(prose))
+    return blocks >= 3 or (blocks >= 1 and bool(_DERIVE_WORDS.search(request)))
 
 
 def parse_checks(text: str) -> list:
@@ -878,7 +891,9 @@ def math_check(state: ResearchState) -> dict:
     if not checks or not run.code:                     # no code ran: nothing was really verified
         return {}
     _flag("math check", run.output + run.prose)
-    text = f"{reply.rstrip()}\n\n{math_section(checks)}"
+    seen = [u for m in state["messages"] for u in find_urls(text_of(m))]
+    section = _only_known_links(math_section(checks), seen, "math_check")
+    text = f"{reply.rstrip()}\n\n{section}"
     update = {"messages": [AIMessage(content=text, id=last.id)]}   # same id: replaces the reply in place
     if state.get("brief") and text_of(last) == state["brief"]:
         update["brief"] = text                         # keep brief == its message (the answer step relies on it)

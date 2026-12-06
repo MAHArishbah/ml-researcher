@@ -8,12 +8,22 @@ Supported providers: google_genai (Gemini on Vertex AI) and anthropic (Claude, n
 Provider-specific extras live behind their own small interfaces: sandbox.py (hosted Python) and cache.py
 (prompt caching).
 """
+import threading
+
 import httpx
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 
-from .config import (FAST_LLM_TIMEOUT, LLM_TIMEOUT, LOCATION, MAIN_MODEL, PROJECT, REPLY_TIMEOUT, RESEARCHER_EFFORT,
-                     RESEARCHER_MODEL)
+from .config import (
+    FAST_LLM_TIMEOUT,
+    LLM_TIMEOUT,
+    LOCATION,
+    MAIN_MODEL,
+    REPLY_TIMEOUT,
+    RESEARCHER_EFFORT,
+    RESEARCHER_MODEL,
+    require_gcp_project,
+)
 from .ratelimit import PACER
 
 PROVIDERS = ("google_genai", "anthropic")
@@ -36,7 +46,7 @@ def _provider_kwargs(provider: str, effort: str | None) -> dict:
         # The SDK also sends `timeout` to Google as X-Server-Timeout, a deadline on the WHOLE request, which would
         # cut long streamed answers. Setting the header ourselves keeps Google's deadline generous while `timeout`
         # still limits silence on the connection locally.
-        kw = {"vertexai": True, "project": PROJECT, "location": LOCATION,
+        kw = {"vertexai": True, "project": require_gcp_project(), "location": LOCATION,
               "additional_headers": {"X-Server-Timeout": str(SERVER_DEADLINE)},
               "client_args": {"limits": FRESH_CONNECTIONS, "event_hooks": {"request": [_pace_request]}}}
         return {**kw, "thinking_level": effort} if effort else kw
@@ -57,9 +67,31 @@ def chat_model(spec: str, effort: str | None = None, timeout: float = LLM_TIMEOU
                            **_provider_kwargs(provider, effort))
 
 
+class LazyChatModel:
+    """Defers init_chat_model() until first use, keeping CLI startup and unit-test imports fast and credential-free."""
+
+    def __init__(self, spec_fn, effort: str | None = None, timeout: float = LLM_TIMEOUT):
+        self._spec_fn, self._effort, self._timeout = spec_fn, effort, timeout
+        self._real: BaseChatModel | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def bound(self) -> BaseChatModel:
+        if self._real is None:
+            with self._lock:
+                if self._real is None:
+                    self._real = chat_model(self._spec_fn(), effort=self._effort, timeout=self._timeout)
+        return self._real
+
+    def __getattr__(self, name: str):
+        return getattr(self.bound, name)
+
+
 def provider_of(llm) -> str:
-    """Provider behind a chat model (also through .bind_tools / .with_structured_output wrappers)."""
-    llm = getattr(llm, "bound", llm) #returns langchain's runnablebinding having real model in .bound
+    """Provider behind a chat model (also through LazyChatModel / .bind_tools / .with_structured_output wrappers)."""
+    if isinstance(llm, LazyChatModel) and llm._real is None:
+        return llm._spec_fn().split(":", 1)[0]
+    llm = getattr(llm, "bound", llm)          # RunnableBinding / LazyChatModel keep the real model in .bound
     name = type(llm).__name__
     return {"ChatGoogleGenerativeAI": "google_genai", "ChatAnthropic": "anthropic"}.get(name, name)
 
@@ -72,9 +104,9 @@ def structured(llm, schema):
 
 # writes what the user reads (briefs, answers); it thinks silently before its first token, so its silence
 # limit is REPLY_TIMEOUT (90 s)
-MAIN_LLM = chat_model(MAIN_MODEL, timeout=REPLY_TIMEOUT)
-FAST_LLM = chat_model(MAIN_MODEL, effort="low", timeout=FAST_LLM_TIMEOUT)
-RESEARCH_LLM = chat_model(RESEARCHER_MODEL, effort=RESEARCHER_EFFORT, timeout=FAST_LLM_TIMEOUT)    # tool-calling researchers
+MAIN_LLM = LazyChatModel(lambda: MAIN_MODEL, timeout=REPLY_TIMEOUT)
+FAST_LLM = LazyChatModel(lambda: MAIN_MODEL, effort="low", timeout=FAST_LLM_TIMEOUT)
+RESEARCH_LLM = LazyChatModel(lambda: RESEARCHER_MODEL, effort=RESEARCHER_EFFORT, timeout=FAST_LLM_TIMEOUT)
 
 
 def text_of(msg) -> str:

@@ -6,7 +6,7 @@ from pathlib import Path
 import vertexai
 from vertexai import rag
 
-from .config import PROJECT, RAG_CORPUS_NAME, RAG_LOCATION
+from .config import RAG_CORPUS_NAME, RAG_LOCATION, require_gcp_project
 from .readers import read_file
 
 _corpus, _lock = None, threading.Lock()
@@ -16,7 +16,7 @@ def _corpus_name() -> str:
     global _corpus
     with _lock:
         if _corpus is None:
-            vertexai.init(project=PROJECT, location=RAG_LOCATION)
+            vertexai.init(project=require_gcp_project(), location=RAG_LOCATION)
             _corpus = next((c.name for c in rag.list_corpora()
                             if c.display_name == RAG_CORPUS_NAME), None)
             if _corpus is None:

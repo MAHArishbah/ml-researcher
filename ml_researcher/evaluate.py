@@ -42,10 +42,36 @@ KS = (1, 3, 5, 10)
 MIN_CHARS = 500                  # skip tiny chunks (titles, captions) as question sources
 DUPLICATE_SIM = 0.97             # a multi-hop partner this similar is a copy, not a second hop
 WORKERS = 4                      # default parallel LLM/search calls (--workers)
+GENERATION_METRICS = ("faithfulness", "answer_relevancy", "answer_correctness")
 
-WRITER = chat_model(JUDGE_MODEL, effort="low")      # writes the golden Q/A pairs
-JUDGE = chat_model(JUDGE_MODEL, effort="low")       # DeepEval judge
-ANSWERER = chat_model(MAIN_MODEL, effort="low")     # produces the answers under test (the app's model)
+WRITER = None                    # lazy: `evaluate retrieval` and unit tests never instantiate chat models
+JUDGE = None
+ANSWERER = None
+_model_lock = threading.Lock()
+
+
+def _writer():
+    global WRITER
+    with _model_lock:
+        if WRITER is None:
+            WRITER = chat_model(JUDGE_MODEL, effort="low")
+    return WRITER
+
+
+def _judge():
+    global JUDGE
+    with _model_lock:
+        if JUDGE is None:
+            JUDGE = chat_model(JUDGE_MODEL, effort="low")
+    return JUDGE
+
+
+def _answerer():
+    global ANSWERER
+    with _model_lock:
+        if ANSWERER is None:
+            ANSWERER = chat_model(MAIN_MODEL, effort="low")
+    return ANSWERER
 
 
 # ---------------------------------------------------------------- golden set
@@ -101,10 +127,11 @@ def _write_item(cand: dict) -> dict | None:
     else:
         msgs = [SystemMessage(MULTI_PROMPT),
                 HumanMessage(f"Passage A:\n{hops[0]['text']}\n\nPassage B:\n{hops[1]['text']}")]
+    from .graph import _busy_retry
     qa = None
     for attempt in (1, 2):                                   # occasional empty/invalid JSON: retry once
         try:
-            qa = structured(WRITER, QA).invoke(msgs)
+            qa = _busy_retry("eval_writer", lambda: structured(_writer(), QA).invoke(msgs))
             break
         except Exception as e:
             if attempt == 2:
@@ -328,23 +355,26 @@ def retrieval(args):
 ANSWER_PROMPT = prompt("EVAL_ANSWER")
 
 
-NEIGHBORS = {"n": 0}             # --neighbors: the best n hits come with the chunks around them
+NEIGHBORS = {"n": config.NEIGHBOR_HITS}   # --neighbors: the best n hits come with the chunks around them
 
 
 def _answer(item: dict, top_k: int) -> dict:
+    from .graph import _busy_retry
     hits = store_chroma.search(item["question"], top_k=top_k, neighbors=NEIGHBORS["n"])
     contexts = [h["text"] for h in hits]                  # exactly what the agent's notes tool sees
     notes = "\n\n".join(f"[{n}] ({h['name']})\n{h['text']}" for n, h in enumerate(hits, 1))
-    reply = ANSWERER.invoke([SystemMessage(ANSWER_PROMPT),
-                           HumanMessage(f"Excerpts:\n{notes}\n\nQuestion: {item['question']}")])
+    reply = _busy_retry("eval_answer", lambda: _answerer().invoke(
+        [SystemMessage(ANSWER_PROMPT), HumanMessage(f"Excerpts:\n{notes}\n\nQuestion: {item['question']}")]))
     return {"contexts": contexts, "answer": text_of(reply)}
 
 
 def _deepeval_judge():
     from deepeval.models import DeepEvalBaseLLM
 
+    from .graph import _busy_retry, _is_busy
+
     class LangChainJudge(DeepEvalBaseLLM):
-        """DeepEval judge backed by any LangChain chat model (JUDGE_MODEL)."""
+        """DeepEval judge backed by any LangChain chat model (JUDGE_MODEL), with 429 backoff."""
 
         def __init__(self, llm):
             self.llm = llm
@@ -356,12 +386,13 @@ def _deepeval_judge():
         def generate(self, prompt: str, schema=None):
             if schema is not None:
                 try:
-                    out = structured(self.llm, schema).invoke(prompt)
+                    out = _busy_retry("eval_judge", lambda: structured(self.llm, schema).invoke(prompt))
                     if out is not None:
                         return out
-                except Exception:
-                    pass                                     # fall back to raw JSON text, parsed by DeepEval
-            return text_of(self.llm.invoke(prompt))
+                except Exception as e:
+                    if _is_busy(e):
+                        raise                                # don't fire a second call into an exhausted quota
+            return text_of(_busy_retry("eval_judge", lambda: self.llm.invoke(prompt)))
 
         async def a_generate(self, prompt: str, schema=None):
             return self.generate(prompt, schema)
@@ -369,7 +400,7 @@ def _deepeval_judge():
         def get_model_name(self):
             return JUDGE_MODEL
 
-    return LangChainJudge(JUDGE)
+    return LangChainJudge(_judge())
 
 
 def _metrics(judge) -> dict:
@@ -388,17 +419,29 @@ def _metrics(judge) -> dict:
     }
 
 
-def _evaluate_one(item: dict, top_k: int, judge) -> dict:
+def _row_complete(row: dict) -> bool:
+    """A generation row is complete only when the answer and all three DeepEval metric scores succeeded."""
+    return "error" not in row and all(row.get(m) is not None for m in GENERATION_METRICS)
+
+
+def _evaluate_one(item: dict, top_k: int, judge, prior: dict | None = None) -> dict:
     from deepeval.test_case import LLMTestCase
 
     row = {"qid": item["qid"], "type": item["type"], "question": item["question"]}
-    try:
-        row.update(_answer(item, top_k))
-    except Exception as e:
-        return {**row, "error": f"answer: {type(e).__name__}: {e}"}
+    if prior and "error" not in prior and "answer" in prior and "contexts" in prior:
+        row["contexts"], row["answer"] = prior["contexts"], prior["answer"]
+    else:
+        try:
+            row.update(_answer(item, top_k))
+        except Exception as e:
+            return {**row, "error": f"answer: {type(e).__name__}: {e}"}
     case = LLMTestCase(input=item["question"], actual_output=row["answer"],
                        expected_output=item["reference_answer"], retrieval_context=row["contexts"])
     for name, metric in _metrics(judge).items():               # fresh metric objects: they hold state
+        if prior and prior.get(name) is not None:
+            row[name] = prior[name]
+            row[f"{name}_reason"] = prior.get(f"{name}_reason", "")
+            continue
         try:
             metric.measure(case, _show_indicator=False)
             row[name] = metric.score
@@ -415,22 +458,30 @@ def generation(args):
     judge = _deepeval_judge()
     run = Path(args.resume) if args.resume else _run_dir("generation")
     partial = run / "per_query.jsonl"
-    done = load_golden(partial) if partial.exists() else []          # rows finished by an earlier attempt
-    done_ids = {r["qid"] for r in done}
-    todo = [it for it in golden if it["qid"] not in done_ids]
-    print(f"{run} | {len(done)} already done, {len(todo)} to go")
+    existing = load_golden(partial) if partial.exists() else []      # rows from an earlier attempt
+    done_by_id = {r["qid"]: r for r in existing if _row_complete(r)}
+    prior_by_id = {r["qid"]: r for r in existing if r["qid"] not in done_by_id}
+    todo = [it for it in golden if it["qid"] not in done_by_id]
+    if partial.exists() and len(done_by_id) != len(existing):        # drop incomplete rows before re-appending
+        with partial.open("w", encoding="utf-8") as f:
+            for r in done_by_id.values():
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    print(f"{run} | {len(done_by_id)} complete, {len(todo)} to go"
+          + (f" ({len(prior_by_id)} retrying failed metrics)" if prior_by_id else ""))
     lock = threading.Lock()
 
     def evaluate_and_append(item):                    # each row is saved as soon as it's judged
-        row = _evaluate_one(item, args.top_k, judge)
+        row = _evaluate_one(item, args.top_k, judge, prior=prior_by_id.get(item["qid"]))
         with lock, partial.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         return row
 
     with ThreadPoolExecutor(args.workers) as ex:
-        rows = done + list(tqdm(ex.map(evaluate_and_append, todo),
-                                total=len(todo), desc="answer + judge", dynamic_ncols=True))
-    names = ["faithfulness", "answer_relevancy", "answer_correctness"]
+        fresh = list(tqdm(ex.map(evaluate_and_append, todo),
+                          total=len(todo), desc="answer + judge", dynamic_ncols=True))
+    by_id = {**done_by_id, **{r["qid"]: r for r in fresh}}
+    rows = [by_id[it["qid"]] for it in golden if it["qid"] in by_id]
+    names = list(GENERATION_METRICS)
     summary = {}
     for g in ("all", "single", "multi_hop"):
         sub = [r for r in rows if g in ("all", r["type"])]
@@ -486,9 +537,10 @@ def pilot(args):
 
     done = set(ctx.indexed_files())
     todo = [p for p in paths if p not in done]
-    n_chunks = sum(base_counts.get(p, 0) for p in todo)
-    print(f"{ctx.name}: {len(done)} files done, {len(todo)} to go: about {len(todo) + n_chunks:,} requests "
-          f"(~{(len(todo) + n_chunks) / max(config.BATCH_RPS, 0.01) / 60:.0f} min at {config.BATCH_RPS}/s)")
+    embed_reqs = sum(math.ceil(base_counts.get(p, 0) / max(config.EMBED_BATCH, 1)) for p in todo)
+    n_reqs = len(todo) + embed_reqs
+    print(f"{ctx.name}: {len(done)} files done, {len(todo)} to go: about {n_reqs:,} requests "
+          f"(~{n_reqs / max(config.BATCH_RPS, 0.01) / 60:.0f} min at {config.BATCH_RPS}/s)")
     if args.dry_run:
         return
     from . import context
@@ -634,7 +686,7 @@ def main():
     sub.choices["retrieval"].add_argument("--index", default="main",
                                           help="main, pilot_base or pilot_ctx (see the pilot command)")
     sub.choices["generation"].add_argument("--top-k", type=int, default=5, help="passages given to the answerer")
-    sub.choices["generation"].add_argument("--neighbors", type=int, default=0,
+    sub.choices["generation"].add_argument("--neighbors", type=int, default=config.NEIGHBOR_HITS,
                                            help="the best N passages also get the chunk before and after them")
     sub.choices["generation"].add_argument("--resume", default=None,
                                            help="run folder of an interrupted generation run: skip finished questions")

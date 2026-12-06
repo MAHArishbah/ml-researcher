@@ -1,12 +1,25 @@
-from dotenv import load_dotenv
-from pathlib import Path
+import json
+import logging
 import os
+import tempfile
+from pathlib import Path
+
+from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 
 
-PROJECT=os.environ["GOOGLE_CLOUD_PROJECT"]
-LOCATION=os.getenv("GOOGLE_CLOUD_LOCATION","global")
+PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT", "")
+LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION", "global")
+
+
+def require_gcp_project() -> str:
+    """GOOGLE_CLOUD_PROJECT on first Google Cloud call, so non-Google providers and offline tests import cleanly."""
+    if PROJECT:
+        return PROJECT
+    if p := os.getenv("GOOGLE_CLOUD_PROJECT", ""):
+        return p
+    raise RuntimeError("GOOGLE_CLOUD_PROJECT is not set (add it to .env for Vertex AI / Cloud Logging)")
 
 def _spec(value: str) -> str:
     """Models are "provider:model" (e.g. "anthropic:claude-sonnet-5-5"); a bare name means Gemini."""
@@ -29,6 +42,7 @@ DOCS_DIR = Path(os.getenv("LOCAL_DOCS_DIR", "/mnt/e/AI_ML"))
 CHROMA_DIR = Path(os.path.expanduser(os.getenv("CHROMA_DIR", "~/.ml_researcher/chroma")))
 EMBED_MODEL = os.getenv("EMBED_MODEL", "gemini-embedding-2")
 EMBED_DIM = int(os.getenv("EMBED_DIM", "768"))
+EMBED_BATCH = int(os.getenv("EMBED_BATCH", "64"))                        # chunks sent per embed_content call
 EMBED_WORKERS = int(os.getenv("EMBED_WORKERS", "4"))
 FILE_WORKERS = int(os.getenv("FILE_WORKERS", "2"))
 HYBRID = os.getenv("HYBRID_SEARCH", "true").lower() == "true"
@@ -36,7 +50,7 @@ HNSW_EF_SEARCH = int(os.getenv("HNSW_EF_SEARCH", "100"))
 # Retrieval upgrades (see README "Retrieval upgrades"):
 CONTEXT_HEADERS = os.getenv("CONTEXT_HEADERS", "false").lower() == "true"   # embed chunks with a document summary
 MULTI_QUERY = int(os.getenv("MULTI_QUERY", "0"))                         # extra rewordings per notes search (0 = off)
-NEIGHBOR_HITS = int(os.getenv("NEIGHBOR_HITS", "0"))                     # top hits returned with the chunks around them
+NEIGHBOR_HITS = int(os.getenv("NEIGHBOR_HITS", "2"))                     # top hits returned with the chunks around them
 LLM_RPS = float(os.getenv("LLM_RPS") or os.getenv("GEMINI_RPS", "5"))  # max model calls/s per process; 0 = no limit
 # Max silence (s) on a model connection before the call is abandoned and retried (same model, same prompt).
 # Streaming answers that keep sending tokens never hit it; only a request that gets no reply does.
@@ -93,3 +107,32 @@ def private_dir(path: Path) -> Path:
         except OSError:                              # e.g. a folder on a Windows drive: leave it
             pass
     return path
+
+
+def read_json(path: Path) -> dict:
+    """Read a JSON dict file, returning {} if missing, unreadable or corrupt (never crashes startup)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as e:
+        logging.getLogger("ml_researcher.config").warning("ignoring unreadable JSON %s: %s", path.name, e)
+        return {}
+
+
+def write_json(path: Path, data: dict, indent: int | None = None) -> None:
+    """Atomically write `data` to `path` via a sibling temp file + os.replace, so concurrent readers never
+    see a half-written JSON file."""
+    private_dir(path.parent)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp",
+                                         delete=False, encoding="utf-8") as f:
+            tmp = Path(f.name)
+            json.dump(data, f, indent=indent, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        raise

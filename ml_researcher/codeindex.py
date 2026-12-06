@@ -115,26 +115,37 @@ def _split_lines(text: str, start: int) -> list:
     return pieces + ([("\n".join(buf), first)] if buf else [])
 
 
+def _start_line(node: ast.AST) -> int:
+    """1-based start line including any decorators (even multi-line ones)."""
+    decs = getattr(node, "decorator_list", None)
+    return min((d.lineno for d in decs), default=node.lineno) if decs else node.lineno
+
+
 def _python_units(src: str) -> list:
     """[(symbol, first line, code)] for a Python file: header, functions, classes or their methods."""
     tree = ast.parse(src)
     lines = src.splitlines()
-    seg = lambda node: "\n".join(lines[node.lineno - 1 - len(node.decorator_list) if hasattr(node, "decorator_list")  # noqa: E731
-                                       else node.lineno - 1: node.end_lineno])
+
+    def seg(node: ast.AST) -> str:
+        return "\n".join(lines[_start_line(node) - 1: node.end_lineno])
+
     units, header = [], []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            units.append((node.name, node.lineno, seg(node)))
+            units.append((node.name, _start_line(node), seg(node)))
         elif isinstance(node, ast.ClassDef):
+            cls_start = _start_line(node)
             code = seg(node)
             if len(code) <= CODE_CHUNK:
-                units.append((node.name, node.lineno, code))
-            else:                                    # big class: its header, then each method on its own
-                body_start = node.body[0].lineno - 1 if node.body else node.end_lineno
-                units.append((node.name, node.lineno, "\n".join(lines[node.lineno - 1:body_start])))
+                units.append((node.name, cls_start, code))
+            else:                                    # big class: its header + fields, then each method on its own
+                first_method = next((sub for sub in node.body
+                                     if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+                body_start = _start_line(first_method) - 1 if first_method else node.end_lineno
+                units.append((node.name, cls_start, "\n".join(lines[cls_start - 1:body_start])))
                 for sub in node.body:
                     if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        units.append((f"{node.name}.{sub.name}", sub.lineno, seg(sub)))
+                        units.append((f"{node.name}.{sub.name}", _start_line(sub), seg(sub)))
         else:
             header.append(seg(node))
     if header:

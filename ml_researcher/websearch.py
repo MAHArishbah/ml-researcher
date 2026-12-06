@@ -24,6 +24,7 @@ from .prompts import prompt
 log = logging.getLogger("ml_researcher.websearch")
 WEB_MAX_SOURCES = 8
 ARXIV_ID = re.compile(r"arxiv\.org/(?:abs|pdf|html)/(\d{4}\.\d{4,5})(?:v\d+)?")
+REDIRECT_DOMAINS = {"vertexaisearch.cloud.google.com", "google.com"}
 LINK_ONLY_DOMAINS = {"openreview.net", "github.com", "huggingface.co", "proceedings.neurips.cc",
                      "proceedings.mlr.press", "aclanthology.org", "openaccess.thecvf.com", "jmlr.org"}
 SEARCH_PROMPT = prompt("WEB_SEARCH")
@@ -45,9 +46,13 @@ def _grounded_llm():
 
 def _resolve(redirect: str) -> str | None:
     """Real target of a grounding redirect, read from its Location header (the target is never fetched)."""
+    if _allowed(redirect, {"arxiv.org"} | LINK_ONLY_DOMAINS):
+        return redirect
+    if not _allowed(redirect, REDIRECT_DOMAINS):
+        return None
     try:
-        r = requests.get(redirect, allow_redirects=False, timeout=10)
-        return r.headers.get("Location") if r.status_code in (301, 302, 303, 307, 308) else None
+        with requests.get(redirect, allow_redirects=False, stream=True, timeout=10) as r:
+            return r.headers.get("Location") if r.status_code in (301, 302, 303, 307, 308) else None
     except requests.RequestException:
         return None
 

@@ -9,7 +9,7 @@ import sys
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 
-from .config import LOG_DIR, LOG_LEVEL, LOG_NAME, LOG_TO_GCP, PROJECT, DATA_DIR, private_dir
+from .config import DATA_DIR, LOG_DIR, LOG_LEVEL, LOG_NAME, LOG_TO_GCP, private_dir, require_gcp_project
 
 LOGGER = "ml_researcher"
 LOG_FILE = LOG_DIR / "agent.jsonl"
@@ -68,7 +68,7 @@ def setup_logging(app: str) -> logging.Logger:
         try:
             import google.cloud.logging
             from google.cloud.logging.handlers import CloudLoggingHandler
-            client = google.cloud.logging.Client(project=PROJECT)
+            client = google.cloud.logging.Client(project=require_gcp_project())
             cloud = CloudLoggingHandler(client, name=LOG_NAME, labels={"app": app})
             cloud.addFilter(TurnIds())
             logger.addHandler(cloud)

@@ -3,9 +3,15 @@
 requests: one row per turn (event "request");  steps: one row per graph node run, with start/end;
 retries: model calls that were retried (SDK "Retrying ... raised X" lines and the app's 429 back-offs);
 tools: one row per tool call (event "tool_call"): tool, status, hits, duration, query.
+
+Incremental loading: rotated files (agent.jsonl.5 .. agent.jsonl.1) are immutable once rotated and parsed at
+most once per file version; the active agent.jsonl is seeked from the last complete newline offset on each
+refresh, so 30-second dashboard polls parse only newly appended lines instead of re-reading up to 60 MB.
 """
 import json
 import re
+import threading
+from pathlib import Path
 
 import pandas as pd
 
@@ -15,40 +21,114 @@ RESEARCHERS = {"arxiv_researcher", "notes_researcher", "code_researcher", "githu
                "youtube_researcher", "web_researcher"}
 PHASE_OF = {"router": "route", "planner": "plan", **dict.fromkeys(RESEARCHERS, "research"),
             "reviewer": "review", "followup": "review", "python_check": "review",
-            "synthesizer": "write", "answer": "write"}
+            "synthesizer": "write", "answer": "write", "math_check": "write"}
 PHASES = ["route", "plan", "research", "review", "write", "unfinished / waiting"]
 _RETRY = re.compile(r"raised (\w+)")
 
+_cache_lock = threading.Lock()
+_rotated_cache: dict[tuple, tuple[list, list, list, list]] = {}
+_active: dict = {"path": "", "inode": None, "offset": 0, "head": b"", "buckets": ([], [], [], [])}
 
-def log_files() -> list:
+
+def log_files() -> list[Path]:
     """Current log plus rotated ones, oldest first (agent.jsonl.5 ... agent.jsonl.1, agent.jsonl)."""
     return sorted(LOG_FILE.parent.glob(LOG_FILE.name + "*"), reverse=True)
 
 
 def signature() -> tuple:
     """Changes whenever a log file changes: the cache key for load()."""
-    return tuple((str(f), f.stat().st_mtime_ns, f.stat().st_size) for f in log_files())
+    out = []
+    for f in log_files():
+        try:
+            st = f.stat()
+            out.append((str(f), st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    return tuple(out)
+
+
+def _parse_lines(lines) -> tuple[list, list, list, list]:
+    requests, steps, retries, tools = [], [], [], []
+    for line in lines:
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        event = e.get("event")
+        if event == "request":
+            requests.append(e)
+        elif event == "step":
+            steps.append(e)
+        elif event == "tool_call":
+            tools.append(e)
+        elif event == "model_backoff":
+            retries.append({"ts": e["ts"], "cause": "429 busy"})
+        elif e.get("logger") == "google_genai._api_client" and (m := _RETRY.search(e.get("message", ""))):
+            retries.append({"ts": e["ts"], "cause": m.group(1)})
+    return requests, steps, retries, tools
+
+
+def _read_active(f: Path, st) -> tuple[list, list, list, list]:
+    """Incrementally tail the active log file; resets automatically on rotation or truncation."""
+    inode = (st.st_dev, st.st_ino)
+    with f.open("rb") as fh:
+        head = fh.read(128)
+        same = (_active["path"] == str(f) and _active["inode"] == inode and st.st_size >= _active["offset"]
+                and (_active["offset"] == 0 or head == _active["head"]))
+        if not same:
+            _active.update(path=str(f), inode=inode, offset=0, head=head, buckets=([], [], [], []))
+        fh.seek(_active["offset"])
+        chunk = fh.read()
+    if not chunk:
+        return tuple(list(b) for b in _active["buckets"])
+    cut = chunk.rfind(b"\n")
+    if cut >= 0:
+        complete = chunk[:cut].decode("utf-8", errors="replace").splitlines()
+        for dst, src in zip(_active["buckets"], _parse_lines(complete), strict=True):
+            dst.extend(src)
+        _active["offset"] += cut + 1
+        if _active["offset"] <= 128:
+            _active["head"] = head
+    out = tuple(list(b) for b in _active["buckets"])
+    tail = chunk[cut + 1:]
+    if tail:                                                 # unterminated trailing line: don't advance offset yet
+        extra = _parse_lines(tail.decode("utf-8", errors="replace").splitlines())
+        for dst, src in zip(out, extra, strict=True):
+            dst.extend(src)
+    return out
+
+
+def reset_cache() -> None:
+    """Clear in-memory parsed log state (used by tests)."""
+    with _cache_lock:
+        _rotated_cache.clear()
+        _active.update(path="", inode=None, offset=0, head=b"", buckets=([], [], [], []))
 
 
 def load() -> dict:
     requests, steps, retries, tools = [], [], [], []
-    for f in log_files():
-        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+    with _cache_lock:
+        live_rotated_keys = set()
+        for f in log_files():
             try:
-                e = json.loads(line)
-            except json.JSONDecodeError:
+                st = f.stat()
+            except OSError:
                 continue
-            event = e.get("event")
-            if event == "request":
-                requests.append(e)
-            elif event == "step":
-                steps.append(e)
-            elif event == "tool_call":
-                tools.append(e)
-            elif event == "model_backoff":
-                retries.append({"ts": e["ts"], "cause": "429 busy"})
-            elif e.get("logger") == "google_genai._api_client" and (m := _RETRY.search(e.get("message", ""))):
-                retries.append({"ts": e["ts"], "cause": m.group(1)})
+            if f == LOG_FILE:
+                buckets = _read_active(f, st)
+            else:
+                key = (str(f), st.st_mtime_ns, st.st_size)
+                live_rotated_keys.add(key)
+                if key not in _rotated_cache:
+                    text = f.read_text(encoding="utf-8", errors="replace")
+                    _rotated_cache[key] = _parse_lines(text.splitlines())
+                buckets = _rotated_cache[key]
+            for dst, src in zip((requests, steps, retries, tools), buckets, strict=True):
+                dst.extend(src)
+        for stale in set(_rotated_cache) - live_rotated_keys:
+            del _rotated_cache[stale]
 
     req = pd.DataFrame(requests)
     if not req.empty:

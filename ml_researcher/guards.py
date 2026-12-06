@@ -9,6 +9,8 @@ import json
 import re
 
 _WORD = re.compile(r"[a-z0-9]+")
+_STRUCTURED_TOOLS = {"arxiv_search", "github_search"}
+_STRUCT_TOKEN = re.compile(r'[\w-]+:"[^"]*"|"[^"]*"|[^\s(),;]+')
 
 
 def digest(obj) -> str:
@@ -22,9 +24,16 @@ def normalize_query(text: str) -> str:
     return " ".join(sorted(set(_WORD.findall(str(text).lower()))))
 
 
+def normalize_structured_query(text: str) -> str:
+    """Keep quotes and field qualifiers (ti:"x" != ti:x, stars:>20) while ignoring case, spacing and term order."""
+    tokens = [re.sub(r"\s+", " ", m[0]) for m in _STRUCT_TOKEN.finditer(str(text).lower())]
+    return " ".join(sorted(set(tokens)))
+
+
 def call_key(tool: str, args: dict) -> str:
     """Identity of a tool call, with string arguments normalised."""
-    return digest([tool, {k: normalize_query(v) if isinstance(v, str) else v for k, v in args.items()}])
+    norm = normalize_structured_query if tool in _STRUCTURED_TOOLS else normalize_query
+    return digest([tool, {k: norm(v) if isinstance(v, str) else v for k, v in args.items()}])
 
 
 def action_key(source: str, query: str) -> str:
@@ -89,14 +98,16 @@ def norm_url(url: str) -> str:
 
 
 def filter_urls(text: str, allowed) -> tuple[str, list]:
-    """Remove links that aren't in `allowed` (or below one, e.g. a file inside an allowed repo).
+    """Remove links that aren't in `allowed` (or below a repo/subpath of >=2 segments, e.g. a file inside an
+    allowed repo; bare domains never unlock their whole site).
     [label](bad) keeps only the label; a bare bad URL becomes "[link removed]". Returns (text, removed)."""
-    ok_set = {norm_url(u) for u in allowed}
+    ok_set = {norm_url(u) for u in allowed if u}
+    prefixes = tuple(a + "/" for a in ok_set if a.count("/") >= 2 and "?" not in a and "#" not in a)
     removed = []
 
     def ok(url):
         n = norm_url(url)
-        return n in ok_set or any(n.startswith(a + "/") for a in ok_set)
+        return n in ok_set or n.startswith(prefixes)
 
     def md(m):
         if ok(m[2]):

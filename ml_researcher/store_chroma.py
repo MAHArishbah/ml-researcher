@@ -5,20 +5,28 @@ One Chroma database (CHROMA_DIR), one collection per index:
   code   ml_code_<model>_<dim>   your own code          (codeindex.py builds a second ChromaIndex)
 Each index has its own BM25 keyword index, so code and notes never compete for the same top-k slots.
 """
+import contextlib
 import hashlib
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import chromadb
 
 from . import rerank as reranker
-from .config import (CHROMA_DIR, CONTEXT_HEADERS, EMBED_DIM, EMBED_MODEL, EMBED_WORKERS, HNSW_EF_SEARCH, HYBRID,
-                     RERANK, RERANK_CANDIDATES)
+from .config import (
+    CHROMA_DIR,
+    CONTEXT_HEADERS,
+    EMBED_DIM,
+    EMBED_MODEL,
+    HNSW_EF_SEARCH,
+    HYBRID,
+    RERANK,
+    RERANK_CANDIDATES,
+)
 from .context import doc_summary, embed_text
-from .embeddings import embed
+from .embeddings import embed, embed_batch
 from .hybrid import KeywordIndex, rrf
-from .readers import chunks, read_file
+from .readers import read_sections, section_chunks
 
 GET_PAGE = 5000                   # one unpaged get() fails past ~32k chunks (SQLite "too many SQL variables")
 EXTRA_FIELDS = ("symbol", "line", "lang", "rel_path")   # optional per-chunk metadata (code index) returned by search
@@ -41,7 +49,7 @@ class ChromaIndex:
     def __init__(self, kind: str, pieces, title):
         self.name = f"ml_{kind}_{EMBED_MODEL}_{EMBED_DIM}"          # new model/dim -> new collection
         self.pieces, self.title = pieces, title
-        self._col, self._kw = None, None                            # collection; (count, KeywordIndex, store)
+        self._col, self._kw, self._gen = None, None, 0              # collection; (stamp, KeywordIndex, exts); writes
         self._col_lock, self._kw_lock = threading.Lock(), threading.Lock()
 
     def collection(self):
@@ -52,10 +60,8 @@ class ChromaIndex:
                     configuration={"hnsw": {"space": "cosine", "ef_construction": 200,
                                             "max_neighbors": 16, "ef_search": HNSW_EF_SEARCH}},
                     embedding_function=None)                        # we supply Gemini vectors
-                try:
+                with contextlib.suppress(Exception):
                     self._col.modify(configuration={"hnsw": {"ef_search": HNSW_EF_SEARCH}})
-                except Exception:
-                    pass
         return self._col
 
     def count(self) -> int:
@@ -80,17 +86,19 @@ class ChromaIndex:
         paths = list(paths)
         if paths:
             self.collection().delete(where={"path": {"$in": paths}})
-            self._kw = None
+            with self._kw_lock:
+                self._gen += 1
+                self._kw = None
 
     def upsert_file(self, p: Path, mtime: float) -> int:
         """(Re)index one file. Returns chunks stored; 0 means no extractable text."""
         pieces = list(self.pieces(p))
-        if pieces:
-            with ThreadPoolExecutor(EMBED_WORKERS) as ex:
-                vecs = list(ex.map(lambda tx: embed(self.title(p, *tx), kind="doc").tolist(), pieces))
+        vecs = [v.tolist() for v in embed_batch([self.title(p, *tx) for tx in pieces], kind="doc")] if pieces else []
         col = self.collection()
         col.delete(where={"path": str(p)})
-        self._kw = None
+        with self._kw_lock:
+            self._gen += 1
+            self._kw = None
         if not pieces:
             return 0
         fid = hashlib.sha1(str(p).encode()).hexdigest()[:16]
@@ -100,17 +108,22 @@ class ChromaIndex:
             documents=[t for t, _ in pieces],
             metadatas=[{"path": str(p), "name": p.name, "ext": p.suffix.lower().lstrip("."), "chunk": j,
                         "mtime": mtime, **extra} for j, (_, extra) in enumerate(pieces)])
+        with self._kw_lock:                     # a search between delete and upsert may have cached the gap
+            self._gen += 1
+            self._kw = None
         return len(pieces)
 
     def keyword_index(self):
-        """BM25 over all stored chunks; rebuilt only when the chunk count changes."""
+        """BM25 over all stored chunks + {id: ext}; rebuilt when the chunk count changes or this process wrote to
+        the collection. Not keyed on the database file: long-term memory writes to the same Chroma database on
+        every turn, which would force a ~13 s rebuild of the 44k-chunk index on the next search."""
         col = self.collection()
         with self._kw_lock:
-            n = col.count()
-            if self._kw is None or self._kw[0] != n:
+            stamp = (col.count(), self._gen)
+            if self._kw is None or self._kw[0] != stamp:
                 data = self.get_all(["documents", "metadatas"])
-                store = dict(zip(data["ids"], zip(data["documents"], data["metadatas"], strict=True), strict=True))
-                self._kw = (n, KeywordIndex(data["ids"], data["documents"]), store)
+                exts = {i: m.get("ext", "") for i, m in zip(data["ids"], data["metadatas"], strict=True)}
+                self._kw = (stamp, KeywordIndex(data["ids"], data["documents"]), exts)
             return self._kw[1], self._kw[2]
 
     def search(self, query: str, top_k: int = 5, file_type: str = "", alternates: tuple = (),
@@ -139,13 +152,16 @@ class ChromaIndex:
             if n == 0:                                              # similarity to the user's own wording
                 sims = {i: round(1 - dist, 3) for i, dist in zip(ids, res["distances"][0], strict=True)}
             if HYBRID:
-                kw, store = self.keyword_index()
-                q_kw = [i for i in kw.top(q, pool) if not ext or store[i][1]["ext"] == ext]
-                for i in q_kw:
-                    lookup.setdefault(i, store[i])
+                kw, exts = self.keyword_index()
+                q_kw = [i for i in kw.top(q, pool) if not ext or exts.get(i) == ext]
                 rankings.append(q_kw)
                 kw_ids += q_kw
         ranked = (rrf(rankings) if len(rankings) > 1 else rankings[0])[:n_cands]
+        missing = [i for i in ranked if i not in lookup]            # BM25-only hits not already returned by col.query
+        if missing:
+            got = col.get(ids=missing, include=["documents", "metadatas"])
+            lookup.update({i: (d, m) for i, d, m in zip(got["ids"], got["documents"], got["metadatas"], strict=True)})
+            ranked = [i for i in ranked if i in lookup]
 
         scores = {}
         if use_rerank and len(ranked) > 1:
@@ -201,23 +217,31 @@ def _merge(first: str, second: str, max_overlap: int = 600) -> str:
 
 # ---------- the notes index, with the module-level API the rest of the code (and the eval) uses ----------
 def plain_pieces(p: Path) -> list:
-    return [(t, {}) for t in chunks(read_file(p))]
+    return [(t, {"section": sec} if sec else {}) for t, sec in section_chunks(read_sections(p))]
 
 
 def context_pieces(p: Path) -> list:
-    """Chunks plus the document's summary (context.py), stored in each chunk's metadata as "context"."""
-    text = read_file(p)
-    parts = list(chunks(text))
-    summary = doc_summary(p.name, text) if parts else ""
-    return [(t, {"context": summary} if summary else {}) for t in parts]
+    """Chunks with structural section breadcrumbs plus the document's summary (context.py)."""
+    secs = read_sections(p)
+    parts = list(section_chunks(secs))
+    summary = doc_summary(p.name, "\n\n".join(x for _, x in secs)) if parts else ""
+    out = []
+    for t, sec in parts:
+        meta = {}
+        if sec:
+            meta["section"] = sec
+        if summary:
+            meta["context"] = summary
+        out.append((t, meta))
+    return out
 
 
 def plain_title(p: Path, t: str, extra: dict) -> str:
-    return f"title: {p.name} | text: {t}"
+    return embed_text(p.name, t, section=extra.get("section", ""))
 
 
 def context_title(p: Path, t: str, extra: dict) -> str:
-    return embed_text(p.name, t, extra.get("context", ""))
+    return embed_text(p.name, t, extra.get("context", ""), section=extra.get("section", ""))
 
 
 def notes_index(kind: str, contextual: bool) -> ChromaIndex:

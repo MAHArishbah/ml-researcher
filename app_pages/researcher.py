@@ -353,15 +353,15 @@ def memory_panel():
             return
         for k, v in facts.items():
             left, right = st.columns([6, 1])
-            left.markdown(f"**{k}:** {v}")
+            left.markdown(to_streamlit_md(f"**{k}:** {v}"))
             right.button("✕", key=f"del_fact_{k}", type="tertiary", help="Delete this profile fact",
                          on_click=memory.set_profile, args=(k, None))
         if not facts and not memories:
             st.caption("Nothing remembered yet.")
         for m in memories[:50]:
             left, right = st.columns([6, 1])
-            left.markdown(f"{m['text']}  \n<small>{m['kind']} · importance {m['importance']}</small>",
-                          unsafe_allow_html=True)
+            left.markdown(to_streamlit_md(m["text"]))
+            left.caption(f"{m['kind']} · importance {m['importance']}")
             right.button("✕", key=f"del_mem_{m['id']}", type="tertiary", help="Forget this memory",
                          on_click=memory.delete, args=(m["id"],))
         if len(memories) > 50:
@@ -497,7 +497,8 @@ with st.sidebar:
     if values.get("memory_used"):
         with st.expander("Memories used in the last turn"):
             for m in values["memory_used"]:
-                st.markdown(f"- {m['text']}  \n  <small>score {m['score']}</small>", unsafe_allow_html=True)
+                st.markdown(to_streamlit_md(f"- {m['text']}"))
+                st.caption(f"score {m['score']}")
     memory_panel()
 
 # ---------- chat ----------

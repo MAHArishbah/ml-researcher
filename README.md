@@ -105,11 +105,12 @@ LOG_TO_GCP=true                          # optional, see Monitoring
 | `VECTOR_BACKEND` | `chroma` | `chroma` (local) or `rag_engine` (Vertex AI RAG Engine) |
 | `CHROMA_DIR` | `~/.ml_researcher/chroma` | where the local vector database lives |
 | `EMBED_WORKERS` | `4` | parallel embedding calls per file |
+| `EMBED_BATCH` | `64` | chunks sent per embedding request. `gemini-embedding-2` doesn't support batches (it returns one vector for the whole list); the first such reply switches the run to one chunk per request, at the cost of one wasted request |
 | `FILE_WORKERS` | `2` | files indexed in parallel |
 | `HYBRID_SEARCH` | `true` | combine BM25 keyword search with vector search |
 | `HNSW_EF_SEARCH` | `100` | Chroma search breadth |
 | `MULTI_QUERY` | `0` | extra rewordings per notes search (see Retrieval upgrades) |
-| `NEIGHBOR_HITS` | `0` | best hits returned with the chunks around them |
+| `NEIGHBOR_HITS` | `2` | best hits returned with the chunks around them (`0` = off) |
 | `CONTEXT_HEADERS` | `false` | embed chunks with a document summary (own collection: needs a re-index) |
 | `COHERE_API_KEY` | (none) | turns on reranking; without it, search keeps the fused order |
 | `RERANK` | `true` | use the Cohere reranker when a key is set |
@@ -154,7 +155,9 @@ python -m ml_researcher.ingest                                    # no argument:
 - **Incremental:** only new or changed files are indexed, judged by modification time. Files deleted from disk are removed from the index, so you can re-run it any time.
 - **Order:** small files go first, so your notes are searchable before the big books are done.
 - **Images:** pages with figures, diagrams or little text are rendered and captioned by Gemini. Images in Word and PowerPoint files are captioned too. Captions are cached in `~/.ml_researcher/captions.json`, so re-indexing doesn't pay for them again.
-- **Chunking:** text is split into chunks of about 1,500 characters with 300 characters of overlap. Splits fall on paragraph and sentence boundaries.
+- **Chunking:** text is split into chunks of about 1,500 characters with 300 characters of overlap. Splits fall on paragraph and sentence boundaries. Display equations (`$$…$$`, `\[…\]`, `equation`/`align` environments) and fenced code blocks are never cut in the middle, even across blank lines.
+- **Section breadcrumbs:** each chunk records the headings it sits under (`3 Training > 3.2 Optimizers`), taken from Markdown headings, Word heading styles, a PDF's table of contents (or numbered headings like `2.1 Title` when it has none) and slide titles. The breadcrumb is embedded with the chunk (`title: file > section | text: …`) at no model cost, and stored as the chunk's `section` metadata.
+- **Re-index everything:** `python -m ml_researcher.ingest --force` re-indexes unchanged files too, after a change to chunking or embedding. Each file is swapped in place, so search keeps working during the run. Files indexed before 6 December 2026 keep the old chunks until they change or are re-indexed.
 
 A large folder takes hours, so run it inside `tmux`. That way it survives closing the terminal:
 
@@ -383,7 +386,7 @@ The set is reproducible with `--seed`, and it won't overwrite an existing set un
 
 Reasons for every score are saved in `per_query.jsonl`, so you can see why a question failed. For example, an answer can be fully faithful but still wrong, because retrieval missed the passage and the model correctly said the notes don't cover it.
 
-Run evaluations after an ingest has finished. While an ingest is running, every search rebuilds the BM25 keyword index, which takes about 7 s, so runs are slow, and the index keeps changing under the evaluation.
+Run evaluations after an ingest has finished. While an ingest is running, every search rebuilds the BM25 keyword index, which takes about 13 s for 44k chunks, so runs are slow, and the index keeps changing under the evaluation.
 
 **Request budget.** Every eval command runs in batch mode: model and embedding calls at `BATCH_RPS` (1/s), plus the shared limit across processes. Each command prints how many requests it will make before it starts. Rough costs:
 
@@ -395,16 +398,18 @@ Run evaluations after an ingest has finished. While an ingest is running, every 
 | `audit` | 1 per brief | none |
 | `pilot` | 1 summary per file + 1 embedding per chunk (about 6,200; `--dry-run` prints it) | none |
 
-**Retrieval upgrades** (all off by default; turn one on only once an eval shows it helps):
+**Retrieval upgrades** (multi-query and context headers are off by default, wider passages are on; turn one on only once an eval shows it helps):
 - **Multi-query** (`MULTI_QUERY=2`): each notes search is reworded twice by the fast model (synonyms, acronyms spelled out, textbook terms); all wordings are searched and fused, then reranked against the original. Eval modes `multi` and `multi-rerank`.
-- **Wider passages** (`NEIGHBOR_HITS=2`): search still matches small chunks, but the best 2 hits come back with the chunk before and after them, merged without the overlap. Local reads only. It doesn't change what is found, so it is measured with `generation --neighbors 2`.
+- **Wider passages** (`NEIGHBOR_HITS=2`, the default since 6 December 2026; `0` turns it off): search still matches small chunks, but the best 2 hits come back with the chunk before and after them, merged without the overlap. Local reads only, no extra requests. It doesn't change what is found, so it is measured with `generation` (whose `--neighbors` defaults to `NEIGHBOR_HITS`; `--neighbors 0` compares without it).
 - **Context headers** (`CONTEXT_HEADERS=true`): every chunk is embedded with a 1-2 sentence summary of its document (one model call per document, cached in `doc_context.json`). It uses its own collection (`ml_notes_ctx_…`), so turning it on means a full re-index (the next ingest fills it: about 44k embedding requests, ~12 h at 1/s) and turning it off goes straight back. To measure it first without that cost, `evaluate pilot` builds two small indexes over the same 120 files the golden questions come from: `pilot_base` (vectors copied from the main index, free) and `pilot_ctx` (re-embedded with headers); then compare `retrieval --index pilot_base` with `retrieval --index pilot_ctx`. `pilot` is resumable.
 
 **Router regression set** (`evals/router.jsonl`): 35 labelled messages, with and without a brief in the conversation, covering research, answer and export, plus traps such as "derive the pdf of a Gaussian". `python -m ml_researcher.evaluate router --min-accuracy 0.95` exits with an error below 95%, so it can guard prompt edits.
 
 **Brief audit:** `python -m ml_researcher.evaluate audit [--thread NAME]` checks every saved conversation's latest brief (the only one whose findings are kept) the same way as the sidebar button, and reports the share of supported source claims.
 
-**Tests:** `python -m pytest` (about 15 s) runs the unit tests in `tests/`: rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, the export route, the runner, study scheduling and conversation search. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes.
+**Tests:** `python -m pytest` (84 tests, about 20 s) runs the unit tests in `tests/`: rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, the export route, the runner, study scheduling and conversation search, plus section breadcrumbs and whole-equation chunking, batched embeddings and their fallback, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, secret redaction, URL-reader host checks and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
+
+**Eval robustness:** the golden-set writer, the answerer and the DeepEval judge back off on 429s like the app does, and a judge that is out of quota fails the metric instead of sending a second request. `generation --resume <run folder>` keeps finished questions and re-measures only the metrics that failed, reusing the saved answer.
 
 ### Results (29 October 2026)
 
@@ -471,9 +476,34 @@ Each rewording adds a vector and a keyword ranking to the fusion, so rewordings 
 
 Slightly worse everywhere: one summary shared by every chunk of a document pulls that document's chunks toward each other, which makes the right chunk harder to tell from its neighbours. (Scores are higher than on the main index because the pilot holds 6,089 chunks, not 44,022.) No full re-index was done.
 
-**Wider passages** (generation, 30 questions): faithfulness 0.988 → 1.000, relevancy 0.984 → 0.978, correctness 0.972 → 0.969 with the best 2 hits widened, for about 50% more text per answer. Both runs are at the ceiling of this set, so no gain can be shown.
+**Wider passages** (generation, 30 questions): faithfulness 0.988 → 1.000, relevancy 0.984 → 0.978, correctness 0.972 → 0.969 with the best 2 hits widened, for about 50% more text per answer. Both runs are at the ceiling of this set, so no gain can be shown. It was later turned on by default (6 December 2026): it costs no requests and showed no harm.
 
 **Router:** 100% (35/35). **Brief audit** ("fisher curvature"): 10/10 source claims supported.
+
+### Results (6 December 2026): after the robustness changes
+
+Re-run after the changes listed under [Changes on 6 December 2026](#changes-on-6-december-2026), on the same index (old chunking), to check nothing regressed.
+
+- **Router:** 100% (35/35).
+- **Retrieval** (main index, 44,061 chunks, 100 questions, chunk level): rerank hit@1 0.44, hit@5 0.83, MRR 0.583; hybrid hit@1 0.40, MRR 0.522; vector hit@1 0.35, MRR 0.490. Identical to 4 December.
+- **Generation** (30 questions, wider passages on): faithfulness 0.967, relevancy 0.993, correctness 0.967; every metric passes at 0.5 on every question. Within noise of 4 December (1.000 / 0.978 / 0.969). The two faithfulness 0.5 scores are an answer that called an accuracy drop an AUC drop, and a correct answer with one claim the passages don't state.
+
+Run folders: `evals/runs/20261206-135440-router/`, `…-135519-retrieval/`, `…-140945-generation/`.
+
+### Changes on 6 December 2026
+
+- **Section-aware chunking:** heading breadcrumbs in every chunk's embedding, equations and code blocks kept whole, `ingest --force` (see [Index your notes](#1-index-your-notes)). Only files indexed or re-indexed from now on get it.
+- **Batched embeddings** (`EMBED_BATCH`) with automatic fallback to one chunk per request: `gemini-embedding-2` returns a single vector for a list of texts, so it runs unbatched.
+- **Keyword index** cached per process and rebuilt only on a chunk-count change or this process's own writes (see [Performance](#performance)); BM25-only hits are fetched from Chroma instead of keeping every chunk's text in memory.
+- **Wider passages on by default** (`NEIGHBOR_HITS=2`).
+- **Lazy start-up:** models, the sandbox and the Google client are created on first use.
+- **Safer files:** caches, the memory profile and document summaries are written atomically (temp file + rename) and an unreadable JSON file is treated as empty instead of crashing start-up; memory reads and deletes share its lock.
+- **Prompt cache:** only a permanent rejection (400, e.g. under the 4,096-token minimum) blocks a key from retrying; 429s and network errors don't. Expired entries are evicted, and the turn's findings cache is deleted even when the synthesizer fails.
+- **Link guards:** an allowed bare domain (`https://huggingface.co`) no longer unlocks every page on that site, only repo-like paths below an allowed link do. Repeated arXiv/GitHub queries are compared with their quotes and field prefixes kept, so relaxing `ti:"flow matching"` to `ti:flow matching` counts as a new search. Web-search redirects are only resolved for Google's redirect hosts, without downloading the target.
+- **Math check:** triggers on 3 or more real display-equation blocks (code blocks don't count), and links in its section pass the same link guard as the reply.
+- **Code index:** decorated functions and classes keep their decorators, and a large class's header chunk keeps its fields.
+- **Monitoring page:** the log is read incrementally (rotated files once, the active file from where it stopped) instead of re-parsing up to 60 MB every 30 s; `math_check` counts as a write step.
+- **Sidebar memories** render as Markdown with math, without raw HTML.
 
 ## Performance
 
@@ -507,6 +537,8 @@ The researchers run in parallel (four at the time of measuring; the code and web
 - max: 286 s per file, for long PDFs with many figures sent for captioning.
 
 Files are processed smallest first, so the files left at the end take longest. Daily incremental runs only touch changed files and usually finish in about a minute.
+
+**Keyword index (BM25):** built in memory from every stored chunk, about 13 s for the 44k-chunk notes index, then reused. A process rebuilds it only when the chunk count changes or it wrote to that index itself; writes to other collections in the same Chroma database (long-term memory updates on every turn) don't trigger a rebuild. An edit made by another process that leaves the count unchanged (a re-indexed file with the same number of chunks) is picked up when the app restarts.
 
 ## Linting
 
@@ -561,7 +593,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 |---|---|
 | `ml_researcher/ingest.py` | indexing pipeline (LangGraph map-reduce over files), incremental by modification time; `--code` indexes your code |
 | `ml_researcher/codeindex.py` | your code as a separate index: structure-aware chunks, secret-file skipping and redaction |
-| `ml_researcher/readers.py` | PDF, DOCX, PPTX and Markdown readers; paragraph- and sentence-aware chunking |
+| `ml_researcher/readers.py` | PDF, DOCX, PPTX and Markdown readers with section breadcrumbs; paragraph- and sentence-aware chunking that keeps equations and code blocks whole |
 | `ml_researcher/vision.py` | image captions with any multimodal model (`VISION_MODEL`), with cache; saving, transcribing and deleting images attached to questions |
 | `ml_researcher/export.py` | replies and whole conversations as PDF (pandoc + XeLaTeX), with fallbacks |
 | `ml_researcher/study.py` | Self-test questions as review cards: extraction, SM-2 scheduling, model answers, answer checks |
@@ -569,7 +601,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `ml_researcher/sources.py` | which of your files a reply cites (for the Sources panel) |
 | `ml_researcher/context.py` | document summaries for contextual chunk headers (`CONTEXT_HEADERS`) |
 | `ml_researcher/expand.py` | query rewrites for multi-query search (`MULTI_QUERY`) |
-| `ml_researcher/embeddings.py` | Gemini embeddings, with retry |
+| `ml_researcher/embeddings.py` | Gemini embeddings, with retry, batching (with fallback) and a query-vector cache |
 | `ml_researcher/store_chroma.py`, `hybrid.py` | local vector store; BM25 keyword search and rank fusion |
 | `ml_researcher/rerank.py` | Cohere reranker: 15 fused candidates down to the top 5 |
 | `ml_researcher/store_rag.py`, `vectordb.py` | Vertex AI RAG Engine backend (optional); backend switch |

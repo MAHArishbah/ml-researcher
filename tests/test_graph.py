@@ -98,6 +98,9 @@ def test_sources_found():
 def test_math_check_trigger():
     many = "$$a$$ $$b$$ $$c$$"
     assert g.wants_math_check(many, "explain diffusion", "auto")
+    assert g.wants_math_check(r"\[a\] \[b\] \[c\]", "explain diffusion", "auto")
+    assert g.wants_math_check("\\begin{align}a\\end{align}\n\\begin{equation}b\\end{equation}\n$$c$$", "x", "auto")
+    assert not g.wants_math_check("```latex\n$$a$$ $$b$$ $$c$$\n```", "explain diffusion", "auto")
     assert not g.wants_math_check("$$a$$", "what is the ELBO", "auto")
     assert g.wants_math_check("$$a$$", "derive the ELBO from scratch", "auto")
     assert not g.wants_math_check(many, "x", "off") and g.wants_math_check("no math", "x", "always")
@@ -118,14 +121,39 @@ def test_parse_checks_and_section():
 
 def test_math_check_replaces_the_reply_in_place(monkeypatch):
     from ml_researcher.sandbox import SandboxRun
-    brief = "## Core idea\n$$a$$\n$$b$$\n$$c$$"
+    brief = "## Core idea\nSee https://arxiv.org/abs/2401.12345\n$$a$$\n$$b$$\n$$c$$"
     reply = AIMessage(content=brief, id="r1")
-    run = SandboxRun(code="import sympy", output="CHECK || VERIFIED || a = a\n", prose="")
+    out_line = ("CHECK || WRONG || a = b || Correct in https://arxiv.org/abs/2401.12345, "
+                "not https://evil.example/fake\n")
+    run = SandboxRun(code="import sympy", output=out_line, prose="")
     monkeypatch.setattr(g, "SANDBOX", SimpleNamespace(run=lambda system, text: run))
     monkeypatch.setattr(g, "_notice", lambda m: None)
     out = g.math_check({"messages": [HumanMessage("explain"), reply], "brief": brief})
-    assert out["messages"][0].id == "r1" and "## Math check" in out["messages"][0].content
-    assert out["brief"] == out["messages"][0].content                           # brief stays == its message
+    content = out["messages"][0].content
+    assert out["messages"][0].id == "r1" and "## Math check" in content
+    assert "https://arxiv.org/abs/2401.12345" in content
+    assert "evil.example" not in content and "[link removed]" in content
+    assert out["brief"] == content                                                 # brief stays == its message
     no_code = SandboxRun(code="", output="CHECK || VERIFIED || a = a\n", prose="")
     monkeypatch.setattr(g, "SANDBOX", SimpleNamespace(run=lambda system, text: no_code))
     assert g.math_check({"messages": [HumanMessage("explain"), reply], "brief": brief}) == {}   # nothing ran
+
+
+def test_verify_quotes_and_followup_guards():
+    article = "The Fisher information matrix equals the covariance of the score function under regularity conditions."
+    ctx = ('Claim 1. "Fisher information matrix equals ... under regularity conditions"\n'
+           'Claim 2. "this quote was completely invented by the model"')
+    verified, checked, failed = g._verify_quotes(ctx, article)
+    assert checked == 2 and failed == 1
+    assert "Fisher information matrix" in verified and "[quote not found in the article]" in verified
+
+    plan = {"arxiv": "fisher information", "local": "natural gradient"}
+    proposed = [
+        g.FollowUp(source="notes", query="natural gradient", reason="repeat of first pass"),
+        g.FollowUp(source="notes", query="K-FAC Kronecker factored", reason="new angle"),
+        g.FollowUp(source="notes", query="K-FAC, kronecker-factored", reason="duplicate in same batch"),
+    ]
+    approved, _ = g.approve_followups(proposed, plan, [], 1)
+    assert len(approved) == 1 and approved[0]["query"] == "K-FAC Kronecker factored"
+    assert g._stop_reason({"result_keys": ["k1"]}, 1, [{"round": 1, "result_keys": ["k1"]}]) != ""
+    assert g._stop_reason({"result_keys": ["k1"]}, 1, [{"round": 1, "result_keys": ["k2"]}]) == ""

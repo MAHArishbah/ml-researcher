@@ -30,6 +30,7 @@ STORE, WALK = vectordb, walk          # notes index by default; main() switches 
 
 class IngestState(TypedDict,total=False):
     roots: list                                   # folders to index (Linux paths)
+    force: bool                                   # re-index every file, even unchanged ones
     files: list                                   # [{"path", "mtime"}] found on disk
     todo: list                                    # new or changed files
     skipped: int                                  # unchanged files
@@ -53,7 +54,8 @@ def discover(state: IngestState) -> dict:
 
 def plan(state: IngestState) -> dict:
     known = STORE.indexed_files()
-    todo = [f for f in state["files"] if known.get(f["path"]) != f["mtime"]]
+    force = state.get("force", False)
+    todo = [f for f in state["files"] if force or known.get(f["path"]) != f["mtime"]]
     todo.sort(key=lambda f: os.path.getsize(f["path"])) #index the shorter files first
     on_disk = {f["path"] for f in state["files"]}
     prefixes = tuple(r.rstrip(os.sep) + os.sep for r in state["roots"])
@@ -101,6 +103,9 @@ def main():
     ap = argparse.ArgumentParser(description="Recursively index PDF/Word/Markdown files.")
     ap.add_argument("folders", nargs="*", help="folders to index (Linux or Windows paths)")
     ap.add_argument("--code", action="store_true", help="index code into the separate code index")
+    ap.add_argument("--force", action="store_true",
+                    help="re-index every file, even unchanged ones (after a chunking/embedding change). "
+                         "Each file is swapped in place, so search keeps working during the run")
     args = ap.parse_args()
 
     roots = []
@@ -117,7 +122,7 @@ def main():
         return
     print(f"backend: {VECTOR_BACKEND} | roots: {roots}")
     graph, bar, results = build_ingest_graph(), None, []
-    for update in graph.stream({"roots": roots}, {"max_concurrency": FILE_WORKERS},
+    for update in graph.stream({"roots": roots, "force": args.force}, {"max_concurrency": FILE_WORKERS},
                                stream_mode="updates"):
         for node, out in update.items():
             if node == "discover":

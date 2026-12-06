@@ -9,11 +9,10 @@ Cost: one model call per document (not per chunk), cached in ~/.ml_researcher/do
 the document's text, so re-indexing an unchanged file never asks again.
 """
 import hashlib
-import json
 import logging
 import threading
 
-from .config import DATA_DIR, RESEARCHER_MODEL
+from .config import DATA_DIR, RESEARCHER_MODEL, read_json, write_json
 from .llm import text_of
 from .prompts import prompt
 
@@ -29,7 +28,7 @@ _llm = None
 def _load() -> dict:
     global _cache
     if _cache is None:
-        _cache = json.loads(CACHE.read_text()) if CACHE.exists() else {}
+        _cache = read_json(CACHE)
     return _cache
 
 
@@ -69,11 +68,11 @@ def doc_summary(name: str, text: str) -> str:
         return ""
     with _lock:
         _load()[key] = summary
-        CACHE.parent.mkdir(parents=True, exist_ok=True)
-        CACHE.write_text(json.dumps(_cache))
+        write_json(CACHE, _cache)
     return summary
 
 
-def embed_text(name: str, chunk: str, summary: str) -> str:
-    """What gets embedded for one chunk."""
-    return f"title: {name} | context: {summary} | text: {chunk}" if summary else f"title: {name} | text: {chunk}"
+def embed_text(name: str, chunk: str, summary: str = "", *, section: str = "") -> str:
+    """What gets embedded for one chunk: structural breadcrumb (0 LLM calls) + optional document summary."""
+    head = f"{name} > {section}" if section else name
+    return f"title: {head} | context: {summary} | text: {chunk}" if summary else f"title: {head} | text: {chunk}"

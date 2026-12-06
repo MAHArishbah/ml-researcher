@@ -1,15 +1,19 @@
-import base64,hashlib,io,json
+import base64
+import hashlib
+import io
+import threading
 from pathlib import Path
-from PIL import Image, ImageOps
+
 from langchain_core.messages import HumanMessage
-from .config import DATA_DIR, VISION_MODEL, private_dir
+from PIL import Image, ImageOps
+
+from .config import DATA_DIR, VISION_MODEL, private_dir, read_json, write_json
 from .llm import text_of
 from .prompts import prompt
-import threading
 
-_cache_lock=threading.Lock()
-CACHE=Path.home()/".ml_researcher"/"captions.json"
-_cache:dict[str,str]=json.loads(CACHE.read_text()) if CACHE.exists() else {}
+_cache_lock = threading.Lock()
+CACHE = Path.home() / ".ml_researcher" / "captions.json"
+_cache: dict[str, str] = read_json(CACHE)
 _OK_MIME={"image/png","image/jpeg","image/webp"}
 MIN_PX=120  # skip icons/bullets smaller than this on either side
 
@@ -45,8 +49,9 @@ def _vision_llm():
 
 def caption(img:bytes,mime:str,ctx:str="",ocr:bool=False)->str:
     key=hashlib.sha256(img).hexdigest()+(":ocr" if ocr else "")   # provider-independent: cache survives a switch
-    if key in _cache:
-        return _cache[key]
+    with _cache_lock:
+        if key in _cache:
+            return _cache[key]
     instruction=OCR if ocr else prompt("VISION_DESCRIBE",ctx=ctx[:1500])
     msg=HumanMessage(content=[{"type":"image","base64":base64.b64encode(img).decode(),"mime_type":mime},
                               {"type":"text","text":instruction}])
@@ -54,8 +59,7 @@ def caption(img:bytes,mime:str,ctx:str="",ocr:bool=False)->str:
     text="" if text=="SKIP" else text
     with _cache_lock:
         _cache[key]=text
-        CACHE.parent.mkdir(parents=True,exist_ok=True)
-        CACHE.write_text(json.dumps(_cache))
+        write_json(CACHE, _cache)
     return text
 
 
@@ -113,14 +117,14 @@ def describe_image(path: str | Path) -> str:
     vision model once: any later question about the same image (in any conversation) reuses the cached text."""
     img = Path(path).read_bytes()
     key = _upload_key(img) + CHAT_KEY
-    if key in _cache:
-        return _cache[key]
+    with _cache_lock:
+        if key in _cache:
+            return _cache[key]
     msg = HumanMessage(content=[image_block(path), {"type": "text", "text": prompt("VISION_QUESTION")}])
     text = text_of(_vision_llm().invoke([msg])).strip()
     with _cache_lock:
         _cache[key] = text
-        CACHE.parent.mkdir(parents=True, exist_ok=True)
-        CACHE.write_text(json.dumps(_cache))
+        write_json(CACHE, _cache)
     return text
 
 
@@ -149,7 +153,7 @@ def delete_uploads(paths) -> int:
             for k in stale:
                 del _cache[k]
             if stale:
-                CACHE.write_text(json.dumps(_cache))
+                write_json(CACHE, _cache)
     return gone
 
 
