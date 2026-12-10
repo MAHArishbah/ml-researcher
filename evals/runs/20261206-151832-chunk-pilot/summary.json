@@ -1,0 +1,68 @@
+{
+  "files": [
+    "/mnt/e/AI_ML/ML/ML_Course_Material/deep-learning-specializationANdrewNG/C5 - Sequence Models/Week 3/Week 3 Quiz - Sequence models & Attention mechanisms.pdf",
+    "/mnt/e/AI_ML/ML/Notes/distributedtrainingnotes_261029_171507.pdf",
+    "/mnt/e/AI_ML/ML/Notes/distributedtrainingraypytorch_261029_171628.pdf",
+    "/mnt/e/AI_ML/ML/ML_Course_Material/CS236_DeepGenerativeModelling/cs236_lecture6.pdf",
+    "/mnt/e/AI_ML/ML/Machine Learning Handbook.pdf",
+    "/mnt/e/AI_ML/ML/ML_Course_Material/CS224_NLP/cs224n-2020-winter-master/cs224n-2020-winter-master/lecture-slides-2019/cs224n-2019-lecture02-wordvecs2.pdf",
+    "/mnt/e/AI_ML/ML/ML_Course_Material/CS231_Vision/lecture_3.pdf",
+    "/mnt/e/AI_ML/ML/ML_Course_Material/CS224_NLP/cs224n-2019-winter-main/cs224n-2019-winter-main/readings/cs224n-2019-notes05-LM_RNN.pdf",
+    "/mnt/e/AI_ML/ML/ML_Course_Material/CS224_NLP/cs224n-2020-winter-master/cs224n-2020-winter-master/lecture-slides-2019/cs224n-2019-lecture19-bias.pdf",
+    "/mnt/e/AI_ML/ML/ML_Course_Material/CS236_DeepGenerativeModelling/cs236_lecture8.pdf"
+  ],
+  "questions": [
+    "q001",
+    "q003",
+    "q021",
+    "q022",
+    "q064",
+    "q066",
+    "q070",
+    "q082",
+    "q086",
+    "q094"
+  ],
+  "summary": {
+    "hybrid/main": {
+      "hit@1": 0.25,
+      "cover@1": 0.336,
+      "hit@3": 0.5,
+      "cover@3": 0.505,
+      "hit@5": 0.6,
+      "cover@5": 0.616,
+      "hit@10": 0.85,
+      "cover@10": 0.851
+    },
+    "hybrid/pilot": {
+      "hit@1": 0.2,
+      "cover@1": 0.276,
+      "hit@3": 0.45,
+      "cover@3": 0.468,
+      "hit@5": 0.55,
+      "cover@5": 0.586,
+      "hit@10": 0.8,
+      "cover@10": 0.814
+    },
+    "rerank/main": {
+      "hit@1": 0.25,
+      "cover@1": 0.291,
+      "hit@3": 0.5,
+      "cover@3": 0.53,
+      "hit@5": 0.75,
+      "cover@5": 0.794,
+      "hit@10": 0.95,
+      "cover@10": 0.951
+    },
+    "rerank/pilot": {
+      "hit@1": 0.25,
+      "cover@1": 0.271,
+      "hit@3": 0.4,
+      "cover@3": 0.429,
+      "hit@5": 0.65,
+      "cover@5": 0.658,
+      "hit@10": 0.8,
+      "cover@10": 0.814
+    }
+  }
+}

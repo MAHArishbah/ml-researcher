@@ -86,21 +86,26 @@ def _needs_vision(page, text: str, extra_drawings: int) -> bool:
     return extra_drawings > MIN_DRAWINGS
 
 
-def _pdf_sections(p: Path) -> list[tuple[str, str]]:
+def _pdf_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     stack: list[tuple[int, str]] = []
     cur = ""
+    vision_used = 0
     with pymupdf.open(p) as doc:
+        allow_vision = len(doc) <= VISION_MAX_PAGES if max_vision_pages is None else max_vision_pages > 0
         toc = doc.get_toc(simple=True)
         by_page: dict[int, list[tuple[int, str]]] = {}
         for entry in toc:
             if len(entry) >= 3 and entry[2] >= 1:
                 by_page.setdefault(int(entry[2]), []).append((int(entry[0]), str(entry[1])))
-        drawings = [len(pg.get_drawings()) for pg in doc] if len(doc) <= VISION_MAX_PAGES else [0] * len(doc)
+        scan_drawings = allow_vision and len(doc) <= VISION_MAX_PAGES
+        drawings = [len(pg.get_drawings()) for pg in doc] if scan_drawings else [0] * len(doc)
         base = min(drawings, default=0)     # plainest page = template/background paths
         for n, page in enumerate(doc, 1):
             text = page.get_text().strip()
-            if len(doc) <= VISION_MAX_PAGES and _needs_vision(page, text, drawings[n - 1] - base):
+            can_caption = allow_vision and (max_vision_pages is None or vision_used < max_vision_pages)
+            if can_caption and _needs_vision(page, text, drawings[n - 1] - base):
+                vision_used += 1
                 png = page.get_pixmap(dpi=110).tobytes("png")
                 scanned = len(text) < MIN_TEXT
                 cap = caption(png, "image/png", ctx=text, ocr=scanned)
@@ -148,7 +153,7 @@ def _pptx_shapes(shapes, texts: list, imgs: list):
             texts.append(sh.text_frame.text)
 
 
-def _pptx_sections(p: Path) -> list[tuple[str, str]]:
+def _pptx_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
     slides = []
     for slide in Presentation(str(p)).slides:
         title = ""
@@ -161,14 +166,19 @@ def _pptx_sections(p: Path) -> list[tuple[str, str]]:
         slides.append((title, texts, imgs))
     counts = Counter(hashlib.sha256(b).hexdigest() for _, _, imgs in slides for b, _ in imgs)
     out: list[tuple[str, str]] = []
+    vision_used = 0
     for n, (title, texts, imgs) in enumerate(slides, 1):
         body = "\n".join(t for t in texts if t.strip())
         for blob, mime in imgs:
+            if max_vision_pages is not None and vision_used >= max_vision_pages:
+                break
             if counts[hashlib.sha256(blob).hexdigest()] >= 3:  # same image on 3+ slides = template logo
                 continue
             img = prepare(blob, mime)
-            if img and (cap := caption(*img, ctx=body)):
-                body += f"\n\n[Image on slide {n}]\n{cap}"
+            if img:
+                vision_used += 1
+                if cap := caption(*img, ctx=body):
+                    body += f"\n\n[Image on slide {n}]\n{cap}"
         sec = f"Slide {n}: {title}" if title else f"Slide {n}"
         out.append((sec, f"[Slide {n}]\n{body}"))
     return out
@@ -178,12 +188,13 @@ def _read_pptx(p: Path) -> str:
     return "\n\n".join(t for _, t in _pptx_sections(p))
 
 
-def _docx_sections(p: Path) -> list[tuple[str, str]]:
+def _docx_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
     d = docx.Document(str(p))
     out: list[tuple[str, str]] = []
     stack: list[tuple[int, str]] = []
     cur = ""
     recent: list[str] = []
+    vision_used = 0
     for block in d.iter_inner_content():
         if isinstance(block, Table):
             tbl = "\n".join(" | ".join(c.text for c in row.cells) for row in block.rows)
@@ -200,10 +211,14 @@ def _docx_sections(p: Path) -> list[tuple[str, str]]:
             _append_section(out, cur, block.text)
             recent.append(block.text)
         for rid in block._p.xpath(".//a:blip/@r:embed"):  # images anchored in this paragraph
+            if max_vision_pages is not None and vision_used >= max_vision_pages:
+                break
             part = d.part.related_parts[rid]
             img = prepare(part.blob, part.content_type)
-            if img and (cap := caption(*img, ctx="\n".join(recent[-3:]))):
-                _append_section(out, cur, f"[Image]\n{cap}")
+            if img:
+                vision_used += 1
+                if cap := caption(*img, ctx="\n".join(recent[-3:])):
+                    _append_section(out, cur, f"[Image]\n{cap}")
     return out
 
 
@@ -235,13 +250,32 @@ def markdown_sections(text: str) -> list[tuple[str, str]]:
     return out or [("", text)]
 
 
-def read_sections(p: Path) -> list[tuple[str, str]]:
+def _read_legacy_doc(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
+    """Read legacy .doc via antiword, falling back to headless LibreOffice (.doc -> .docx) if needed."""
+    if shutil.which("antiword"):
+        res = subprocess.run(["antiword", str(p)], capture_output=True, timeout=120,
+                             encoding="utf-8", errors="ignore")
+        if res.returncode == 0 and res.stdout.strip():
+            return markdown_sections(res.stdout)
+    if shutil.which("soffice"):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["soffice", "--headless", "--convert-to", "docx", "--outdir", tmp, str(p)],
+                           check=True, capture_output=True, timeout=300)
+            converted = Path(tmp) / (p.stem + ".docx")
+            if converted.exists():
+                return _docx_sections(converted, max_vision_pages=max_vision_pages)
+    if not shutil.which("antiword") and not shutil.which("soffice"):
+        raise RuntimeError("antiword or LibreOffice not installed (sudo apt-get install antiword)")
+    return []
+
+
+def read_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
     """Extract [(section_breadcrumb, text)] from any supported document with zero LLM calls."""
     s = p.suffix.lower()
     if s == ".pdf":
-        return _pdf_sections(p)
+        return _pdf_sections(p, max_vision_pages=max_vision_pages)
     if s == ".docx":
-        return _docx_sections(p)
+        return _docx_sections(p, max_vision_pages=max_vision_pages)
     if s in (".pptx", ".ppt"):
         if s == ".ppt":
             if not shutil.which("soffice"):
@@ -249,31 +283,17 @@ def read_sections(p: Path) -> list[tuple[str, str]]:
             with tempfile.TemporaryDirectory() as tmp:
                 subprocess.run(["soffice", "--headless", "--convert-to", "pptx", "--outdir", tmp, str(p)],
                                check=True, capture_output=True, timeout=300)
-                return read_sections(Path(tmp) / (p.stem + ".pptx"))
-        return _pptx_sections(p)
+                return read_sections(Path(tmp) / (p.stem + ".pptx"), max_vision_pages=max_vision_pages)
+        return _pptx_sections(p, max_vision_pages=max_vision_pages)
+    if s == ".doc":
+        return _read_legacy_doc(p, max_vision_pages=max_vision_pages)
     return markdown_sections(read_file(p))
 
 
 def read_file(p: Path) -> str:
     s = p.suffix.lower()
-    if s == ".pdf":
-        return _read_pdf(p)
-    if s == ".docx":
-        return _read_docx(p)
-    if s in (".pptx", ".ppt"):
-        if s == ".ppt":
-            if not shutil.which("soffice"):
-                raise RuntimeError("LibreOffice not installed (sudo apt-get install libreoffice-impress)")
-            with tempfile.TemporaryDirectory() as tmp:
-                subprocess.run(["soffice", "--headless", "--convert-to", "pptx", "--outdir", tmp, str(p)],
-                               check=True, capture_output=True, timeout=300)
-                return read_file(Path(tmp) / (p.stem + ".pptx"))
-        return _read_pptx(p)
-    if s == ".doc":
-        if not shutil.which("antiword"):
-            raise RuntimeError("antiword not installed (sudo apt-get install antiword)")
-        return subprocess.run(["antiword", str(p)], capture_output=True, timeout=120,
-                              encoding="utf-8", errors="ignore").stdout
+    if s in (".pdf", ".docx", ".pptx", ".ppt", ".doc"):
+        return "\n\n".join(t for _, t in read_sections(p) if t)
     return p.read_text(encoding="utf-8", errors="ignore")
 
 

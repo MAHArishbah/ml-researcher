@@ -19,7 +19,8 @@ from .logging_config import LOG_FILE
 
 RESEARCHERS = {"arxiv_researcher", "notes_researcher", "code_researcher", "github_researcher",
                "youtube_researcher", "web_researcher"}
-PHASE_OF = {"router": "route", "planner": "plan", **dict.fromkeys(RESEARCHERS, "research"),
+PHASE_OF = {"vision": "route", "read_file": "route", "router": "route", "planner": "plan",
+            **dict.fromkeys(RESEARCHERS, "research"),
             "reviewer": "review", "followup": "review", "python_check": "review",
             "synthesizer": "write", "answer": "write", "math_check": "write"}
 PHASES = ["route", "plan", "research", "review", "write", "unfinished / waiting"]

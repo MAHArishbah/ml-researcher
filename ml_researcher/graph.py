@@ -148,6 +148,15 @@ def _request(state) -> str:
     return next((text_of(m) for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), "")
 
 
+def _typed_of(msg) -> str:
+    """The user's typed text without appended <attached_image>/<attached_file> blocks (for command/URL checks)."""
+    if isinstance(msg, HumanMessage):
+        typed = (getattr(msg, "additional_kwargs", None) or {}).get("typed")
+        if typed is not None:
+            return str(typed)
+    return text_of(msg)
+
+
 MAX_REPLY_IMAGES = 4             # attached images the reply model sees on one turn
 IMAGE_PROVIDERS = {"google_genai", "anthropic"}
 IMAGES_NOTE = ("The user's attached image(s) follow. The <attached_image> transcript in their message was made "
@@ -194,18 +203,22 @@ def router(state: ResearchState) -> dict:
     """Only needs the latest exchange to classify the new message; the whole history would just cost tokens.
     Fails soft: if the routing call gets no answer (Google stalled or busy), the route is decided in code
     instead of failing the turn: commands or own material -> research; an earlier brief -> answer; else research."""
-    message = text_of(state["messages"][-1])
-    web = bool(re.search(r"(?<!\S)/web(?!\S)", message, re.IGNORECASE))   # the /web command, anywhere; opt-in only
-    read = urlreader.parse_read(message)                        # "/read <url> question": explicit opt-in only
-    own = bool(_POINTS_AT_OWN.search(message))                  # "it's in my notes" -> must search them
-    recalled = _recall(message) if _MEMORY_CMD.search(message) else ("", [])   # /memory: opt-in, once per turn
+    last = state["messages"][-1]
+    typed = _typed_of(last)
+    extra = (getattr(last, "additional_kwargs", None) or {}) if isinstance(last, HumanMessage) else {}
+    has_attachments = bool(extra.get("files") or extra.get("images"))
+    web = bool(re.search(r"(?<!\S)/web(?!\S)", typed, re.IGNORECASE))     # the /web command, anywhere; opt-in only
+    read = urlreader.parse_read(typed)                          # "/read <url> question": explicit opt-in only
+    own = bool(_POINTS_AT_OWN.search(typed))                    # "it's in my notes" -> must search them
+    recalled = _recall(typed) if _MEMORY_CMD.search(typed) else ("", [])     # /memory: opt-in, once per turn
     try:
         d = structured(FAST_LLM, Route).invoke(
             [SystemMessage(prompt("ROUTER", topic=state.get("topic") or "none yet"))]
             + _recent(state["messages"], ROUTER_HISTORY))
         action, topic = d.action, d.topic
     except Exception as e:                                       # only chooses a route: nothing the user reads
-        action = "research" if (web or read or own) else ("answer" if state.get("brief") else "research")
+        action = ("research" if (web or read or own)
+                  else ("answer" if (state.get("brief") or has_attachments) else "research"))
         topic = ""
         log.warning("router failed, routed in code to %s: %s", action, e, extra={"json_fields": {
             "event": "router_fallback", "route": action, "error": f"{type(e).__name__}: {str(e)[:200]}"}})
@@ -213,7 +226,7 @@ def router(state: ResearchState) -> dict:
     route = "research" if (web or read or own) else action
     if route == "export":                                       # not a new topic: keep the current one
         topic = state.get("topic") or ""
-    return {"route": route, "topic": topic or message[:200], "web": web,
+    return {"route": route, "topic": topic or typed[:200], "web": web,
             "read_url": read[0] if read else "", "memory_context": recalled[0], "memory_used": recalled[1]}
 
 
@@ -806,8 +819,9 @@ def answer(state: ResearchState) -> dict:
         tail = [*tail[:-1], _with_images(tail[-1], images)]
     reply = _busy_retry("answer", lambda: cache.invoke(MAIN_LLM, system, prefix, tail,
                                                           cache.key_for("chat", system, prefix), CHAT_CACHE_TTL))
-    # follow-up answers may only reuse links already in the conversation (briefs were filtered when written)
-    seen = [u for m in state["messages"] for u in find_urls(text_of(m))]   # not the summary: model-written
+    # follow-up answers may only reuse links typed by the user or already verified in assistant replies
+    seen = [u for m in state["messages"]
+            for u in find_urls(_typed_of(m) if isinstance(m, HumanMessage) else text_of(m))]
     return {"messages": [AIMessage(content=_only_known_links(text_of(reply), seen, "answer"))], **update}
 
 
@@ -891,7 +905,8 @@ def math_check(state: ResearchState) -> dict:
     if not checks or not run.code:                     # no code ran: nothing was really verified
         return {}
     _flag("math check", run.output + run.prose)
-    seen = [u for m in state["messages"] for u in find_urls(text_of(m))]
+    seen = [u for m in state["messages"]
+            for u in find_urls(_typed_of(m) if isinstance(m, HumanMessage) else text_of(m))]
     section = _only_known_links(math_section(checks), seen, "math_check")
     text = f"{reply.rstrip()}\n\n{section}"
     update = {"messages": [AIMessage(content=text, id=last.id)]}   # same id: replaces the reply in place

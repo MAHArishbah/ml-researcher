@@ -54,7 +54,8 @@ def run_turn(graph, thread_id: str, prompt: str,
              should_stop: Optional[Callable[[], bool]] = None,
              on_notice: Optional[Callable[[str], None]] = None,
              images: Optional[list] = None,
-             on_sources: Optional[Callable[[str, dict], None]] = None) -> str:
+             on_sources: Optional[Callable[[str, dict], None]] = None,
+             files: Optional[list] = None) -> str:
     """Stream one turn. on_step(node, status) after each node; on_token(text_so_far) per reply chunk.
     should_stop() is polled on every stream event; True aborts the turn with TurnCancelled.
     on_notice(message) receives status messages from inside the graph (e.g. "Google is busy, retrying in 30 s").
@@ -71,13 +72,14 @@ def run_turn(graph, thread_id: str, prompt: str,
     reply_tokens, usage = 0, {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0,
                                 "reasoning_tokens": 0}
     status, error_code, error = "ok", None, None
-    images, typed = [str(p) for p in images or []], prompt
+    images, raw_files, typed = [str(p) for p in images or []], list(files or []), prompt
+    file_metas = []
     try:
+        parts = []
         if images:
             from .vision import describe_image
             if on_notice:
                 on_notice("Reading the attached image…")
-            parts = []
             for i, path in enumerate(images, 1):
                 started_at = time.monotonic()
                 parts.append(f"\n\n<attached_image n={i}>\n{describe_image(path)}\n</attached_image>")
@@ -88,8 +90,34 @@ def run_turn(graph, thread_id: str, prompt: str,
                     on_step("vision", "ok")
                 if should_stop and should_stop():
                     raise TurnCancelled()
+        if raw_files:
+            from .attachments import prepare_document_block
+            from .graph import _condense
+            if on_notice:
+                on_notice("Reading the attached file…" if len(raw_files) == 1 else "Reading the attached files…")
+            for i, item in enumerate(raw_files, 1):
+                started_at = time.monotonic()
+                block, meta = prepare_document_block(item, i, condense_fn=_condense)
+                parts.append(f"\n\n{block}")
+                file_metas.append(meta)
+                step = {"node": "read_file", "status": "ok", "duration_ms": _ms(time.monotonic() - started_at)}
+                steps.append(step)
+                log.info("step read_file ok", extra={"json_fields": {
+                    **ids, "event": "step", **step, "file": meta["name"], "chars": meta["chars"]}})
+                if on_step:
+                    on_step("read_file", "ok")
+                if should_stop and should_stop():
+                    raise TurnCancelled()
+        if parts:
             prompt = typed + "".join(parts)
-        message = HumanMessage(prompt, additional_kwargs={"images": images, "typed": typed} if images else {})
+        extra = {}
+        if images:
+            extra["images"] = images
+        if file_metas:
+            extra["files"] = file_metas
+        if extra:
+            extra["typed"] = typed
+        message = HumanMessage(prompt, additional_kwargs=extra)
         # "tasks" = node start/finish events, "messages" = (token chunk, metadata) from every LLM call
         for mode, data in graph.stream({"messages": [message]}, cfg,
                                        stream_mode=["tasks", "messages", "custom"]):
@@ -172,7 +200,8 @@ def run_turn(graph, thread_id: str, prompt: str,
                   "tpot_ms": None if tpot is None else round(tpot * 1000, 2),
                   "reply_tokens": reply_tokens, **usage,
                   "steps": len(steps), "step_errors": sum(s["status"] != "ok" for s in steps),
-                  "prompt_chars": len(prompt), "reply_chars": len(text), "images": len(images)}
+                  "prompt_chars": len(prompt), "reply_chars": len(text),
+                  "images": len(images), "files": len(file_metas)}
         if LOG_PROMPTS:
             fields["prompt"] = prompt[:500]
         log.log(logging.ERROR if status == "error" else logging.INFO,
@@ -181,5 +210,11 @@ def run_turn(graph, thread_id: str, prompt: str,
     reply = text_of(values["messages"][-1])
     if MEMORY_AUTO and values.get("route") != "export":    # long-term memory, off the critical path ("give me
                                                            # a PDF" has nothing to learn from)
-        threading.Thread(target=memory.after_turn, args=(prompt, reply, thread_id), daemon=True).start()
+        # Send only the user's own typed text + attachment names (never untrusted 20k-char document bodies)
+        mem_q = typed
+        if file_metas:
+            mem_q += f"\n[Attached files: {', '.join(m['name'] for m in file_metas)}]"
+        if images:
+            mem_q += f"\n[Attached images: {len(images)}]"
+        threading.Thread(target=memory.after_turn, args=(mem_q, reply, thread_id), daemon=True).start()
     return reply

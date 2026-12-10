@@ -12,17 +12,19 @@ from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from app_pages.shared import backend, list_threads
-from ml_researcher import audit, conversations, export, memory, sources, study, vectordb
+from ml_researcher import attachments, audit, conversations, export, memory, sources, study, vectordb
+from ml_researcher.attachments import ALLOWED_TYPES_LABEL, MAX_DOC_BYTES, save_any_upload
 from ml_researcher.llm import text_of
 from ml_researcher.logging_config import setup_logging
 from ml_researcher.render import to_streamlit_md
 from ml_researcher.runner import REPLY_NODES, TurnCancelled, run_turn
-from ml_researcher.vision import UPLOAD_TYPES, save_upload
+from ml_researcher.vision import save_upload
 
 setup_logging(app="ui")
 
 STEP_LABELS = {
     "vision": "Read the attached image",
+    "read_file": "Read the attached file",
     "router": "Decided: research or answer",
     "planner": "Planned searches",
     "arxiv_researcher": "Searched arXiv",
@@ -141,7 +143,7 @@ FOCUS_CHAT_JS = """
 """
 
 
-def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, stop: threading.Event,
+def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, files: list, stop: threading.Event,
                       events: queue.Queue, token: object):
     """Worker thread: runs the turn and reports progress as (kind, value) events. No st.* calls here.
     It frees the conversation when the turn really ends: a page run that was cut off can't let a second turn
@@ -153,7 +155,8 @@ def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, sto
                          should_stop=stop.is_set,
                          on_notice=lambda message: events.put(("notice", message)),
                          images=images,
-                         on_sources=lambda node, found: events.put(("sources", (node, found))))
+                         on_sources=lambda node, found: events.put(("sources", (node, found))),
+                         files=files)
         events.put(("done", reply))
     except Exception as e:
         if not stop.is_set():
@@ -234,6 +237,69 @@ div[role="dialog"] [data-testid="stBaseButton-tertiary"] { justify-content: flex
 div[role="dialog"] [data-testid="stBaseButton-tertiary"] p { text-align: left; }
 div[role="dialog"] [data-testid="stBaseButton-tertiary"]:hover { background: rgba(127, 127, 127, 0.15); }
 </style>
+"""
+
+# Wires the '+' button inside st.chat_input so:
+#   1. Hovering over '+' shows ONLY "Add attachments" (replaces Streamlit's long "Upload or drag and drop..." tooltip).
+#   2. Clicking '+' opens our custom File Picker popover anchored right above '+' (where allowed types are shown).
+PLUS_PICKER_HTML = """
+<style>
+.st-key-attach_popover {
+  position: fixed !important; height: 1px !important; min-height: 0 !important; width: 1px !important;
+  margin: 0 !important; padding: 0 !important; z-index: -1 !important;
+  overflow: hidden !important; opacity: 0 !important; pointer-events: none !important;
+}
+</style>
+<script>
+(() => {
+  const w = window.parent && window.parent.document ? window.parent : window;
+  const doc = w.document;
+  const fixPlusButton = () => {
+    doc.querySelectorAll('[data-testid="stChatInputFileUploadButton"] button').forEach((btn) => {
+      if (btn.getAttribute("aria-label") !== "Add attachments") {
+        btn.setAttribute("aria-label", "Add attachments");
+      }
+    });
+    doc.querySelectorAll('[data-testid="stTooltipContent"]').forEach((tip) => {
+      const t = (tip.textContent || "").trim();
+      if (t.startsWith("Upload or drag and drop")) {
+        tip.textContent = "Add attachments";
+      }
+    });
+  };
+  fixPlusButton();
+  if (!w.__mlrPlusHooked) {
+    w.__mlrPlusHooked = true;
+    new w.MutationObserver(fixPlusButton).observe(doc.body, {childList: true, subtree: true, characterData: true});
+    let wasOpen = false;
+    doc.addEventListener("pointerdown", (e) => {
+      if (!e.target.closest || !e.target.closest('[data-testid="stChatInputFileUploadButton"]')) return;
+      const trigger = doc.querySelector('.st-key-attach_popover [data-testid="stPopoverButton"], .st-key-attach_popover button');
+      wasOpen = Boolean(trigger && trigger.getAttribute("aria-expanded") === "true");
+    }, true);
+    doc.addEventListener("click", (e) => {
+      const plus = e.target.closest && e.target.closest('[data-testid="stChatInputFileUploadButton"]');
+      if (!plus) return;
+      const trigger = doc.querySelector('.st-key-attach_popover [data-testid="stPopoverButton"], .st-key-attach_popover button');
+      if (!trigger) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      if (!wasOpen && trigger.getAttribute("aria-expanded") !== "true") {
+        const rect = plus.getBoundingClientRect();
+        const wrap = trigger.closest(".st-key-attach_popover");
+        if (wrap) {
+          wrap.style.left = `${Math.round(rect.left)}px`;
+          wrap.style.top = `${Math.round(rect.top - 6)}px`;
+          wrap.style.width = `${Math.max(1, Math.round(rect.width))}px`;
+        }
+        trigger.click();
+      }
+      wasOpen = false;
+    }, true);
+  }
+})();
+</script>
 """
 
 
@@ -370,31 +436,63 @@ def memory_panel():
 
 def stop_and_edit():
     """Stop button callback (runs at the start of the next script run): put the prompt back for editing,
-    and keep its images for the resend."""
+    and keep its attached images and documents for the resend."""
     st.session_state.chat_box = st.session_state.get("pending_prompt", "")
     st.session_state.pending_images = st.session_state.get("pending_turn_images", [])
+    st.session_state.pending_files = st.session_state.get("pending_turn_files", [])
     st.session_state.focus_chat = True
 
 
+def _file_badges(files: list) -> str:
+    chips = []
+    for f in files:
+        name = f.get("name", "document") if isinstance(f, dict) else Path(str(f)).name
+        chars = f.get("chars") if isinstance(f, dict) else None
+        extra = f" ({chars:,} chars)" if isinstance(chars, int) else ""
+        chips.append(f"📄 `{name}`{extra}")
+    return " · ".join(chips)
+
+
 def user_bubble(m):
-    """A question: the typed text, its images, and (collapsed) what the vision model read from them."""
+    """A question: the typed text, its attached images/files, and (collapsed) what was read from them."""
     extra = getattr(m, "additional_kwargs", None) or {}
     typed = extra.get("typed")
-    st.markdown(to_streamlit_md(text_of(m) if typed is None else typed))
-    if not extra.get("images"):
+    full = text_of(m)
+    st.markdown(to_streamlit_md(full if typed is None else typed))
+    imgs, docs = extra.get("images") or [], extra.get("files") or []
+    if not imgs and not docs:
         return
-    shown = [p for p in extra["images"] if Path(p).exists()]
-    if shown:
-        st.image(shown, width=320)
-    if len(shown) < len(extra["images"]):
-        st.caption("(an attached image is no longer on disk)")
-    with st.expander("What the model read from the image"):
-        st.markdown(to_streamlit_md(text_of(m)[len(typed or ""):].strip()))
+    if imgs:
+        shown = [p for p in imgs if Path(p).exists()]
+        if shown:
+            st.image(shown, width=320)
+        if len(shown) < len(imgs):
+            st.caption("(an attached image is no longer on disk)")
+    if docs:
+        st.caption(_file_badges(docs))
+    extracted = full[len(typed or ""):].strip()
+    if extracted:
+        label = ("What the model read from the attachments" if (imgs and docs)
+                 else f"What the model read from the attached file{'s' if len(docs) > 1 else ''}" if docs
+                 else "What the model read from the image")
+        with st.expander(label):
+            st.markdown(to_streamlit_md(extracted))
 
 
 def drop_attachments():
     st.session_state.pending_images = []
+    st.session_state.pending_files = []
     st.session_state.cam_n = st.session_state.get("cam_n", 0) + 1     # a new key clears the camera widget
+
+
+def discard_attachments():
+    """User clicked ✕ on pending attachments: clear them and remove unreferenced temporary document uploads."""
+    pending_docs = st.session_state.get("pending_files", [])
+    drop_attachments()
+    if pending_docs:
+        used = {str(Path(p).resolve()) for p in conversations.docs_in_use(saver.conn, saver)}
+        unused = [f for f in pending_docs if str(Path(f["path"]).resolve()) not in used]
+        attachments.delete_doc_uploads(unused)
 
 
 def roll_back(stop: threading.Event, pre_turn, thread_id: str):
@@ -530,12 +628,22 @@ elif gaps:
                "(the app restarted mid-turn, or two turns ran at once). Removing them keeps the conversation "
                "clean; a question left at the end goes back in the box.")
     if st.button("Remove unanswered questions", key="drop_gaps"):
-        last = text_of(messages[-1]) if gaps[-1] == len(messages) - 1 else None
+        last, last_imgs, last_docs = None, [], []
+        if gaps[-1] == len(messages) - 1:
+            extra_last = getattr(messages[-1], "additional_kwargs", None) or {}
+            last = extra_last.get("typed", text_of(messages[-1]))
+            last_imgs = [p for p in extra_last.get("images") or [] if Path(p).exists()]
+            last_docs = [f for f in extra_last.get("files") or []
+                         if isinstance(f, dict) and Path(f.get("path", "")).exists()]
         with saver.lock:
             conversations.remove_messages(graph, config, gaps)
             conversations.prune(saver.conn, [st.session_state.thread])
         if last is not None:
             st.session_state.restore_prompt = last
+            if last_imgs:
+                st.session_state.pending_images = last_imgs
+            if last_docs:
+                st.session_state.pending_files = last_docs
         st.rerun()
 if note := st.session_state.pop("memory_note", None):     # set by /remember just before its rerun
     st.success(note)
@@ -564,14 +672,17 @@ past_prompts = [(m.additional_kwargs or {}).get("typed", text_of(m))     # typed
                 for m in messages if isinstance(m, HumanMessage)]
 st.html(PROMPT_HISTORY_JS % json.dumps(past_prompts).replace("</", "<\\/"), unsafe_allow_javascript=True)
 
-def chat_turn(prompt: str, images: list, token: object):
+def chat_turn(prompt: str, images: list, files: list, token: object):
     """Run one turn in a worker thread, streaming its steps and reply; undo it if it fails or is stopped."""
     st.session_state.pending_prompt = prompt
     st.session_state.pending_turn_images = images            # Stop / failure gives them back for the resend
+    st.session_state.pending_turn_files = files
     with st.chat_message("user"):
         st.markdown(to_streamlit_md(prompt))
         if images:
             st.image(images, width=320)
+        if files:
+            st.caption(_file_badges(files))
     with st.chat_message("assistant"):
         status = st.status("Working…", expanded=True)
         reply = st.empty()
@@ -584,7 +695,7 @@ def chat_turn(prompt: str, images: list, token: object):
         stop, events = threading.Event(), queue.Queue()
         turn_graph = graph.copy({"checkpointer": StoppableSaver(saver, stop)})
         threading.Thread(target=run_in_background, daemon=True,
-                         args=(turn_graph, st.session_state.thread, prompt, images, stop, events, token)).start()
+                         args=(turn_graph, st.session_state.thread, prompt, images, files, stop, events, token)).start()
         st.session_state.turn_started = True
 
         text, final, failed, last_draw = "", None, None, 0.0
@@ -628,6 +739,7 @@ def chat_turn(prompt: str, images: list, token: object):
             st.session_state.failed_turn = f"{type(failed).__name__}: {failed}"
             st.session_state.restore_prompt = prompt
             st.session_state.pending_images = images
+            st.session_state.pending_files = files
             st.rerun()
         reply.markdown(to_streamlit_md(final))
         with saver.lock:                     # the turn is saved: its step-by-step history isn't needed any more
@@ -636,45 +748,117 @@ def chat_turn(prompt: str, images: list, token: object):
 
 
 # ---------- attachments ----------
-# 📎 in the chat box opens the device's own picker: files/photos on a computer, and on a phone also "Take photo".
-# 📷 Camera uses the browser camera (any device with one; the browser needs localhost or https for it).
-# Images from a stopped/failed turn wait in pending_images and go with the next question.
+# '+' in the chat box opens the File Picker popover below (hovering '+' shows "Add attachments").
+# Paste/drop onto the chat box also works, and 📷 Camera captures from the device camera.
+# Attachments from a stopped/failed turn wait in pending_images / pending_files and go with the next question.
 st.session_state.setdefault("cam_n", 0)
+st.session_state.setdefault("picker_n", 0)
 st.session_state.pending_images = [p for p in st.session_state.get("pending_images", [])
                                    if Path(p).exists()]      # its file may have been deleted with a conversation
+st.session_state.pending_files = [f for f in st.session_state.get("pending_files", [])
+                                  if isinstance(f, dict) and Path(f.get("path", "")).exists()]
 if bad := st.session_state.pop("image_error", None):
-    st.error(f"Not sent: {bad}. Your question is back in the box.")
+    st.error(f"Not attached: {bad}")
 with st.popover("📷 Camera", type="tertiary", help="Take a photo with this device's camera"):
     photo = st.camera_input("Take a photo", key=f"cam_{st.session_state.cam_n}", label_visibility="collapsed")
-if photo or st.session_state.pending_images:
-    count = len(st.session_state.pending_images) + bool(photo)
-    left, right = st.columns([10, 1])
-    left.caption(f"📎 {count} image{'s' if count > 1 else ''} will be sent with your next question")
+
+with st.popover("Add attachments", key="attach_popover"):
+    st.markdown("**Add attachments**")
+    st.caption(f"Allowed file types: {ALLOWED_TYPES_LABEL}")
+    picked_files = st.file_uploader(
+        "Allowed file types: " + ALLOWED_TYPES_LABEL,
+        type=None,
+        accept_multiple_files=True,
+        max_upload_size=MAX_DOC_BYTES // (1024 * 1024),
+        key=f"picker_{st.session_state.picker_n}",
+        label_visibility="collapsed",
+    )
+
+if picked_files:
+    errors = []
+    cur_imgs = list(st.session_state.pending_images)
+    cur_docs = list(st.session_state.pending_files)
+    seen_doc_paths = {f["path"] for f in cur_docs}
+    for uf in picked_files:
+        try:
+            kind, saved = save_any_upload(uf.getvalue(), uf.name)
+            if kind == "file":
+                if saved["path"] not in seen_doc_paths:
+                    cur_docs.append(saved)
+                    seen_doc_paths.add(saved["path"])
+            elif saved not in cur_imgs:
+                cur_imgs.append(saved)
+        except ValueError as e:
+            errors.append(str(e))
+    st.session_state.pending_images = cur_imgs
+    st.session_state.pending_files = cur_docs
+    if errors:
+        st.session_state.image_error = " | ".join(errors)
+    st.session_state.picker_n += 1               # reset uploader so processed/rejected files don't re-trigger
+    st.rerun()
+
+send_pending_now = False
+if photo or st.session_state.pending_images or st.session_state.pending_files:
+    n_img = len(st.session_state.pending_images) + bool(photo)
+    n_doc = len(st.session_state.pending_files)
+    parts_lbl = []
+    if n_img:
+        parts_lbl.append(f"{n_img} image{'s' if n_img > 1 else ''}")
+    if n_doc:
+        parts_lbl.append(f"{n_doc} file{'s' if n_doc > 1 else ''}")
+    left, mid, right = st.columns([9, 1, 1])
+    left.caption(f"📎 {' and '.join(parts_lbl)} will be sent with your next question")
     if st.session_state.pending_images:
         left.image(st.session_state.pending_images, width=80)
-    right.button("✕", key="drop_images", type="tertiary", help="Don't send these images", on_click=drop_attachments)
+    if st.session_state.pending_files:
+        left.caption(_file_badges(st.session_state.pending_files))
+    send_pending_now = mid.button("Send", key="send_pending", type="secondary",
+                                  disabled=busy_here, help="Send attachments now (even without typing a question)")
+    right.button("✕", key="drop_images", type="tertiary", help="Don't send these attachments",
+                 on_click=discard_attachments)
 
 # submit_mode="disable": no new message while a turn runs (Streamlit's default lets one start alongside it);
 # ⏹ Stop is how a running turn is interrupted.
-sent = st.chat_input("Ask about an ML topic, or follow up on a brief  (📎, paste or drop images)", key="chat_box",
-                     accept_file="multiple", file_type=UPLOAD_TYPES, submit_mode="disable")
+sent = st.chat_input("Ask about an ML topic, or follow up on a brief",
+                     key="chat_box", accept_file="multiple", file_type=None, submit_mode="disable")
+st.html(PLUS_PICKER_HTML, unsafe_allow_javascript=True)
 if st.session_state.pop("focus_chat", False):
     st.html(FOCUS_CHAT_JS, unsafe_allow_javascript=True)
 
-if sent:
-    prompt = (sent.text or "").strip()
-    try:
-        new = [str(save_upload(f.getvalue())) for f in sent.files] + ([str(save_upload(photo.getvalue()))]
-                                                                         if photo else [])
-    except ValueError as e:
-        st.session_state.image_error = e
+if sent or send_pending_now:
+    prompt = ((sent.text or "") if sent else (st.session_state.get("chat_box") or "")).strip()
+    new_images, new_files, errors = [], [], []
+    for f in (sent.files if sent else ()):
+        try:
+            kind, saved = save_any_upload(f.getvalue(), f.name)
+            (new_files if kind == "file" else new_images).append(saved)
+        except ValueError as e:
+            errors.append(str(e))
+    if photo and not errors:
+        try:
+            new_images.append(str(save_upload(photo.getvalue())))
+        except ValueError as e:
+            errors.append(str(e))
+    images = list(st.session_state.pending_images) + [p for p in new_images if p not in st.session_state.pending_images]
+    seen_paths = {f["path"] for f in st.session_state.pending_files}
+    files = list(st.session_state.pending_files) + [f for f in new_files if f["path"] not in seen_paths]
+    if errors:
+        st.session_state.pending_images = images
+        st.session_state.pending_files = files
+        st.session_state.image_error = " | ".join(errors)
         st.session_state.restore_prompt = prompt
         st.rerun()
-    images = list(st.session_state.pending_images) + new
-    if not prompt and not images:
+    if not prompt and not images and not files:
         st.stop()
-    prompt = prompt or "Explain this image."
-    if not images and (note := memory.command(prompt)) is not None:      # /remember: stored, not sent as a turn
+    if not prompt:
+        if images and files:
+            prompt = "Explain these attached files and images."
+        elif files:
+            prompt = ("Explain and summarise this attached document." if len(files) == 1
+                      else "Explain and summarise these attached documents.")
+        else:
+            prompt = "Explain this image."
+    if not images and not files and (note := memory.command(prompt)) is not None:  # /remember: stored, not a turn
         st.session_state.memory_note = note
         st.rerun()
     drop_attachments()                       # they go with this turn; Stop / failure puts them back
@@ -687,10 +871,11 @@ if sent:
         st.session_state.turn_refused = True
         st.session_state.restore_prompt = prompt
         st.session_state.pending_images = images
+        st.session_state.pending_files = files
         st.rerun()
     st.session_state.turn_started = False
     try:
-        chat_turn(prompt, images, token)
+        chat_turn(prompt, images, files, token)
     finally:                                 # the worker frees the conversation when the turn ends; if it never
         if not st.session_state.get("turn_started"):    # started, free it here
             release(thread, token)

@@ -7,3 +7,8 @@ venv/
 *.log
 .claude
 .vscode
+# realistic eval data: contains the user's own chat messages (kept local)
+evals/realistic_queries.jsonl
+evals/realistic.jsonl
+evals/realistic.judge.jsonl
+evals/realistic_review.md

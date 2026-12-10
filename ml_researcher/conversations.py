@@ -80,39 +80,70 @@ def image_paths(saver, thread_id: str) -> set:
             for p in (getattr(m, "additional_kwargs", None) or {}).get("images", [])}
 
 
+def doc_paths(saver, thread_id: str) -> set:
+    """Paths of temporary documents attached to this conversation's questions (HumanMessage additional_kwargs)."""
+    tup = saver.get_tuple({"configurable": {"thread_id": thread_id}})
+    messages = (tup.checkpoint.get("channel_values") or {}).get("messages", []) if tup else []
+    out = set()
+    for m in messages:
+        if not isinstance(m, HumanMessage):
+            continue
+        for f in (getattr(m, "additional_kwargs", None) or {}).get("files", []):
+            p = f.get("path") if isinstance(f, dict) else f
+            if p:
+                out.add(str(p))
+    return out
+
+
 def images_in_use(conn: sqlite3.Connection, saver, skip: str | None = None) -> set:
     """Every image path any conversation (except `skip`) still shows. Identical images share one file, so a
     file is only deleted when no conversation uses it."""
     return set().union(*(image_paths(saver, t) for t in _thread_ids(conn) if t != skip))
 
 
+def docs_in_use(conn: sqlite3.Connection, saver, skip: str | None = None) -> set:
+    """Every temporary document path any conversation (except `skip`) still references."""
+    return set().union(*(doc_paths(saver, t) for t in _thread_ids(conn) if t != skip))
+
+
 def sweep_uploads(conn: sqlite3.Connection, saver, min_age_s: int = 86400) -> int:
-    """Delete attached images no conversation uses: from a stopped or failed turn that was never resent, or a
-    removed unanswered question. Only files older than min_age_s, so an image waiting to be resent (Stop puts
-    it back for the next question) is left alone. Returns how many files were deleted."""
+    """Delete attached images and temporary documents no conversation uses (or temp docs older than min_age_s
+    whose extracted text is already saved in the conversation). Files newer than min_age_s waiting for a Stop/retry
+    resend are left alone. Returns total files deleted."""
+    from .attachments import all_doc_uploads, delete_doc_uploads
     from .vision import all_uploads, delete_uploads
-    used = {str(Path(p).resolve()) for p in images_in_use(conn, saver)}
+    used_imgs = {str(Path(p).resolve()) for p in images_in_use(conn, saver)}
     cutoff = time.time() - min_age_s
-    old = [p for p in all_uploads() if str(p.resolve()) not in used and p.stat().st_mtime < cutoff]
-    return delete_uploads(old)
+    old_imgs = [p for p in all_uploads() if str(p.resolve()) not in used_imgs and p.stat().st_mtime < cutoff]
+    # Document extracts live inside the saved messages, so temp doc files older than min_age_s can always be swept;
+    # when min_age_s == 0 (--compact), still keep docs referenced by active conversations unless orphaned.
+    used_docs = {str(Path(p).resolve()) for p in docs_in_use(conn, saver)} if min_age_s <= 0 else set()
+    old_docs = [p for p in all_doc_uploads() if str(p.resolve()) not in used_docs and p.stat().st_mtime < cutoff]
+    return delete_uploads(old_imgs) + delete_doc_uploads(old_docs)
 
 
 def forget(conn: sqlite3.Connection, saver, thread_id: str) -> int:
     """Delete a conversation everywhere it is kept: checkpoints, search index, star, and its attached images
-    with their cached transcripts (images another conversation also shows are kept). Returns images deleted."""
+    and temporary documents (files another conversation also references are kept). Returns files deleted."""
+    from .attachments import delete_doc_uploads
     from .vision import delete_uploads
     _setup(conn)
-    mine = image_paths(saver, thread_id)
+    mine_imgs = image_paths(saver, thread_id)
+    mine_docs = doc_paths(saver, thread_id)
     saver.delete_thread(thread_id)
     _unindex(conn, thread_id)
     conn.execute("DELETE FROM search_meta WHERE thread_id = ?", (thread_id,))
     conn.execute("CREATE TABLE IF NOT EXISTS starred (thread_id TEXT PRIMARY KEY)")
     conn.execute("DELETE FROM starred WHERE thread_id = ?", (thread_id,))
     conn.commit()
-    if not mine:
-        return 0
-    used = {str(Path(p).resolve()) for p in images_in_use(conn, saver, skip=thread_id)}
-    return delete_uploads(p for p in mine if str(Path(p).resolve()) not in used)
+    deleted = 0
+    if mine_imgs:
+        used = {str(Path(p).resolve()) for p in images_in_use(conn, saver, skip=thread_id)}
+        deleted += delete_uploads(p for p in mine_imgs if str(Path(p).resolve()) not in used)
+    if mine_docs:
+        used_d = {str(Path(p).resolve()) for p in docs_in_use(conn, saver, skip=thread_id)}
+        deleted += delete_doc_uploads(p for p in mine_docs if str(Path(p).resolve()) not in used_d)
+    return deleted
 
 
 # ---------- search ----------
@@ -174,9 +205,13 @@ def _fts_query(text: str) -> str:
     return " ".join(out)
 
 
+_ATTACH_TAGS = re.compile(r"</?attached_(?:file|image)\b[^>]*>")
+
+
 def _snippet(text: str, query: str) -> str:
     """The words around the first match, matches in **bold**. FTS5 stems words (batch ~ batching); matching
     the first STEM letters is a close enough stand-in here."""
+    text = _ATTACH_TAGS.sub(" ", text)
     stems = {w[:STEM] for w in re.findall(r"\w+", query.lower())}
     words = text.split()
     hit = [i for i, w in enumerate(words) if any(re.sub(r"\W", "", w.lower()).startswith(s) for s in stems)]

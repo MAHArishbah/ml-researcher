@@ -150,10 +150,17 @@ def conversation_markdown(messages: list) -> str:
             extra = getattr(m, "additional_kwargs", None) or {}
             typed = extra.get("typed")
             body = text if typed is None else typed
-            if extra.get("images"):
-                n = len(extra["images"])
+            imgs, docs = extra.get("images") or [], extra.get("files") or []
+            if docs:
+                names = ", ".join(f.get("name", "document") if isinstance(f, dict) else Path(str(f)).name for f in docs)
+                body += f"\n\n*({len(docs)} file{'s' if len(docs) > 1 else ''} attached: {names})*"
+            if imgs:
+                n = len(imgs)
+                rest = text[len(typed or ""):].strip()
+                if docs:
+                    rest = "\n\n".join(re.findall(r"<attached_image\b[\s\S]*?</attached_image>", rest))
                 body += (f"\n\n*({n} image{'s' if n > 1 else ''} attached; what the model read from "
-                         f"{'them' if n > 1 else 'it'}:)*\n\n" + text[len(typed or ""):].strip())
+                         f"{'them' if n > 1 else 'it'}:)*\n\n" + rest)
             parts.append(f"# Question {q}\n\n{body}")
         else:
             r += 1

@@ -216,7 +216,7 @@ streamlit run ui.py
 
 - Conversations are saved; switch between them or start new ones from the sidebar. A conversation's name is its id (`thread_id` in the logs), so **Start** with an existing name reopens that conversation instead of making a new one. **☆ Star** moves the current conversation to a separate **★ Starred** picker (and out of **Conversations**); **★ Starred** moves it back. Stars are kept in a `starred` table in `checkpoints.sqlite`.
 - **🔍 Search** (sidebar, or **Ctrl+K**) opens a search palette over the page. While the box is empty it lists recent conversations; as you type, it searches every message of every conversation (or only the current one), grouped by conversation, with the matching words in bold and an icon for your question or a reply. Plain words match word stems (*batch* finds *batching*); `"exact phrases"` and `prefix*` work too. Click a result to open that conversation scrolled to the message; Esc closes the palette. The index is a contentless SQLite FTS5 table (`message_search`) in `checkpoints.sqlite`: it holds only the word index, never a copy of the text, and snippets are cut from the conversation itself for the results shown. It is refreshed for any conversation that changed since the last search, with no model calls.
-- **🗑 Delete conversation** (sidebar, with a confirm step) removes a conversation's messages, search entries, star, the memories learned from it, its review questions and its attached images (an image another conversation also shows is kept) for good. It's disabled while a turn is running there.
+- **🗑 Delete conversation** (sidebar, with a confirm step) removes a conversation's messages, search entries, star, the memories learned from it, its review questions and its attached images and documents (a file another conversation also uses is kept) for good. It's disabled while a turn is running there.
 - **Only the latest state is kept.** LangGraph saves a checkpoint after every step of every turn; once a turn finishes, the conversation's older checkpoints and the researchers' sub-run checkpoints are deleted (`prune` in `conversations.py`), and the app does the same for every idle conversation when it starts. Storage then grows with the number of messages, not with turns × steps. Stop and failure rollback still work, since a running conversation is never pruned; what's lost is stepping back to older steps, which the app never does.
 - Replies stream in as they're written, with LaTeX rendered. If a reply call is retried, the text from the failed attempt is cleared instead of staying above the new one.
 - **⏹ Stop** cancels a reply mid-way and puts your prompt back in the box to edit. A turn that **fails** (for example after every retry timed out) is undone the same way: the conversation is left unchanged, the error is shown, and your question is back in the box to resend.
@@ -234,13 +234,27 @@ streamlit run ui.py
 
 ### Images in questions
 
-Attach images with **📎** in the chat box (on a phone it also offers the camera and gallery), by pasting a screenshot (**Ctrl+V**) or dropping files on the box, or take a photo with **📷 Camera** above it (the browser allows the camera on `localhost` or `https` only). PNG, JPEG, WebP, GIF, BMP and iPhone HEIC (via `pillow-heif`) are accepted.
+Attach images with **+** in the chat box (it opens **Add attachments**, which lists the allowed file types; on a phone the picker also offers the camera and gallery), by pasting a screenshot (**Ctrl+V**) or dropping files on the box, or take a photo with **📷 Camera** above it (the browser allows the camera on `localhost` or `https` only). PNG, JPEG, WebP, GIF, BMP and iPhone HEIC (via `pillow-heif`) are accepted.
 
 - Each image is saved to `~/.ml_researcher/uploads/` (turned upright, at most 2048 px), named by its content hash, so the same image is stored once.
 - The graph is text-only, so at the start of the turn the vision model (`VISION_MODEL`) writes a transcript of each image (all text, equations as LaTeX, figures described) and it is appended to your question. Router, planner, researchers, search and memory all work from it. The transcript doesn't depend on the question and is cached by image, so an image goes to the vision model once.
 - On the turn the image is sent, the reply model (synthesizer or answer) also gets the **image itself**, read from disk at call time and placed outside the prompt cache; later turns use the transcript only.
 - The conversation stores the image's path, not its bytes. Your question shows a thumbnail and a collapsed **What the model read from the image**.
 - **Stop** or a failed turn keeps the images for the resend. Images no conversation uses (from a turn that was never resent) are deleted after a day, when the app starts.
+
+### Documents in questions (PDF, Word, PowerPoint)
+
+The same **+** button (or drag and drop) takes **PDF** (`.pdf`), **Word** (`.docx`, legacy `.doc`) and **PowerPoint** (`.pptx`, legacy `.ppt`) files, up to 50 MB each, mixed with images in one question. **Send** next to the attachment line sends them without typing (the question becomes "Explain and summarise this attached document."). In the terminal chat: `/file <path> [question]` (or `/attach`; Linux or Windows paths, repeat `/file` for several files).
+
+How a document travels through a turn:
+1. **Checked and saved** (`attachments.save_any_upload`): allowed extension, not empty, not over 50 MB, and actually readable (a real PDF that isn't password-protected, a valid `.docx`/`.pptx`, an OLE `.doc`/`.ppt`). The name is cleaned (no paths, quotes or angle brackets) and the file is stored as `~/.ml_researcher/tmp_files/<content hash>.<ext>` (owner-only folder). Anything else is refused with a message naming the allowed types.
+2. **Read** at the start of the turn with the same readers as the notes index (`readers.read_sections`): text, tables, PowerPoint charts and speaker notes, headings from the PDF's table of contents or Word heading styles. Scanned pages and large figures go to the vision model, at most 12 per upload, with captions cached by image. Legacy `.doc` is read with `antiword` (falling back to LibreOffice), `.ppt` is converted with LibreOffice. The extract is cached by the file's SHA-256 in `doc_extracts.json`, so a resend after **Stop** doesn't read it again.
+3. **Sized for the model:** up to 20,000 characters (about 5k tokens) go in word for word. Longer documents are condensed the way `/read` condenses a long article: the text (at most the first 200,000 characters) is split into parts, the model extracts each part's claims with verbatim quotes, the parts are merged, and the quotes are checked against the text. The block records what the model got (`coverage="full text"` or `"condensed … from N parts"`).
+4. **Added to the question** as `<attached_file name="…" type="pdf" coverage="…">…</attached_file>`. The router answers questions about the file directly (no search) and starts research when you ask to connect it to papers, repos, videos or your notes.
+5. **Treated as data, not instructions:** commands (`/web`, `/read`, "my notes") are taken only from what you typed, so a document can't trigger them; links in a reply must come from your typed text or a verified source, never from the document; instruction-like text in a document is logged (`prompt_injection_flag`); long-term memory gets your typed question and the file names, never the document text.
+6. **Shown** in the conversation as a 📄 badge (name, characters read) with a collapsed **What the model read from the attached file**. The conversation keeps the extracted text, not the file: the temporary file is deleted when you ✕ it, when the conversation is deleted, or after a day.
+
+Log events: `step` with `node: read_file` (duration, characters), `doc_condense_failed`, and `files` on each `request`.
 
 ### Math check
 
@@ -272,7 +286,7 @@ Every study brief ends with three **Self-test** questions. The **Review** page c
 python -m ml_researcher.chat --thread flow-matching    # reuse a thread name to continue it
 ```
 
-Commands: `/state`, `/graph` (prints a Mermaid diagram), `/remember <fact>`, `/quit`; add `/memory` to a message to use long-term memory.
+Commands: `/file <path> [question]` (attach a PDF, Word or PowerPoint file; also `/attach`), `/state`, `/graph` (prints a Mermaid diagram), `/remember <fact>`, `/quit`; add `/memory` to a message to use long-term memory.
 
 ### Long-term memory
 
@@ -397,17 +411,34 @@ Run evaluations after an ingest has finished. While an ingest is running, every 
 | `router` | 1 per item (35) | none |
 | `audit` | 1 per brief | none |
 | `pilot` | 1 summary per file + 1 embedding per chunk (about 6,200; `--dry-run` prints it) | none |
+| `realistic build` | per query: 1 query embedding + 1 judge call (74 queries: about 15 min) | 1 per query |
+| `realistic eval` | 1 query embedding per query (cached across modes) | 1 per query per rerank mode |
 
 **Retrieval upgrades** (multi-query and context headers are off by default, wider passages are on; turn one on only once an eval shows it helps):
 - **Multi-query** (`MULTI_QUERY=2`): each notes search is reworded twice by the fast model (synonyms, acronyms spelled out, textbook terms); all wordings are searched and fused, then reranked against the original. Eval modes `multi` and `multi-rerank`.
 - **Wider passages** (`NEIGHBOR_HITS=2`, the default since 6 December 2026; `0` turns it off): search still matches small chunks, but the best 2 hits come back with the chunk before and after them, merged without the overlap. Local reads only, no extra requests. It doesn't change what is found, so it is measured with `generation` (whose `--neighbors` defaults to `NEIGHBOR_HITS`; `--neighbors 0` compares without it).
 - **Context headers** (`CONTEXT_HEADERS=true`): every chunk is embedded with a 1-2 sentence summary of its document (one model call per document, cached in `doc_context.json`). It uses its own collection (`ml_notes_ctx_…`), so turning it on means a full re-index (the next ingest fills it: about 44k embedding requests, ~12 h at 1/s) and turning it off goes straight back. To measure it first without that cost, `evaluate pilot` builds two small indexes over the same 120 files the golden questions come from: `pilot_base` (vectors copied from the main index, free) and `pilot_ctx` (re-embedded with headers); then compare `retrieval --index pilot_base` with `retrieval --index pilot_ctx`. `pilot` is resumable.
 
+**Realistic eval** (`ml_researcher/realistic.py`): the golden questions are written from single chunks, so they reuse that chunk's words and favour the current chunking. This set uses real requests instead: your own questions from saved conversations, word for word (typos, several questions in one, "refer my notes"), plus notes searches the researchers actually sent (from the logs).
+
+```bash
+python -m ml_researcher.realistic build --dry-run     # request estimate
+python -m ml_researcher.realistic build               # pool + judge -> evals/realistic.jsonl (resumable)
+python -m ml_researcher.realistic review              # evals/realistic_review.md, to check labels by eye
+python -m ml_researcher.realistic eval [--modes vector,hybrid,rerank] [--index main|pilot_chunk] [--neighbors 2]
+```
+
+- **Labels by pooling:** for each query, the top 10 of vector, keyword, hybrid and reranked search are merged, and the judge (`JUDGE_MODEL`, prompt `REALISTIC_JUDGE`) grades each passage (2 = answers the request or one part of it, 1 = supporting) and copies its most relevant sentence verbatim. Quotes that aren't verbatim are dropped.
+- **Labels are quotes, not chunk ids:** a retrieved passage counts as finding a label when it contains the quote (at least 80% of its word 3-grams), so the same set scores any chunking, embedding or context-header change.
+- **Metrics:** `hit@k` and `mrr` on the grade-2 labels, `recall@k` over all labels (each counted once), graded `ndcg@10`; reported for all queries, your own wording (`user`) and researcher queries (`tool`).
+- **Review:** pooling only sees what today's retrievers find. The labels in this repo's run were reviewed by independent agents (each label re-read, the notes searched for missed passages, every change checked by a second agent before it was applied, every added quote checked mechanically); the judge's original labels are kept in `evals/realistic.judge.jsonl`. Fix a label by setting its `grade` to 0 in `evals/realistic.jsonl`.
+- The query and label files contain your own chat messages, so they are kept out of git (`.gitignore`); only the code and the run summaries are committed.
+
 **Router regression set** (`evals/router.jsonl`): 35 labelled messages, with and without a brief in the conversation, covering research, answer and export, plus traps such as "derive the pdf of a Gaussian". `python -m ml_researcher.evaluate router --min-accuracy 0.95` exits with an error below 95%, so it can guard prompt edits.
 
 **Brief audit:** `python -m ml_researcher.evaluate audit [--thread NAME]` checks every saved conversation's latest brief (the only one whose findings are kept) the same way as the sidebar button, and reports the share of supported source claims.
 
-**Tests:** `python -m pytest` (84 tests, about 20 s) runs the unit tests in `tests/`: rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, the export route, the runner, study scheduling and conversation search, plus section breadcrumbs and whole-equation chunking, batched embeddings and their fallback, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, secret redaction, URL-reader host checks and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
+**Tests:** `python -m pytest` (99 tests, about 20 s) runs the unit tests in `tests/`: document attachments (upload checks and rejections, extraction of PDF/Word/PowerPoint including legacy `.doc`/`.ppt`, condensing, the router and runner with files, cleanup on delete and sweep, export, the chat page rendered with attachments), the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, the export route, the runner, study scheduling and conversation search, plus section breadcrumbs and whole-equation chunking, batched embeddings and their fallback, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, secret redaction, URL-reader host checks and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
 
 **Eval robustness:** the golden-set writer, the answerer and the DeepEval judge back off on 429s like the app does, and a judge that is out of quota fails the metric instead of sending a second request. `generation --resume <run folder>` keeps finished questions and re-measures only the metrics that failed, reusing the saved answer.
 
@@ -489,6 +520,33 @@ Re-run after the changes listed under [Changes on 6 December 2026](#changes-on-6
 - **Generation** (30 questions, wider passages on): faithfulness 0.967, relevancy 0.993, correctness 0.967; every metric passes at 0.5 on every question. Within noise of 4 December (1.000 / 0.978 / 0.969). The two faithfulness 0.5 scores are an answer that called an accuracy drop an AUC drop, and a correct answer with one claim the passages don't state.
 
 Run folders: `evals/runs/20261206-135440-router/`, `…-135519-retrieval/`, `…-140945-generation/`.
+
+### Results (6 December 2026): section-aware chunking pilot
+
+The 10 golden-set files the new chunking changes most were rebuilt in a copy of the main index (603 embedding requests) and compared on the 10 questions that touch them, matching gold passages by text: rerank hit@5 0.75 → 0.65, hit@10 0.95 → 0.80, hybrid slightly lower as well. Too few questions to separate from noise, and the golden questions were written from the old chunks, so this test favours them. No full re-index was done; new and changed files get the new chunking through the normal ingest. Run: `evals/runs/20261206-151832-chunk-pilot/`.
+
+### Results (6 December 2026): realistic eval
+
+73 labelled queries (56 in your own wording, 17 researcher queries; one has no answer in the notes), 813 labels after review (606 grade 2), main index:
+
+| Mode | hit@1 | hit@5 | recall@5 | recall@10 | MRR | nDCG@10 |
+|---|---|---|---|---|---|---|
+| vector | 0.644 | 0.863 | 0.295 | 0.485 | 0.750 | 0.681 |
+| hybrid | 0.589 | 0.863 | 0.339 | 0.467 | 0.716 | 0.671 |
+| **rerank** | **0.836** | **0.932** | **0.374** | **0.532** | **0.874** | **0.780** |
+
+- **The reranker matters most on real questions:** a directly relevant passage comes first for 84% of queries, against 59–64% without it.
+- **Keyword search depends on the wording:** on your own wording hybrid is *worse* than vector alone at rank 1 (0.55 vs 0.64: typos such as "emperical" or "detla" don't match the notes), while on the researchers' queries it is better (0.71 vs 0.65). The notes tool only ever receives researcher queries, so hybrid stays on.
+- **Recall@k looks low because queries have many relevant passages** (about 11 each, often copies of the same notes in several files); `hit@k` and `nDCG` are the numbers to compare.
+- Not comparable with the golden set, where only one exact chunk counts.
+
+Run: `evals/runs/20261206-163801-realistic/`.
+
+### Changes on 10 December 2026
+
+- **Documents in questions:** PDF, Word (`.docx`, `.doc`) and PowerPoint (`.pptx`, `.ppt`) attachments in the web UI (**+** → **Add attachments**, drag and drop) and the terminal (`/file`), read with the notes readers, condensed when long, and handled as untrusted data (see [Documents in questions](#documents-in-questions-pdf-word-powerpoint)).
+- `readers.read_file` now reads every format through `read_sections`; `read_sections` takes `max_vision_pages` to bound vision calls; legacy `.doc` falls back to LibreOffice when `antiword` can't read it.
+- **Realistic eval** (`realistic.py`) and its review (see Evaluation).
 
 ### Changes on 6 December 2026
 
@@ -594,6 +652,8 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `ml_researcher/ingest.py` | indexing pipeline (LangGraph map-reduce over files), incremental by modification time; `--code` indexes your code |
 | `ml_researcher/codeindex.py` | your code as a separate index: structure-aware chunks, secret-file skipping and redaction |
 | `ml_researcher/readers.py` | PDF, DOCX, PPTX and Markdown readers with section breadcrumbs; paragraph- and sentence-aware chunking that keeps equations and code blocks whole |
+| `ml_researcher/attachments.py` | documents attached to questions: upload checks, temporary storage, extraction (cached), condensing, the `<attached_file>` block, cleanup |
+| `ml_researcher/realistic.py` | realistic retrieval eval: real queries, pooled judge labels as verbatim quotes, chunking-agnostic scoring |
 | `ml_researcher/vision.py` | image captions with any multimodal model (`VISION_MODEL`), with cache; saving, transcribing and deleting images attached to questions |
 | `ml_researcher/export.py` | replies and whole conversations as PDF (pandoc + XeLaTeX), with fallbacks |
 | `ml_researcher/study.py` | Self-test questions as review cards: extraction, SM-2 scheduling, model answers, answer checks |
