@@ -153,7 +153,10 @@ class ChromaIndex:
                 sims = {i: round(1 - dist, 3) for i, dist in zip(ids, res["distances"][0], strict=True)}
             if HYBRID:
                 kw, exts = self.keyword_index()
-                q_kw = [i for i in kw.top(q, pool) if not ext or exts.get(i) == ext]
+                # with a file type, rank the whole index THEN filter (BM25 scores every chunk anyway): filtering
+                # only the global top `pool` came back empty whenever other file types filled it
+                ranked_kw = kw.top(q, len(kw.ids) if ext else pool)
+                q_kw = [i for i in ranked_kw if not ext or exts.get(i) == ext][:pool]
                 rankings.append(q_kw)
                 kw_ids += q_kw
         ranked = (rrf(rankings) if len(rankings) > 1 else rankings[0])[:n_cands]

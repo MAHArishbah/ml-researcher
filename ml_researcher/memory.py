@@ -144,12 +144,20 @@ def _minmax(x: np.ndarray) -> np.ndarray:
 def recall(query: str, k: int = MEMORY_TOP_K) -> list:
     """The k memories with the highest recency + importance + relevance (each min-max scaled over the
     candidates, as in the paper); refreshes their last_accessed."""
+    if not query.strip():
+        return []
+    with _lock:
+        if not _collection().count():
+            return []
+    # the embedding is a network call: make it outside _lock, as add() does, so profile()/add()/delete() and
+    # other recalls aren't blocked for its duration
+    q_vec = embed(query, kind="query").tolist()
     with _lock:
         col = _collection()
         n = col.count()
-        if not n or not query.strip():
+        if not n:
             return []
-        res = col.query(query_embeddings=[embed(query, kind="query").tolist()], n_results=min(n, MEMORY_CANDIDATES),
+        res = col.query(query_embeddings=[q_vec], n_results=min(n, MEMORY_CANDIDATES),
                         include=["documents", "metadatas", "distances"])
         ids, docs, metas = res["ids"][0], res["documents"][0], res["metadatas"][0]
         now = time.time()

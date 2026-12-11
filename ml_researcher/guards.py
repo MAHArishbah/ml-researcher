@@ -7,9 +7,10 @@ Used to detect repeats (cycle detection) and lack of progress (identical results
 import hashlib
 import json
 import re
+from urllib.parse import unquote, urlparse
 
 _WORD = re.compile(r"[a-z0-9]+")
-_STRUCTURED_TOOLS = {"arxiv_search", "github_search"}
+_STRUCTURED_TOOLS = {"arxiv_search", "github_search", "github_code_search"}
 _STRUCT_TOKEN = re.compile(r'[\w-]+:"[^"]*"|"[^"]*"|[^\s(),;]+')
 
 
@@ -91,10 +92,22 @@ def find_urls(text: str) -> list:
 
 
 def norm_url(url: str) -> str:
-    """Compare links loosely: scheme, www., trailing slash, arXiv version and abs/pdf don't matter."""
+    """Compare links loosely: scheme, www., trailing slash, arXiv version / abs|pdf|html, and YouTube ?t= timestamps."""
     u = re.sub(r"^https?://(www\.)?", "", url.strip().rstrip(".,;:!?)")).lower().rstrip("/")
-    u = re.sub(r"^arxiv\.org/(abs|pdf)/([^/?#]+?)(v\d+)?(\.pdf)?$", r"arxiv.org/abs/\2", u)
-    return re.sub(r"^youtu\.be/([\w-]+)", r"youtube.com/watch?v=\1", u)
+    u = re.sub(r"^arxiv\.org/(abs|pdf|html)/([^/?#]+?)(v\d+)?(\.pdf)?$", r"arxiv.org/abs/\2", u)
+    u = re.sub(r"^youtu\.be/([\w-]+?)(?:\?(?:t=\d+s?))?$", r"youtube.com/watch?v=\1", u)
+    return re.sub(r"^youtube\.com/watch\?v=([\w-]+?)(?:&t=\d+s?)?$", r"youtube.com/watch?v=\1", u)
+
+
+def _has_dot_segments(url: str) -> bool:
+    """True if the URL's path has a '.' or '..' segment, also percent-encoded (%2e%2e) or with backslashes (which
+    browsers treat as '/'): such a link resolves somewhere other than the prefix it starts with."""
+    try:
+        path = urlparse(url.strip()).path
+    except ValueError:
+        return True
+    segs = unquote(unquote(path)).replace("\\", "/").split("/")
+    return any(seg in (".", "..") for seg in segs)
 
 
 def filter_urls(text: str, allowed) -> tuple[str, list]:
@@ -106,6 +119,8 @@ def filter_urls(text: str, allowed) -> tuple[str, list]:
     removed = []
 
     def ok(url):
+        if _has_dot_segments(url):         # github.com/org/repo/../../evil/x must not pass as "inside" org/repo
+            return False
         n = norm_url(url)
         return n in ok_set or n.startswith(prefixes)
 

@@ -1,9 +1,14 @@
 """Shared fixtures. No test may reach the network: an autouse fixture makes every socket connect fail, so a test
 that would call Gemini, Cohere or GitHub errors instead of quietly spending quota."""
+import os
 import socket
 import sqlite3
 
 import pytest
+
+# Cloud Logging talks gRPC through its own C sockets, which the socket patch below can't block: turn it off before
+# ml_researcher.config reads .env (load_dotenv never overrides a variable that is already set).
+os.environ["LOG_TO_GCP"] = "false"
 
 
 @pytest.fixture(autouse=True)
@@ -12,15 +17,21 @@ def no_network(monkeypatch):
         raise RuntimeError("tests must not use the network (mock the model call instead)")
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket, "create_connection", refuse)
+    from ml_researcher import logging_config  # in case config was imported before this file
+    monkeypatch.setattr(logging_config, "LOG_TO_GCP", False)
 
 
 @pytest.fixture
 def uploads(tmp_path, monkeypatch):
-    """vision.py pointed at an empty uploads folder and caption cache under tmp_path."""
+    """vision.py and attachments.py pointed at empty folders under tmp_path (never touch real ~/.ml_researcher)."""
+    import ml_researcher.attachments as att
     import ml_researcher.vision as v
     monkeypatch.setattr(v, "UPLOADS", tmp_path / "uploads")
     monkeypatch.setattr(v, "CACHE", tmp_path / "captions.json")
     monkeypatch.setattr(v, "_cache", {})
+    monkeypatch.setattr(att, "DOC_DIR", tmp_path / "tmp_files")
+    monkeypatch.setattr(att, "DOC_CACHE", tmp_path / "doc_extracts.json")
+    monkeypatch.setattr(att, "_cache", {})
     (tmp_path / "uploads").mkdir()
     return v
 

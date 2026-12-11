@@ -18,6 +18,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+from collections import OrderedDict
 from datetime import date
 from pathlib import Path
 
@@ -75,11 +77,15 @@ def _pandoc(md: str, title: str, out: Path, tmp: Path, math: bool) -> tuple[bool
     return ok, r.stderr[-1500:]
 
 
-@functools.lru_cache(maxsize=32)
-def to_pdf(markdown: str, title: str = "ML Researcher") -> bytes:
-    """PDF bytes for one reply. Never raises: see the module docstring for the fallbacks."""
+PDF_CACHE_SIZE = 32
+_pdf_cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+_pdf_cache_lock = threading.Lock()
+
+
+def _render_pdf(markdown: str, title: str) -> tuple[bytes, bool]:
+    """(PDF bytes, rendered_ok). Never raises: see the module docstring for the fallbacks."""
     if not AVAILABLE:
-        return _note_pdf(f"PDF export needs pandoc and XeLaTeX. Install them in WSL with: {INSTALL}")
+        return _note_pdf(f"PDF export needs pandoc and XeLaTeX. Install them in WSL with: {INSTALL}"), False
     md = to_streamlit_md(markdown)
     with tempfile.TemporaryDirectory(prefix="mlr-pdf-") as d:
         tmp = Path(d)
@@ -90,11 +96,35 @@ def to_pdf(markdown: str, title: str = "ML Researcher") -> bytes:
                 "event": "pdf_export_error", "stage": "math", "error": err[-1000:]}})
             ok, err = _pandoc(md, title, out, tmp, math=False)
         if ok:
-            return out.read_bytes()
+            return out.read_bytes(), True
     log.error("pdf export failed: %s", err[-300:], extra={"json_fields": {
         "event": "pdf_export_error", "stage": "plain", "error": err[-1000:]}})
     return _note_pdf("Sorry, this reply could not be turned into a PDF. Use Copy for the text; "
-                     "the app log has the error (event pdf_export_error).")
+                     "the app log has the error (event pdf_export_error)."), False
+
+
+def to_pdf(markdown: str, title: str = "ML Researcher") -> bytes:
+    """PDF bytes for one reply. Never raises. Successful renders are cached (last PDF_CACHE_SIZE); a failure note
+    is NOT, so a transient problem (e.g. a first-run XeLaTeX font-cache timeout) is retried on the next click."""
+    key = (markdown, title)
+    with _pdf_cache_lock:
+        if key in _pdf_cache:
+            _pdf_cache.move_to_end(key)
+            return _pdf_cache[key]
+    data, ok = _render_pdf(markdown, title)
+    if ok:
+        with _pdf_cache_lock:
+            _pdf_cache[key] = data
+            while len(_pdf_cache) > PDF_CACHE_SIZE:
+                _pdf_cache.popitem(last=False)
+    return data
+
+
+def _uncached_pdf(markdown: str, title: str = "ML Researcher") -> bytes:
+    return _render_pdf(markdown, title)[0]
+
+
+to_pdf.__wrapped__ = _uncached_pdf          # same name the earlier lru_cache version exposed (used by tests)
 
 
 def _note_pdf(text: str) -> bytes:

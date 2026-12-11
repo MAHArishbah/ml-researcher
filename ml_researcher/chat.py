@@ -7,7 +7,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 
 from . import memory
 from .attachments import DOC_TYPES, is_document_name
-from .config import CHECKPOINT_DB, private_dir
+from .config import CHECKPOINT_DB, SQLITE_TIMEOUT_S, concurrent_pragmas, private_dir
 from .graph import build_graph
 from .logging_config import setup_logging
 from .readers import to_wsl_path
@@ -47,7 +47,7 @@ def main():
     setup_logging(app="chat")
 
     private_dir(CHECKPOINT_DB.parent)
-    conn = sqlite3.connect(str(CHECKPOINT_DB), check_same_thread=False)
+    conn = concurrent_pragmas(sqlite3.connect(str(CHECKPOINT_DB), check_same_thread=False, timeout=SQLITE_TIMEOUT_S))
     graph = build_graph(checkpointer=SqliteSaver(conn))
     config = {"configurable": {"thread_id": args.thread}}
     print(f"thread '{args.thread}'  |  commands: /file <path> <q>  /state  /graph  /remember <fact>  /quit")

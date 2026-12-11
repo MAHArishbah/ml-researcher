@@ -14,6 +14,7 @@ Guardrails:
   - only text is kept (scripts, styles, navigation, forms dropped), capped at MAX_CHARS (then condensed to ~5k tokens in graph.py); the caller treats it
     as untrusted data (wrapped, scanned for injection phrases).
 """
+import contextlib
 import ipaddress
 import logging
 import re
@@ -22,14 +23,20 @@ import time
 from urllib.parse import urljoin, urlparse
 
 import certifi
+import lxml.etree
 import lxml.html
-import pymupdf
 import urllib3
+
+from . import readers
 
 log = logging.getLogger("ml_researcher.urlreader")
 READ_CMD = re.compile(r"(?<!\S)/read(?!\S)", re.IGNORECASE)   # the /read command, anywhere in the message
 URL = re.compile(r"https?://[^\s<>\"']+")
-MAX_BYTES = {"html": 10_000_000, "pdf": 15_000_000}    # pages embed images/scripts; only text is kept
+_ARXIV_ABS = re.compile(
+    r"^https://(?:www\.)?arxiv\.org/abs/((?:\d{4}\.\d{4,5}|[a-z-]+/\d{7})(?:v\d+)?)/?$",
+    re.IGNORECASE,
+)
+MAX_BYTES = {"html": 10_000_000, "pdf": 35_000_000}    # pages embed images/scripts; only text is kept
 MAX_CHARS = 200_000                      # read long articles whole; graph.py condenses them to ~5k tokens
 MAX_REDIRECTS = 3
 TIMEOUT = urllib3.Timeout(connect=10, read=20)   # per connect / per read (s)
@@ -79,12 +86,33 @@ def _get(url: str, ip: str):
                                        assert_hostname=parts.hostname, cert_reqs="CERT_REQUIRED",
                                        ca_certs=certifi.where(), timeout=TIMEOUT, retries=False)
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-    return pool.urlopen("GET", path, headers={**HEADERS, "Host": parts.netloc}, redirect=False,
-                        preload_content=False)
+    try:
+        r = pool.urlopen("GET", path, headers={**HEADERS, "Host": parts.netloc}, redirect=False,
+                         preload_content=False)
+    except BaseException:
+        pool.close()
+        raise
+    with contextlib.suppress(AttributeError):
+        r._mlr_pool = pool                  # one pool per pinned request: _close() shuts it with the response
+    return r
 
 
-def _download(url: str) -> tuple[str, bytes, str]:
-    """(final url, body, content type) following at most MAX_REDIRECTS hops, each one re-checked and pinned."""
+def _close(r) -> None:
+    """Release a _get() response AND close its one-off connection pool, so no socket waits for garbage collection."""
+    with contextlib.suppress(Exception):
+        r.release_conn()
+    pool = getattr(r, "_mlr_pool", None)
+    if pool is not None:
+        with contextlib.suppress(Exception):
+            pool.close()
+
+
+XML_TYPES = ("text/xml", "application/xml")   # YouTube caption tracks; only when a caller opts in
+
+
+def _download(url: str, extra_types: tuple = ()) -> tuple[str, bytes, str]:
+    """(final url, body, content type) following at most MAX_REDIRECTS hops, each one re-checked and pinned.
+    Accepts HTML/plain text and PDF; `extra_types` (e.g. XML_TYPES) are allowed too, with the HTML size limit."""
     deadline = time.monotonic() + TOTAL_SECONDS
     for _ in range(MAX_REDIRECTS + 1):
         try:
@@ -93,15 +121,22 @@ def _download(url: str) -> tuple[str, bytes, str]:
             raise ReadError(f"connection failed: {type(e).__name__}") from None
         try:
             if r.status in (301, 302, 303, 307, 308):
-                url = urljoin(url, r.headers.get("Location", ""))
+                location = (r.headers.get("Location") or "").strip()
+                if not location:                 # urljoin(url, "") is url itself: fail now, don't loop
+                    raise ReadError(f"HTTP {r.status} redirect without a Location header")
+                url = urljoin(url, location)
                 continue
             if r.status != 200:
                 raise ReadError(f"HTTP {r.status}")
             ctype = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
-            if ctype not in HTML_TYPES and ctype != "application/pdf":
+            if ctype not in HTML_TYPES and ctype != "application/pdf" and ctype not in extra_types:
                 raise ReadError(f"unsupported content type {ctype or 'unknown'}")
             limit = MAX_BYTES["pdf" if ctype == "application/pdf" else "html"]
-            if int(r.headers.get("Content-Length") or 0) > limit:           # refuse before downloading
+            try:
+                declared = int(r.headers.get("Content-Length") or 0)
+            except ValueError:                   # malformed header: rely on the streamed size check below
+                declared = 0
+            if declared > limit:                 # refuse before downloading
                 raise ReadError(f"larger than {limit // 1_000_000} MB")
             body = bytearray()
             try:
@@ -115,14 +150,28 @@ def _download(url: str) -> tuple[str, bytes, str]:
                 raise ReadError(f"download failed: {type(e).__name__}") from None
             return url, bytes(body), ctype
         finally:
-            r.release_conn()
+            _close(r)
     raise ReadError(f"more than {MAX_REDIRECTS} redirects")
 
 
 def _html_text(body: bytes) -> tuple[str, str]:
-    doc = lxml.html.fromstring(body)
+    try:
+        doc = lxml.html.fromstring(body)
+    except (lxml.etree.ParserError, ValueError) as e:   # empty or unparseable page
+        raise ReadError(f"unreadable HTML page ({type(e).__name__})") from None
     for el in doc.xpath(DROP):
         el.drop_tree()
+    # Preserve LaTeX equations in arXiv / LaTeXML HTML (<math alttext="...">) instead of flattened MathML glyphs
+    for math_el in doc.xpath("//math[@alttext]"):
+        alt = (math_el.get("alttext") or "").strip()
+        if alt:
+            tail = math_el.tail or ""
+            parent = math_el.getparent()
+            span = lxml.html.Element("span")
+            span.text = f" ${alt}$ "
+            span.tail = tail
+            if parent is not None:
+                parent.replace(math_el, span)
     title = (doc.findtext(".//title") or "").strip()
     # outermost blocks only: a <p> inside an <li> or <td> is already part of that block's text
     blocks = [re.sub(r"\s+", " ", el.text_content()).strip() for el in doc.iter(*BLOCKS)
@@ -134,18 +183,35 @@ def _html_text(body: bytes) -> tuple[str, str]:
 
 
 def _pdf_text(body: bytes) -> tuple[str, str]:
-    with pymupdf.open(stream=body, filetype="pdf") as doc:
-        return (doc.metadata or {}).get("title", "") or "", "\n\n".join(p.get_text().strip() for p in doc)
+    title, sections = readers.pdf_bytes_sections(body, max_vision_pages=0)
+    parts = []
+    for sec, chunk in sections:
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        parts.append(f"[Section: {sec}]\n{chunk}" if sec and sec not in chunk[:200] else chunk)
+    return title, "\n\n".join(parts)
 
 
 def read(url: str) -> dict:
-    """{'url', 'title', 'text', 'chars', 'truncated'}; raises ReadError when the page can't be read safely."""
-    final, body, ctype = _download(url)
+    """{'url', 'title', 'text', 'chars', 'truncated'}; raises ReadError when the page can't be read safely.
+    For canonical https://arxiv.org/abs/<id> links, automatically reads the full paper via arxiv.org/html/<id>
+    with fallback to arxiv.org/pdf/<id>.pdf (still strictly pinned to arxiv.org via _download)."""
+    m = _ARXIV_ABS.match((url or "").strip())
+    if m:
+        arxiv_id = m[1]
+        try:
+            final, body, ctype = _download(f"https://arxiv.org/html/{arxiv_id}")
+        except ReadError:
+            final, body, ctype = _download(f"https://arxiv.org/pdf/{arxiv_id}.pdf")
+    else:
+        final, body, ctype = _download(url)
     title, text = _pdf_text(body) if ctype == "application/pdf" else _html_text(body)
     text = text.strip()
     if not text:
         raise ReadError("no readable text on the page")
-    page = {"url": final, "title": title[:200], "text": text[:MAX_CHARS], "chars": len(text),
+    canonical = f"https://arxiv.org/abs/{m[1]}" if m else final
+    page = {"url": canonical, "title": title[:200], "text": text[:MAX_CHARS], "chars": len(text),
             "truncated": len(text) > MAX_CHARS}
     log.info("read %s (%d chars)", final, len(text), extra={"json_fields": {
         "event": "url_read", "url": url, "final_url": final, "bytes": len(body), "chars": len(text),

@@ -11,9 +11,9 @@ import uuid
 from collections import Counter
 from typing import Callable, Optional
 
-from langchain_core.messages import AIMessageChunk, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 
-from . import memory
+from . import memory, sources
 from .config import LOG_PROMPTS, MAIN_MODEL, MEMORY_AUTO, RESEARCHER_MODEL
 from .llm import text_of
 
@@ -48,6 +48,29 @@ def sources_found(result: dict) -> dict:
     return {"links": links, "files": [f for f in files if f]} if links or files else {}
 
 
+
+def _save_trace(graph, cfg: dict, steps: list, by_node: list, file_metas: list, ids: dict) -> None:
+    """Attach the Sources & Research Trace to the turn's saved reply. Best effort: the reply is already streamed and
+    checkpointed, so a failure here (e.g. "database is locked" while a background agent writes the same checkpoint
+    file) only costs the trace panel and is logged as a warning, never reported as a failed turn."""
+    try:
+        cur_vals = graph.get_state(cfg).values
+        msgs = cur_vals.get("messages") or []
+        if not (msgs and isinstance(msgs[-1], AIMessage) and getattr(msgs[-1], "id", None)):
+            return
+        last_ai = msgs[-1]
+        trace = sources.build_turn_trace(steps=steps, by_node=by_node, state_values=cur_vals,
+                                         attached_files=file_metas, reply_text=text_of(last_ai))
+        updated_ai = AIMessage(
+            content=last_ai.content,
+            id=last_ai.id,
+            additional_kwargs={**(getattr(last_ai, "additional_kwargs", None) or {}), "trace": trace},
+        )
+        graph.update_state(cfg, {"messages": [updated_ai]})
+    except Exception as e:
+        log.warning("could not save the turn trace: %s: %s", type(e).__name__, str(e)[:200],
+                    extra={"json_fields": {"event": "trace_save_failed", **ids, "error": str(e)[:300]}})
+
 def run_turn(graph, thread_id: str, prompt: str,
              on_step: Optional[Callable[[str, str], None]] = None,
              on_token: Optional[Callable[[str], None]] = None,
@@ -67,7 +90,7 @@ def run_turn(graph, thread_id: str, prompt: str,
     ids = {"request_id": uuid.uuid4().hex[:12], "thread_id": thread_id}
     cfg = {"configurable": ids}                      # request_id also reaches the per-tool-call log lines
     t0 = time.monotonic()
-    started, steps = {}, []
+    started, steps, by_node = {}, [], []
     text, t_first, t_last, reply_run = "", None, None, None
     reply_tokens, usage = 0, {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0,
                                 "reasoning_tokens": 0}
@@ -97,7 +120,7 @@ def run_turn(graph, thread_id: str, prompt: str,
                 on_notice("Reading the attached file…" if len(raw_files) == 1 else "Reading the attached files…")
             for i, item in enumerate(raw_files, 1):
                 started_at = time.monotonic()
-                block, meta = prepare_document_block(item, i, condense_fn=_condense)
+                block, meta = prepare_document_block(item, i, condense_fn=_condense, query=typed)
                 parts.append(f"\n\n{block}")
                 file_metas.append(meta)
                 step = {"node": "read_file", "status": "ok", "duration_ms": _ms(time.monotonic() - started_at)}
@@ -150,8 +173,10 @@ def run_turn(graph, thread_id: str, prompt: str,
                     "error": str(data["error"])[:300] if data.get("error") else None}})
                 if on_step and not (data["name"] == "math_check" and not result):   # skipped: nothing to show
                     on_step(data["name"], step_status)
-                if on_sources and (found := sources_found(result)):
-                    on_sources(data["name"], found)
+                if found := sources_found(result):
+                    by_node.append({"node": data["name"], "found": found})
+                    if on_sources:
+                        on_sources(data["name"], found)
                 continue
 
             chunk, meta = data
@@ -177,6 +202,8 @@ def run_turn(graph, thread_id: str, prompt: str,
                 text += piece
                 if on_token:
                     on_token(text)
+        if hasattr(graph, "update_state"):
+            _save_trace(graph, cfg, steps, by_node, file_metas, ids)
     except Exception as e:
         if isinstance(e, TurnCancelled) or (should_stop and should_stop()):
             status = "cancelled"

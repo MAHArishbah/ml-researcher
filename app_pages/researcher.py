@@ -1,7 +1,6 @@
 """Researcher page (registered in ui.py): the chat with the research agent."""
 import json
 import logging
-import re
 import queue
 import threading
 import time
@@ -12,11 +11,12 @@ from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from app_pages.shared import backend, list_threads
-from ml_researcher import attachments, audit, conversations, export, memory, sources, study, vectordb
+from ml_researcher import attachments, audit, conversations, export, memory, readers, sources, study, vectordb
 from ml_researcher.attachments import ALLOWED_TYPES_LABEL, MAX_DOC_BYTES, save_any_upload
+from ml_researcher.guards import find_urls
 from ml_researcher.llm import text_of
 from ml_researcher.logging_config import setup_logging
-from ml_researcher.render import to_streamlit_md
+from ml_researcher.render import FOUND_SOURCES_CSS, found_line, to_streamlit_md
 from ml_researcher.runner import REPLY_NODES, TurnCancelled, run_turn
 from ml_researcher.vision import save_upload
 
@@ -163,18 +163,6 @@ def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, fil
             events.put(("error", e))
     finally:
         release(thread_id, token)
-
-
-def found_line(node: str, found: dict) -> str:
-    """One status line under a finished researcher: up to 4 links / own files it found, then a count."""
-    items = [f"[{_short(u)}]({u})" for u in found.get("links", [])] + [f"`{f}`" for f in found.get("files", [])]
-    more = f" +{len(items) - 4} more" if len(items) > 4 else ""
-    return "&nbsp;&nbsp;&nbsp;↳ " + " · ".join(items[:4]) + more
-
-
-def _short(url: str) -> str:
-    """arxiv.org/abs/2401.12345 / github.com/a/b / youtube.com/watch?v=x, without the scheme."""
-    return re.sub(r"^https?://(www\.)?", "", url).rstrip("/")[:60].replace("[", "(").replace("]", ")")
 
 
 def copy_button(text: str, key: str, reply_no: int | None = None):
@@ -357,28 +345,168 @@ def _download(path: str):
     return lambda: Path(path).read_bytes()
 
 
-def sources_panel(text: str, key: str):
-    """Under a reply: the user's own files it cites, each downloadable, with the passages the researchers read
-    from it (kept for the latest research turn only)."""
-    found = sources.cited(text, indexed_names())
-    if not found:
+@st.dialog("📄 PDF Page Preview", width="large")
+def pdf_preview_dialog(path: str, initial_page: int = 1):
+    """Inline PyMuPDF page viewer + extracted page text/tables so users can inspect equations without downloading."""
+    p = Path(path)
+    if not p.is_file() or p.suffix.lower() != ".pdf":
+        st.warning("This PDF file is no longer available on disk.")
         return
-    hits = values.get("source_hits") or []
-    with st.expander(f"📚 Your files cited here ({len(found)})"):
-        for f_no, (name, paths) in enumerate(found):
-            for p_no, path in enumerate(paths):
-                left, right = st.columns([5, 1])
-                left.markdown(f"**{name}**")
-                left.caption(str(Path(path).parent))
-                right.download_button("Open", data=_download(path), file_name=name, key=f"{key}_{f_no}_{p_no}",
-                                      on_click="ignore", disabled=not Path(path).exists(),
-                                      icon=":material/download:", help="Download this file to open it")
-                for h in sources.passages(hits, [path]):
-                    where = f"{h['symbol']} · line {h['line']}" if h.get("symbol") else f"passage {h.get('chunk', 0) + 1}"
-                    st.caption(f"Read by the researcher: {where}")
-                    st.markdown(to_streamlit_md(h["text"][:1500] + ("…" if len(h["text"]) > 1500 else "")))
-        if not hits:
-            st.caption("Passages are kept for the latest research turn only; the files can still be opened.")
+    try:
+        total = max(1, readers.pdf_page_count(p))
+        start = min(max(1, int(initial_page or 1)), total)
+        page_no = int(st.number_input(
+            f"Page (1–{total}) of {p.name}", min_value=1, max_value=total, value=start, step=1,
+            key=f"pdf_prev_pg_{hash(path)}",
+        ))
+        png = readers.pdf_page_png(p, page_no, dpi=140)
+        st.image(png, caption=f"{p.name} — Page {page_no} of {total}")
+        with st.expander("Extracted text & tables on this page"):
+            st.markdown(to_streamlit_md(readers.pdf_page_text(p, page_no) or "(no extractable text on this page)"))
+    except Exception as e:
+        st.error(f"Could not render PDF preview: {e}")
+
+
+def _promote_doc_button(file_meta: dict, btn_key: str):
+    """One-click 'Save to Notes' button: copies an attached document into DOCS_DIR/Imported and indexes it."""
+    if st.button("📥 Save to Notes", key=btn_key, type="tertiary",
+                 help="Copy into your Notes folder and index into ChromaDB for future research"):
+        try:
+            with st.spinner("Indexing into Notes…"):
+                res = attachments.promote_to_notes(file_meta)
+            indexed_names.clear()
+            st.session_state.memory_note = (
+                f"Saved **{res['name']}** to your Notes library and indexed {res['chunks']} chunks."
+            )
+            st.rerun()
+        except Exception as e:
+            st.error(f"Could not index into Notes: {e}")
+
+
+def sources_panel(message, key: str):
+    """Persistent unified 'Sources & Research Trace' panel under every assistant reply:
+    verified external links (Papers, GitHub, Videos, Web), cited local notes/code with PDF page preview & passages,
+    attached files used, and the turn's step-by-step research trace."""
+    text = text_of(message) if not isinstance(message, str) else message
+    extra = (getattr(message, "additional_kwargs", None) or {}) if not isinstance(message, str) else {}
+    trace = extra.get("trace") if isinstance(extra.get("trace"), dict) else {}
+
+    raw_urls = trace.get("links") if trace else [u.rstrip(".,;:!?)") for u in find_urls(text)]
+    url_groups = sources.group_urls(raw_urls or [])
+
+    hits = (trace.get("source_hits") if trace else (values.get("source_hits") or [])) or []
+    local_entries = list(sources.cited(text, indexed_names()))
+    seen_paths = {p for _, paths in local_entries for p in paths}
+    # Files read for THIS reply are listed even if uncited, but only when the reply carries its own trace. Older
+    # replies (no trace) fall back to the latest research turn's passages, which belong to another reply: there,
+    # show passages only under files this reply's text actually cites, as before.
+    if trace:
+        for h in hits:
+            p = h.get("path")
+            name = h.get("name") or (Path(p).name if p else "")
+            if p and name and p not in seen_paths:
+                local_entries.append((name, [p]))
+                seen_paths.add(p)
+
+    attached_docs = [f for f in (trace.get("attached_files") or []) if isinstance(f, dict) and f.get("name")]
+    trace_steps = trace.get("steps") or []
+    trace_nodes = trace.get("by_node") or []
+
+    total_sources = sum(len(v) for v in url_groups.values()) + len(local_entries) + len(attached_docs)
+    if total_sources == 0 and not trace_steps:
+        return
+
+    title = (f"🔗 Sources & Research Trace ({total_sources})" if total_sources
+             else f"🔎 Research Trace ({len(trace_steps)} steps)")
+    with st.expander(title):
+        if total_sources and trace_steps:
+            src_tab, trace_tab = st.tabs([f"🔗 Sources ({total_sources})", f"⏱ Trace ({len(trace_steps)} steps)"])
+        elif total_sources:
+            src_tab, trace_tab = st.container(), None
+        else:
+            src_tab, trace_tab = None, st.container()
+
+        if src_tab is not None:
+            with src_tab:
+                if url_groups:
+                    for cat, urls in url_groups.items():
+                        st.caption(f"**{cat}** ({len(urls)})")
+                        if line := found_line(cat, {"links": urls}):
+                            st.html(line)
+
+                if local_entries:
+                    st.caption(f"**Your Notes & Code** ({len(local_entries)})")
+                    for f_no, (name, paths) in enumerate(local_entries):
+                        for p_no, path in enumerate(paths):
+                            p_obj = Path(path)
+                            exists = p_obj.is_file()
+                            file_hits = sources.passages(hits, [path])
+                            first_page = next((int(h["page"]) for h in file_hits if h.get("page")), 1)
+                            is_pdf = p_obj.suffix.lower() == ".pdf"
+                            cols = st.columns([5, 1, 1] if (is_pdf and exists) else [5, 1])
+                            cols[0].markdown(f"**{name}**")
+                            cols[0].caption(str(p_obj.parent))
+                            if is_pdf and exists:
+                                if cols[1].button("👁 Preview", key=f"{key}_prev_{f_no}_{p_no}", type="tertiary",
+                                                  help=f"Preview {name} (page {first_page}) inline"):
+                                    pdf_preview_dialog(path, first_page)
+                            cols[-1].download_button(
+                                "Open", data=_download(path), file_name=name, key=f"{key}_{f_no}_{p_no}",
+                                on_click="ignore", disabled=not exists,
+                                icon=":material/download:", help="Download this file to open it",
+                            )
+                            for h in file_hits:
+                                loc = []
+                                if h.get("section"):
+                                    loc.append(str(h["section"]))
+                                if h.get("page"):
+                                    loc.append(f"page {h['page']}")
+                                if h.get("symbol"):
+                                    loc.append(f"{h['symbol']} · line {h.get('line', '?')}")
+                                elif not loc:
+                                    loc.append(f"passage {h.get('chunk', 0) + 1}")
+                                st.caption(f"Read by the researcher: {' · '.join(loc)}")
+                                st.markdown(to_streamlit_md(h["text"][:1500] + ("…" if len(h["text"]) > 1500 else "")))
+                    if not hits and not trace:
+                        st.caption("Passages are kept for the latest research turn unless saved in the turn trace.")
+
+                if attached_docs:
+                    st.caption(f"**Attached Files** ({len(attached_docs)})")
+                    for a_no, f in enumerate(attached_docs):
+                        p_str = f.get("path", "")
+                        p_obj = Path(p_str) if p_str else None
+                        exists = bool(p_obj and p_obj.is_file())
+                        cov = f" — {f['coverage']}" if f.get("coverage") else ""
+                        cols = st.columns([4, 1, 1])
+                        cols[0].markdown(f"📄 **{f['name']}**{cov}")
+                        if exists and p_obj.suffix.lower() == ".pdf":
+                            if cols[1].button("👁 Preview", key=f"{key}_att_prev_{a_no}", type="tertiary"):
+                                pdf_preview_dialog(p_str, 1)
+                        if exists and p_obj.suffix.lower() in readers.EXTS:
+                            with cols[2]:
+                                _promote_doc_button(f, f"{key}_att_prom_{a_no}")
+
+        if trace_tab is not None:
+            with trace_tab:
+                by_node_map: dict[str, list[dict]] = {}
+                for entry in trace_nodes:
+                    by_node_map.setdefault(entry.get("node", ""), []).append(entry.get("found") or {})
+                for s in trace_steps:
+                    node = s.get("node", "")
+                    mark = {"ok": "✓", "degraded": "⚠", "error": "✗"}.get(s.get("status", "ok"), "✓")
+                    dur = f" ({s['duration_ms']:,} ms)" if isinstance(s.get("duration_ms"), int) else ""
+                    st.write(f"{mark} {STEP_LABELS.get(node, node)}{dur}")
+                    if node in by_node_map and by_node_map[node]:
+                        found_item = by_node_map[node].pop(0)
+                        if line := found_line(node, found_item):
+                            st.html(line)
+                # Sources whose node isn't one of the listed steps (background agents name steps in prose,
+                # e.g. "Scanning arXiv…", but file sources under arxiv_researcher): show them after the steps.
+                for node, leftovers in by_node_map.items():
+                    for found_item in leftovers:
+                        if line := found_line(node, found_item):
+                            st.caption(f"Found by {STEP_LABELS.get(node, node)}")
+                            st.html(line)
 
 
 def brief_panel(values: dict):
@@ -453,8 +581,8 @@ def _file_badges(files: list) -> str:
     return " · ".join(chips)
 
 
-def user_bubble(m):
-    """A question: the typed text, its attached images/files, and (collapsed) what was read from them."""
+def user_bubble(m, key_prefix: str = "ub"):
+    """A question: the typed text, its attached images/files (with Preview & Save to Notes), and what was read."""
     extra = getattr(m, "additional_kwargs", None) or {}
     typed = extra.get("typed")
     full = text_of(m)
@@ -470,6 +598,19 @@ def user_bubble(m):
             st.caption("(an attached image is no longer on disk)")
     if docs:
         st.caption(_file_badges(docs))
+        live_docs = [(idx, f) for idx, f in enumerate(docs)
+                     if isinstance(f, dict) and f.get("path") and Path(f["path"]).is_file()]
+        for idx, f in live_docs:
+            ext = Path(f["path"]).suffix.lower()
+            if ext == ".pdf" or ext in readers.EXTS:
+                c1, c2, _ = st.columns([1.3, 1.6, 5])
+                if ext == ".pdf":
+                    if c1.button(f"👁 Preview {f.get('name', 'PDF')[:22]}", key=f"{key_prefix}_pdf_{idx}",
+                                 type="tertiary"):
+                        pdf_preview_dialog(f["path"], 1)
+                if ext in readers.EXTS:
+                    with c2:
+                        _promote_doc_button(f, f"{key_prefix}_prom_{idx}")
     extracted = full[len(typed or ""):].strip()
     if extracted:
         label = ("What the model read from the attachments" if (imgs and docs)
@@ -610,10 +751,10 @@ for n, m in enumerate(messages):
             st.html('<div id="search-hit"></div>')
             st.caption("🔎 Search result")
         if isinstance(m, HumanMessage):
-            user_bubble(m)
+            user_bubble(m, key_prefix=f"ub_{st.session_state.thread}_{n}")
         else:
             st.markdown(to_streamlit_md(text_of(m)))
-            sources_panel(text_of(m), key=f"src_{st.session_state.thread}_{n}")
+            sources_panel(m, key=f"src_{st.session_state.thread}_{n}")
         is_reply = not isinstance(m, HumanMessage)
         replies += is_reply
         copy_button(text_of(m), key=f"copy_{st.session_state.thread}_{n}", reply_no=replies if is_reply else None)
@@ -723,7 +864,8 @@ def chat_turn(prompt: str, images: list, files: list, token: object):
                     status.update(label=value, state="running", expanded=True)
                     status.write(f"\u23f3 {value}")
                 elif kind == "sources":                # what a researcher just found, as it finishes
-                    status.markdown(found_line(*value))
+                    if line := found_line(*value):
+                        status.html(line)
                 # an st.* call at least every REDRAW_SECS is what lets a Stop click interrupt this loop
                 if kind is None or time.monotonic() - last_draw > REDRAW_SECS:
                     reply.markdown(to_streamlit_md(text) + " ▌")   # unfinished $..$ stays plain until closed
@@ -821,6 +963,7 @@ if photo or st.session_state.pending_images or st.session_state.pending_files:
 # ⏹ Stop is how a running turn is interrupted.
 sent = st.chat_input("Ask about an ML topic, or follow up on a brief",
                      key="chat_box", accept_file="multiple", file_type=None, submit_mode="disable")
+st.html(FOUND_SOURCES_CSS)
 st.html(PLUS_PICKER_HTML, unsafe_allow_javascript=True)
 if st.session_state.pop("focus_chat", False):
     st.html(FOCUS_CHAT_JS, unsafe_allow_javascript=True)

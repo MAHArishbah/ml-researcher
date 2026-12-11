@@ -5,6 +5,8 @@ briefs' Self-test questions, app_pages/review.py) and Dashboard (the local log d
 """
 import streamlit as st
 
+from app_pages.shared import theme_toggle
+
 st.set_page_config(page_title="ML Researcher", page_icon="🔬", layout="wide")
 
 # The sidebar's own collapse button («) normally shows only while the mouse is over the sidebar header;
@@ -14,8 +16,11 @@ st.html("""<style>
                                           opacity: 1 !important; }
 </style>""")
 
+theme_toggle()
+
 st.navigation([
     st.Page("app_pages/researcher.py", title="Researcher", icon="🔬", default=True),
+    st.Page("app_pages/agents.py", title="Agents", icon="🤖"),
     st.Page("app_pages/review.py", title="Review", icon="🔁"),
     st.Page("app_pages/dashboard.py", title="Dashboard", icon="📈"),
 ]).run()

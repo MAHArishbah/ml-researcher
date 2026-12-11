@@ -17,6 +17,7 @@ conversation is re-indexed when its latest checkpoint changes (search_meta). No 
     python -m ml_researcher.conversations --compact     # once, with the app stopped: prune all + VACUUM
 """
 import argparse
+import logging
 import re
 import sqlite3
 import time
@@ -26,6 +27,8 @@ from pathlib import Path
 from langchain_core.messages import HumanMessage, RemoveMessage
 
 from .llm import text_of
+
+log = logging.getLogger("ml_researcher.conversations")
 
 SNIPPET_BEFORE, SNIPPET_AFTER = 6, 10        # words of context around the first match
 STEM = 5                                     # snippet matching: words agreeing on their first 5 letters
@@ -58,7 +61,7 @@ def idle_threads(conn: sqlite3.Connection, graph, busy: set) -> list:
     running in the terminal chat, which the UI's registry doesn't see)."""
     now = datetime.now(timezone.utc)
     out = []
-    for (t,) in conn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall():
+    for t in _thread_ids(conn):
         saved = graph.get_state({"configurable": {"thread_id": t}}).created_at
         if t not in busy and saved and (now - datetime.fromisoformat(saved)).total_seconds() > IDLE_SECS:
             out.append(t)
@@ -107,17 +110,17 @@ def docs_in_use(conn: sqlite3.Connection, saver, skip: str | None = None) -> set
 
 
 def sweep_uploads(conn: sqlite3.Connection, saver, min_age_s: int = 86400) -> int:
-    """Delete attached images and temporary documents no conversation uses (or temp docs older than min_age_s
-    whose extracted text is already saved in the conversation). Files newer than min_age_s waiting for a Stop/retry
-    resend are left alone. Returns total files deleted."""
+    """Delete attached images and temporary documents no conversation uses. Files newer than min_age_s waiting for
+    a Stop/retry resend are left alone. Documents a conversation still references are kept (like images): a long
+    document's question only stores the passages it matched, so follow-up questions, PDF Preview and Save to Notes
+    need the file (and its cached extract) for as long as the conversation exists. forget() removes them.
+    Returns total files deleted."""
     from .attachments import all_doc_uploads, delete_doc_uploads
     from .vision import all_uploads, delete_uploads
     used_imgs = {str(Path(p).resolve()) for p in images_in_use(conn, saver)}
     cutoff = time.time() - min_age_s
     old_imgs = [p for p in all_uploads() if str(p.resolve()) not in used_imgs and p.stat().st_mtime < cutoff]
-    # Document extracts live inside the saved messages, so temp doc files older than min_age_s can always be swept;
-    # when min_age_s == 0 (--compact), still keep docs referenced by active conversations unless orphaned.
-    used_docs = {str(Path(p).resolve()) for p in docs_in_use(conn, saver)} if min_age_s <= 0 else set()
+    used_docs = {str(Path(p).resolve()) for p in docs_in_use(conn, saver)}
     old_docs = [p for p in all_doc_uploads() if str(p.resolve()) not in used_docs and p.stat().st_mtime < cutoff]
     return delete_uploads(old_imgs) + delete_doc_uploads(old_docs)
 
@@ -196,8 +199,10 @@ def _fts_query(text: str) -> str:
     parts = re.findall(r'"[^"]+"|\S+', text)
     out = []
     for p in parts:
-        if p.startswith('"') and p.endswith('"'):
-            out.append(p)
+        if len(p) > 2 and p.startswith('"') and p.endswith('"'):
+            words = re.findall(r"\w+", p[1:-1])          # rebuilt from words: no stray quotes or operators inside
+            if words:
+                out.append('"' + " ".join(words) + '"')
         else:
             star = p.endswith("*")
             words = re.findall(r"\w+", p)
@@ -230,7 +235,11 @@ def search(conn: sqlite3.Connection, graph, text: str, thread_id: str | None = N
     sql = ("SELECT r.thread_id, r.idx, r.role FROM message_search JOIN search_rows r "
            "ON r.rowid = message_search.rowid WHERE message_search MATCH ?"
            + (" AND r.thread_id = ?" if thread_id else "") + " ORDER BY rank LIMIT ?")
-    rows = conn.execute(sql, [query] + ([thread_id] if thread_id else []) + [limit]).fetchall()
+    try:
+        rows = conn.execute(sql, [query] + ([thread_id] if thread_id else []) + [limit]).fetchall()
+    except sqlite3.OperationalError as e:                        # a query FTS5 still can't parse: no results
+        log.warning("conversation search failed for %r: %s", text[:80], e)
+        return []
     convos = {t: graph.get_state({"configurable": {"thread_id": t}}).values.get("messages", [])
               for t in {r[0] for r in rows}}                        # each conversation read once
     return [{"thread_id": t, "idx": i, "role": role, "snippet": _snippet(text_of(convos[t][i]), text)}
@@ -254,7 +263,7 @@ def remove_messages(graph, config: dict, positions: list) -> None:
     update = {"messages": [RemoveMessage(id=messages[n].id) for n in positions]}
     if values.get("summary_upto"):
         update["summary_upto"] = values["summary_upto"] - sum(n < values["summary_upto"] for n in positions)
-    graph.update_state(config, update, as_node="answer")          # answer -> END: the thread stays idle
+    graph.update_state(config, update, as_node="math_check")      # math_check -> END: the thread stays idle
 
 
 # ---------- one-time compaction ----------

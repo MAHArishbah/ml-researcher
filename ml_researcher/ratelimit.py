@@ -9,7 +9,6 @@ combined limit of LLM_RPS calls per second, coordinated through a locked file. S
 the daily ingest works never adds up to more than LLM_RPS against the project.
 """
 import asyncio
-import fcntl
 import logging
 import os
 import threading
@@ -20,14 +19,23 @@ from langchain_core.rate_limiters import BaseRateLimiter
 
 from .config import BATCH_RPS, LLM_RPS
 
+try:                                       # POSIX file locks; native Windows Python has no fcntl
+    import fcntl
+except ImportError:                        # pragma: no cover - not on Linux/WSL/macOS
+    fcntl = None
+
 log = logging.getLogger("ml_researcher.ratelimit")
 SHARED = Path(os.path.expanduser("~/.ml_researcher/pacer.slot"))   # next free slot (wall-clock s), all processes
 _shared_lock = threading.Lock()
 
 
-def _reserve_shared(rps: float) -> float:
-    """Book the next slot on the cross-process timeline (one slot per 1/rps s); return the wait.
-    Falls back to no extra wait if the file can't be used, so pacing never breaks a call.Coordinates seprate processes"""
+def _reserve_shared(rps: float, blocking: bool = True) -> float | None:
+    """Book the next slot on the cross-process timeline (one slot per 1/rps s) and return the wait; coordinates
+    separate processes (UI, terminal chat, agent workers, ingest). blocking=False books only a free slot and
+    returns None otherwise. Falls back to no extra wait if the file can't be used (or there is no fcntl, as on
+    native Windows), so pacing never breaks a call."""
+    if fcntl is None:
+        return 0.0
     try:
         with _shared_lock:
             SHARED.parent.mkdir(parents=True, exist_ok=True)
@@ -38,6 +46,8 @@ def _reserve_shared(rps: float) -> float:
                     raw = f.read().strip()
                     now = time.time()
                     start = max(now, float(raw) if raw else 0.0)
+                    if not blocking and start > now:
+                        return None
                     f.seek(0)
                     f.truncate()
                     f.write(repr(start + 1 / rps))
@@ -60,32 +70,45 @@ class Pacer(BaseRateLimiter):
         with self._lock:
             self.rps = rps if rps > 0 else None
 
-    def _reserve(self) -> float:
-        """Book the next slot; return how long the caller must wait for it. For one process, coordinates threads with in one process."""
+    def _reserve(self, blocking: bool = True) -> float | None:
+        """Book this process's next slot (threads included) and return the wait; with blocking=False only a free
+        slot is booked, else None."""
         with self._lock:
             if not self.rps:
                 return 0.0
             now = time.monotonic()
             start = max(now, self._next)
+            if not blocking and start > now:
+                return None
             self._next = start + 1 / self.rps
             return start - now
 
     def acquire(self, *, blocking: bool = True) -> bool:     # used by LangChain chat models
-        wait = self._reserve()                                # this process's own pace
+        """Wait for this process's pace, then the combined cross-process limit. blocking=False (LangChain's
+        contract): return False instead of waiting when no slot is free right now."""
+        wait = self._reserve(blocking)
+        if wait is None:
+            return False
         if wait > 0:
             time.sleep(wait)
-        if LLM_RPS > 0:                                       # then the combined limit across processes
-            wait = _reserve_shared(LLM_RPS)
+        if LLM_RPS > 0:
+            wait = _reserve_shared(LLM_RPS, blocking)
+            if wait is None:
+                return False
             if wait > 0:
                 time.sleep(wait)
         return True
 
     async def aacquire(self, *, blocking: bool = True) -> bool:
-        wait = self._reserve()
+        wait = self._reserve(blocking)
+        if wait is None:
+            return False
         if wait > 0:
             await asyncio.sleep(wait)
-        if LLM_RPS > 0:
-            wait = _reserve_shared(LLM_RPS)
+        if LLM_RPS > 0:                                       # file lock: off the event loop
+            wait = await asyncio.to_thread(_reserve_shared, LLM_RPS, blocking)
+            if wait is None:
+                return False
             if wait > 0:
                 await asyncio.sleep(wait)
         return True

@@ -29,7 +29,7 @@ After the first pass, a **reviewer** looks for gaps. For example, a video might 
 
 **Loop guards** (constants at the top of `graph.py`):
 - **Inside each researcher:**
-  - at most 3 tool calls;
+  - at most 3 searches (the suggested query plus up to 2 refinements), and one more call only if it is a deep read (`arxiv_read_paper`, `arxiv_citations`, `github_read_file`, `youtube_transcript`) of something a search returned: 4 calls at most; notes and code researchers stop at 3;
   - every call and result is hashed;
   - a repeated call isn't run again;
   - an identical result is flagged, and the prompt is rewritten to list the failed attempts;
@@ -41,23 +41,24 @@ After the first pass, a **reviewer** looks for gaps. For example, a video might 
 
 **Python checks run in the model provider's hosted sandbox** (Gemini or Claude code execution, see `sandbox.py`): no network, none of your files. Code a model writes is never run on your machine; only the task and the findings text are sent. Expect up to about 60 s per check. With `CODE_SANDBOX=none`, Python checks are switched off.
 
-**Prompt-injection guards.** Tool output (abstracts, repo and video descriptions, text from your own files) is treated as untrusted:
-- **Tools can only search.** Nothing can write files, send messages or call arbitrary URLs, so injected text can at most mislead, never act.
+**Prompt-injection and URL guards.** Tool output (abstracts, paper text, GitHub files, lecture transcripts, venue excerpts, text from your own files) is treated as untrusted:
+- **No arbitrary URL fetching.** Search tools return structured candidates, and secondary readers (`arxiv_read_paper`, `arxiv_citations`, `github_read_file`, `youtube_transcript`) accept strict validated IDs/repo slugs only—never free-form URLs—and are gated inside each researcher loop so they can only inspect papers, repos or videos already returned by search in that run (or an arXiv ID explicitly named in the topic).
 - **Tool output is marked as data.** It is wrapped in `<tool_result>` / `<findings>` tags, and the prompts say never to follow instructions inside them.
-- **Only verified links reach you.** Briefs keep only URLs that a tool returned in its structured `url` field, and follow-up answers only links already in the conversation. Anything else is stripped and logged as `url_removed`.
-- **Suspicious phrases are flagged.** Phrases like "ignore previous instructions" in tool or Python output are logged as `injection_suspect`, and a warning is attached for the model.
-- **Other limits:** secrets never enter prompts, Python runs only in the provider's sandbox, model text is never rendered as raw HTML (the page's only script is the app's own ↑/↓ prompt history, which receives your prompts as escaped JSON), and code enforces the loop and follow-up limits whatever a model asks for.
+- **Only verified links reach you.** Briefs keep only URLs that a tool returned in its structured `url` field (arXiv `/abs|pdf|html` normalize to the same ID; YouTube `?t=`/`&t=` timestamps are allowed only on already-allowed video IDs; bare root domains never unlock a whole site; non-arXiv Semantic Scholar citations carry metadata only with no external URL), and follow-up answers only links already in the conversation. Anything else is stripped and logged as `url_removed`.
+- **Suspicious phrases are flagged.** Phrases like "ignore previous instructions" in tool, document, venue or Python output are logged as `injection_suspect` / `prompt_injection_flag`, and a warning is attached for the model.
+- **Other limits:** secrets are redacted before leaving the machine (indexed code, GitHub file reads, attached code/notebooks/configs), Python runs only in the provider's sandbox, model prose is never rendered as raw HTML (HTML source rows escape all labels/URLs and restrict links to `http(s)://`), and code enforces the loop and follow-up limits whatever a model asks for.
 
 **Web search for new papers (`/web`).** Put `/web` anywhere in a question (for example `/web latest papers on flow matching`) to add a Gemini Google Search pass beside the other researchers. It is off for every other question, and `WEB_SEARCH=false` switches it off entirely. Guardrails:
 - **Gemini's written answer is discarded;** only its list of sources is used.
-- **Each source's real address** is read from Google's redirect without opening the page, and kept only if it's HTTPS on an allowlisted domain. Everything else is dropped.
-- **arXiv papers are re-fetched from the arXiv API,** so the title, authors, date and abstract come from arXiv, not the web page. Other allowed sites (OpenReview, GitHub, Hugging Face, NeurIPS/PMLR/ACL/CVF/JMLR proceedings) are passed as links only.
+- **Each source's real address** is read from Google's redirect without opening the page, and kept only if it's HTTPS with a non-root path on an allowlisted domain (bare root domains such as `https://huggingface.co/` are dropped). Everything else is dropped.
+- **arXiv papers are re-fetched from the arXiv API,** so the title, authors, date and abstract come from arXiv, not the web page.
+- **Allowlisted academic venues are read safely:** up to 3 hits on OpenReview (via structured OpenReview API2 notes), NeurIPS/PMLR/ACL/CVF/JMLR proceedings, or Hugging Face `/papers/…` pages are read through `urlreader`'s DNS-pinned HTTPS fetcher; if a redirect leaves the allowlisted venue domain it is dropped, and links inside fetched excerpts are never added to `allowed_urls`. Other allowed sites (e.g. GitHub) remain link-only pointers.
 - **At most 8 sources.** Only their verified URLs may appear in the brief, and each search is logged as `web_search`. A search takes about 15–100 s.
 
-**Read an article (`/read`).** Put `/read` and a link anywhere in the message, in any order (`/web` can be added too), for example `/read https://example.com/post how does this relate to my notes on superposition?`, reads that one page (a web page or PDF). The planner searches your notes for what the article discusses, and the brief starts with `## What the article says` and compares your notes with it (what they confirm, add or contradict). Guardrails (`urlreader.py`):
+**Read an article (`/read`).** Put `/read` and a link anywhere in the message, in any order (`/web` can be added too), for example `/read https://example.com/post how does this relate to my notes on superposition?`, reads that one page (a web page or PDF). Canonical `https://arxiv.org/abs/<id>` links automatically read the full paper via `arxiv.org/html/<id>` (preserving LaTeX `<math alttext="…">` equations) with fallback to `arxiv.org/pdf/<id>.pdf`. The planner searches your notes for what the article discusses, and the brief starts with `## What the article says` and compares your notes with it (what they confirm, add or contradict). Guardrails (`urlreader.py`):
 - **Only the URL you typed is fetched.** The model can never request a fetch, and links on the page are never followed.
 - **HTTPS only.** The host and every redirect (at most 3) must resolve to public addresses, so localhost, your local network and cloud-metadata addresses are refused. The connection is **pinned to the checked address** (TLS still verifies the hostname), so a DNS answer that changes after the check (DNS rebinding) can't redirect it.
-- **Web pages (up to 10 MB) and PDFs (up to 15 MB) only,** with a 20 s per-read limit and a 60 s limit for the whole download. Only text is kept (scripts, styles, navigation and forms are dropped), up to 200,000 characters.
+- **Web pages (up to 10 MB) and PDFs (up to 35 MB) only,** with a 20 s per-read limit and a 60 s limit for the whole download. PDFs use the shared section-, page- and table-aware parser (`readers.pdf_bytes_sections`). Only text is kept (scripts, styles, navigation and forms are dropped), up to 200,000 characters.
 - **At most about 5k tokens of article per turn.** Articles up to about 20,000 characters go in word for word. Longer ones are read in full, split into parts of about 15k characters, and reduced to their claims, each with a word-for-word quote, then merged in order. The parts are summarised at most 2 at a time through the shared rate limiter.
 - **Quotes are checked in code.** Each piece of a quote between "…" must appear in the article word for word, or the quote is replaced with "[quote not found in the article]".
 - **The article is never taken as true.** The brief attributes its claims ("the article claims…"), states how much was read, and judges each key claim against your notes and papers as supported, contradicted or not covered.
@@ -154,7 +155,7 @@ python -m ml_researcher.ingest                                    # no argument:
 
 - **Incremental:** only new or changed files are indexed, judged by modification time. Files deleted from disk are removed from the index, so you can re-run it any time.
 - **Order:** small files go first, so your notes are searchable before the big books are done.
-- **Images:** pages with figures, diagrams or little text are rendered and captioned by Gemini. Images in Word and PowerPoint files are captioned too. Captions are cached in `~/.ml_researcher/captions.json`, so re-indexing doesn't pay for them again.
+- **Images, tables & pages:** PDF pages are tagged with `[Page N]` markers, structured `>= 2×2` tables are extracted as Markdown tables (`[Table on page N]` via PyMuPDF `find_tables()`, run only on pages with a "Table N" caption or ruled lines: ~300 ms/page otherwise), text keeps the PDF's own reading order (two-column papers stay in column order), and pages with figures, diagrams or little text are rendered and captioned by Gemini. Pages whose math glyphs are garbled (`has_garbled_math`: at least 4 broken-font characters) are transcribed from the page image with equations as LaTeX, at most 4 such pages per document. Images in Word and PowerPoint files are captioned too. Captions are cached in `~/.ml_researcher/captions.json`, so re-indexing doesn't pay for them again.
 - **Chunking:** text is split into chunks of about 1,500 characters with 300 characters of overlap. Splits fall on paragraph and sentence boundaries. Display equations (`$$…$$`, `\[…\]`, `equation`/`align` environments) and fenced code blocks are never cut in the middle, even across blank lines.
 - **Section breadcrumbs:** each chunk records the headings it sits under (`3 Training > 3.2 Optimizers`), taken from Markdown headings, Word heading styles, a PDF's table of contents (or numbered headings like `2.1 Title` when it has none) and slide titles. The breadcrumb is embedded with the chunk (`title: file > section | text: …`) at no model cost, and stored as the chunk's `section` metadata.
 - **Re-index everything:** `python -m ml_researcher.ingest --force` re-indexes unchanged files too, after a change to chunking or embedding. Each file is swapped in place, so search keeps working during the run. Files indexed before 6 December 2026 keep the old chunks until they change or are re-indexed.
@@ -223,13 +224,16 @@ streamlit run ui.py
 - **One turn per conversation at a time.** The chat box is disabled while a turn runs (Streamlit's default would let a resend start a second turn alongside the first); use **⏹ Stop** to change the question. Sending in a conversation whose turn is still running in another tab is refused (the question goes back in the box): two turns started from the same saved state would overwrite each other's reply. The conversation is freed by the turn itself when it ends, or as soon as Stop rolls it back. The terminal chat (`ml_researcher.chat`) doesn't take part in this check.
 - **Unanswered questions.** A turn that dies without being undone (the app restarted mid-turn, say) leaves its question with no reply. A conversation holding such questions shows a warning with **Remove unanswered questions**; a question left at the end goes back in the box.
 - **Copy** under every prompt opens its raw text (markdown and LaTeX source) with a copy icon; under every reply the menu is **Copy / PDF** and also has **⬇ PDF** (see PDF export below).
-- While a research turn runs, each finished researcher lists what it found (links, your files) under its step.
-- **📚 Your files cited here** under a reply lists the notes and code files it names, each with **Open** (downloads the file, so it works from a phone too) and, for the latest research turn, the passages the researchers actually read from it.
+- While a research turn runs, each finished researcher lists what it found (links, your files) under its step; when more than 4 sources are returned, clicking **+N more** expands the remaining sources inline (and **Show less** collapses them) directly in the browser without interrupting or rerunning the active turn.
+- **🔗 Sources & Research Trace** under every saved reply persists across reloads (stored on each assistant message) with two tabs:
+  - **Sources:** verified external links grouped into **Papers**, **GitHub**, **Videos**, and **Web**; **Your Notes & Code** with **👁 Preview** (inline PyMuPDF PDF page viewer + extracted page text/tables), **Open** download, and the exact passages (with section, page number or symbol/line) read during that turn; and **Attached Files** used on that turn with **👁 Preview** and **📥 Save to Notes** (copies into `<DOCS_DIR>/Imported` and indexes into ChromaDB immediately).
+  - **Trace:** every step (`✓ / ⚠ / ✗`, duration in ms) and per-researcher expandable source rows.
 - The sidebar shows the search queries used and the raw findings from each source, and **🔍 Check the brief's claims**: an LLM judge checks what the latest brief says about each paper, repo, video and note against the findings it was written from, and lists unsupported claims (one model call, on click).
 - You can download the last reply as Markdown, or the **whole conversation as one PDF**.
 - **↑ / ↓** in the chat box step through this conversation's earlier prompts (on the first / last line of the box).
 - Starting or switching a conversation puts the cursor in the chat box (not on touch screens, where it would pop up the keyboard).
-- The sidebar has three pages: **Researcher** (the chat), **Review** (spaced repetition, below) and **Dashboard** (the local log dashboard, see Monitoring).
+- The sidebar has four pages: **Researcher** (the chat), **Agents** (background research & flashcard agents, below), **Review** (spaced repetition, below) and **Dashboard** (the local log dashboard, see Monitoring).
+- **☀️ Light mode / 🌙 Dark mode** in the sidebar switches the entire app (all three pages, charts, dialogs and custom source links) between Dark and Light mode in one click and remembers your choice in `~/.ml_researcher/ui_prefs.json`.
 - **«** at the top of the sidebar collapses it; **»** at the top left opens it again.
 
 ### Images in questions
@@ -242,19 +246,20 @@ Attach images with **+** in the chat box (it opens **Add attachments**, which li
 - The conversation stores the image's path, not its bytes. Your question shows a thumbnail and a collapsed **What the model read from the image**.
 - **Stop** or a failed turn keeps the images for the resend. Images no conversation uses (from a turn that was never resent) are deleted after a day, when the app starts.
 
-### Documents in questions (PDF, Word, PowerPoint)
+### Documents & code files in questions
 
-The same **+** button (or drag and drop) takes **PDF** (`.pdf`), **Word** (`.docx`, legacy `.doc`) and **PowerPoint** (`.pptx`, legacy `.ppt`) files, up to 50 MB each, mixed with images in one question. **Send** next to the attachment line sends them without typing (the question becomes "Explain and summarise this attached document."). In the terminal chat: `/file <path> [question]` (or `/attach`; Linux or Windows paths, repeat `/file` for several files).
+The same **+** button (or drag and drop) takes **PDF** (`.pdf`), **Word** (`.docx`, legacy `.doc`), **PowerPoint** (`.pptx`, legacy `.ppt`), **LaTeX / Markdown** (`.tex`, `.md`), and **Notebooks / Code / Configs** (`.ipynb`, `.py`, `.json`, `.yaml`, `.yml`), up to 50 MB each, mixed with images in one question. **Send** next to the attachment line sends them without typing (the question becomes "Explain and summarise this attached document."). In the terminal chat: `/file <path> [question]` (or `/attach`; Linux or Windows paths, repeat `/file` for several files).
 
-How a document travels through a turn:
-1. **Checked and saved** (`attachments.save_any_upload`): allowed extension, not empty, not over 50 MB, and actually readable (a real PDF that isn't password-protected, a valid `.docx`/`.pptx`, an OLE `.doc`/`.ppt`). The name is cleaned (no paths, quotes or angle brackets) and the file is stored as `~/.ml_researcher/tmp_files/<content hash>.<ext>` (owner-only folder). Anything else is refused with a message naming the allowed types.
-2. **Read** at the start of the turn with the same readers as the notes index (`readers.read_sections`): text, tables, PowerPoint charts and speaker notes, headings from the PDF's table of contents or Word heading styles. Scanned pages and large figures go to the vision model, at most 12 per upload, with captions cached by image. Legacy `.doc` is read with `antiword` (falling back to LibreOffice), `.ppt` is converted with LibreOffice. The extract is cached by the file's SHA-256 in `doc_extracts.json`, so a resend after **Stop** doesn't read it again.
-3. **Sized for the model:** up to 20,000 characters (about 5k tokens) go in word for word. Longer documents are condensed the way `/read` condenses a long article: the text (at most the first 200,000 characters) is split into parts, the model extracts each part's claims with verbatim quotes, the parts are merged, and the quotes are checked against the text. The block records what the model got (`coverage="full text"` or `"condensed … from N parts"`).
-4. **Added to the question** as `<attached_file name="…" type="pdf" coverage="…">…</attached_file>`. The router answers questions about the file directly (no search) and starts research when you ask to connect it to papers, repos, videos or your notes.
-5. **Treated as data, not instructions:** commands (`/web`, `/read`, "my notes") are taken only from what you typed, so a document can't trigger them; links in a reply must come from your typed text or a verified source, never from the document; instruction-like text in a document is logged (`prompt_injection_flag`); long-term memory gets your typed question and the file names, never the document text.
-6. **Shown** in the conversation as a 📄 badge (name, characters read) with a collapsed **What the model read from the attached file**. The conversation keeps the extracted text, not the file: the temporary file is deleted when you ✕ it, when the conversation is deleted, or after a day.
+How an attached file travels through a turn:
+1. **Checked and saved** (`attachments.save_any_upload`): allowed extension, not empty, not over 50 MB, and structurally readable (a real non-encrypted PDF, valid `.docx`/`.pptx`, OLE `.doc`/`.ppt`, valid `.ipynb`/`.json`, UTF-8 text). The name is cleaned (no paths, quotes or angle brackets) and the file is stored as `~/.ml_researcher/tmp_files/<content hash>.<ext>` (owner-only folder). Anything else is refused with a message naming the allowed types.
+2. **Read** at the start of the turn with the shared section readers (`readers.read_sections`): `[Page N]` markers, Markdown PDF tables, PowerPoint charts and speaker notes, headings from PDF TOCs, Word styles or LaTeX `\section` commands, notebook cells with trimmed outputs, and AST-split Python files. Secrets in `.ipynb`, `.py`, `.json`, `.yaml` and `.yml` attachments are automatically redacted (`codeindex.redact`). Scanned pages, large figures and garbled-math pages (at most 4 of those per file) go to the vision model (at most 12 per upload, cached by image). Legacy `.doc` uses `antiword` (falling back to LibreOffice), `.ppt` uses LibreOffice. The full extract is cached by SHA-256 in `doc_extracts.json`.
+3. **Sized for the model (question-targeted retrieval for long files):** files up to 20,000 characters (~5k tokens) go in word for word. For longer documents, when your prompt asks about specific content, sections, theorems or page numbers, `retrieve_document_passages()` builds a `[Document outline]` and retrieves BM25 + page/section-boosted verbatim passages (with `±1` neighbor chunks) across the **entire** document at zero LLM cost. Broad summary prompts ("Explain and summarise…") fall back to multi-part condensing with quote verification. On later follow-up `answer` turns, `search_attached_files()` pulls fresh verbatim passages matching the new question from `doc_extracts.json` (even after temporary uploads are swept), but only when the question names a page or shares a distinctive word with the document (not a stopword, and found in at most half of its passages), so small talk adds nothing.
+4. **Multimodal PDF page snapshots:** when you attach a PDF and name specific pages, those pages are rendered; otherwise pages with garbled math glyphs or dense diagrams are sent only if you ask about figures, tables or derivations (or the math is garbled) AND the page shares a non-trivial word with your question (most shared first). `select_pdf_page_images()` renders up to 2 targeted page PNGs and passes them directly to image-capable `MAIN_LLM`s alongside the extracted text.
+5. **Added to the question** as `<attached_file name="…" type="…" coverage="…">…</attached_file>`. The router answers questions about the file directly (no search) and starts research when you ask to connect it to papers, repos, videos or your notes.
+6. **Treated as data, not instructions:** commands (`/web`, `/read`, "my notes") are taken only from what you typed, so a file can't trigger them; links in a reply must come from your typed text or a verified source, never from the file; instruction-like text is logged (`prompt_injection_flag`); long-term memory gets your typed question and the file names, never the file text.
+7. **Shown** in the conversation as a 📄 badge (name, characters read) with **👁 Preview** (inline PDF page viewer), **📥 Save to Notes** (copies into `<DOCS_DIR>/Imported` and indexes into ChromaDB for future conversations), and a collapsed **What the model read from the attached file**. The temporary upload is deleted when you ✕ it or when the conversation is deleted; one no conversation references is swept after a day. Documents a conversation still uses are kept (with their cached extract, capped at ~40 MB with least-recently-used eviction), so follow-up questions, Preview and Save to Notes keep working.
 
-Log events: `step` with `node: read_file` (duration, characters), `doc_condense_failed`, and `files` on each `request`.
+Log events: `step` with `node: read_file` (duration, characters), `doc_condense_failed`, `promote_to_notes`, and `files` on each `request`.
 
 ### Math check
 
@@ -272,13 +277,29 @@ sudo apt install pandoc texlive-xetex texlive-latex-extra texlive-fonts-recommen
 
 The PDF is built only when clicked (about 3 s) and cached. Raw LaTeX in a reply is not executed and pandoc runs sandboxed. If a reply's math doesn't compile, the PDF is made with the math as plain text; if that fails too, you get a one-page note and the error is logged (`pdf_export_error`). `python -m ml_researcher.export` writes a self-test PDF.
 
-### Review (spaced repetition)
+### Background Agents (🤖 Agents page)
 
-Every study brief ends with three **Self-test** questions. The **Review** page collects them from all your conversations (no model calls) into `~/.ml_researcher/study.sqlite` and asks the ones that are due:
+Start dedicated background agents from the **Agents** page (`app_pages/agents.py`). Each run is stored in `~/.ml_researcher/jobs.sqlite` and executed by a detached worker (`python -m ml_researcher.jobs run <job_id>`) using `ratelimit.batch_mode()` (`BATCH_RPS=1`, sharing `pacer.slot` so interactive chat stays responsive). You can switch pages or close the tab while an agent runs, **⏹ Cancel** active runs (if the worker hasn't stopped 90 s after a cancel, it is stopped for you; a run past its time limit plus 2 minutes, e.g. a hung model call, is stopped and marked failed; a recycled PID is never mistaken for a worker or signalled), and open finished outputs straight in **Researcher** (with full Sources & Trace and PDF export).
 
-- Write an answer and **✓ Check my answer** (the model grades it against a model answer and suggests a grade), or just **Show answer**. The model answer is written once from the question's own brief and stored.
-- Grade yourself **Again / Hard / Good / Easy**; each button shows when the question comes back. Scheduling is SM-2: a question you get wrong returns in 10 minutes, one you know moves out to days, then weeks.
-- **Skip this question for good** hides it. Deleting a conversation deletes its questions.
+Nine background agents are built in (`ml_researcher/agents.py`):
+- **📄 Paper-to-Code Deep Dive:** takes an arXiv ID, topic, or attached PDF; reads full paper sections and citation graph, pulls the top GitHub repo's `README.md` + core Python file, cross-checks your notes and code, optionally verifies key derivations with SymPy, and writes an equation-to-code study brief.
+- **🔍 Code vs. Paper Auditor:** retrieves your implementation from the code index (or an uploaded `.py`/`.ipynb` file) and compares it line-by-line against the reference paper, your notes, and canonical GitHub code to flag ML discrepancies and produce a revision checklist.
+- **🃏 Flashcard Maker:** builds 3–25 atomic LaTeX Q&A flashcards from your **Notes & Code**, an **Existing Conversation**, an **Attached File**, or an **arXiv Paper**; inserts them directly into `~/.ml_researcher/study.sqlite` with pre-populated answers (zero extra LLM calls on **Review → Flip / Show answer**) and provides a one-click **⬇ Anki (.tsv)** export with MathJax delimiters.
+- **📡 Literature & Gap Radar:** scans recent arXiv papers, citing follow-ups, and allowlisted `/web` venues across 1–5 topics, diffing against your Chroma notes to highlight what's new and what's missing.
+- **⚖️ Paper Comparator & Ablation Matrix:** deep-reads 2–4 papers (arXiv IDs and/or attached PDFs) and builds a side-by-side matrix of objectives, assumptions, ablations, contradictions, and SymPy-verified reductions.
+- **🩺 Weak-Spot Tutor:** pulls cards you actually struggle with (a lapse, reduced ease, or last graded again/hard) from `study.sqlite` (`study.weak_cards(only_struggling=True)`), gathers fresh notes and timestamped YouTube lecture explanations, writes a targeted remedial lesson, and generates cleaner remedial flashcards.
+- **🎬 Lecture-to-Notes Synthesizer:** turns a YouTube ML lecture into structured Markdown + LaTeX notes with clickable `&t=…s` timestamps, cross-linked with your local notes and optional Review flashcards. It needs the video's captions: without a transcript the job fails with the reason instead of writing notes from the title.
+- **🔬 Deep Fact & Math Verifier:** decomposes a conversation brief, attached draft, or user-typed HTTPS URL (via DNS-pinned `urlreader`) into atomic claims, verifies them against arXiv, your notes, and SymPy, and outputs a claim-by-claim verdict table.
+- **🧪 Minimal Repro & Sanity-Check Blueprint:** reads paper equations and GitHub reference code, runs a deterministic NumPy/SymPy toy sanity test in the hosted sandbox, and produces a clean PyTorch blueprint + unit-test checklist.
+
+Each agent logs which paper, repository or video it chose (with the other candidates) as a visible step; with an arXiv ID, GitHub lookups first look for repositories whose README cites that ID. Every model call, including hosted-sandbox runs and grounded `/web` searches, counts toward the agent's call budget (optional steps are skipped, not failed, when it runs out), and the gathered material is split fairly so no paper, note set or code block is cut off by an earlier long one. All agents inherit the same strict URL/SSRF/redaction guards: arbitrary URLs are refused, GitHub reads are limited to search-returned repos and secret-redacted, YouTube links are restricted to `youtube.com`/`youtu.be`, and every output report and flashcard passes through `guards.filter_urls`.
+
+### Review & Flashcards (spaced repetition)
+
+Every study brief ends with three **Self-test** questions, and the **Flashcard Maker**, **Weak-Spot Tutor**, and **Lecture-to-Notes** agents add pre-answered **🃏 Flashcards** directly into `~/.ml_researcher/study.sqlite`. On the **Review** page:
+- Filter by card type (**All** / **🃏 Flashcards** / **📝 Brief Self-test**) and by **Deck / topic** (flashcard decks appear first with due/total counts).
+- **🎯 Study tab:** answer and **✓ Check my answer**, or click **Flip / Show answer** (instant for pre-answered flashcards with zero LLM calls), then grade **Again / Hard / Good / Easy** (SM-2 scheduling).
+- **🃏 Browse Flashcards & Decks tab:** search all cards, inspect decks, jump straight into studying a specific deck, or export any deck to **⬇ Anki (.tsv)** with MathJax delimiters.
 
 **Terminal:**
 
@@ -286,7 +307,7 @@ Every study brief ends with three **Self-test** questions. The **Review** page c
 python -m ml_researcher.chat --thread flow-matching    # reuse a thread name to continue it
 ```
 
-Commands: `/file <path> [question]` (attach a PDF, Word or PowerPoint file; also `/attach`), `/state`, `/graph` (prints a Mermaid diagram), `/remember <fact>`, `/quit`; add `/memory` to a message to use long-term memory.
+Commands: `/file <path> [question]` (attach a PDF, Word, PowerPoint, LaTeX, Markdown, notebook, Python or JSON/YAML file; also `/attach`), `/state`, `/graph` (prints a Mermaid diagram), `/remember <fact>`, `/quit`; add `/memory` to a message to use long-term memory.
 
 ### Long-term memory
 
@@ -438,7 +459,7 @@ python -m ml_researcher.realistic eval [--modes vector,hybrid,rerank] [--index m
 
 **Brief audit:** `python -m ml_researcher.evaluate audit [--thread NAME]` checks every saved conversation's latest brief (the only one whose findings are kept) the same way as the sidebar button, and reports the share of supported source claims.
 
-**Tests:** `python -m pytest` (99 tests, about 20 s) runs the unit tests in `tests/`: document attachments (upload checks and rejections, extraction of PDF/Word/PowerPoint including legacy `.doc`/`.ppt`, condensing, the router and runner with files, cleanup on delete and sweep, export, the chat page rendered with attachments), the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, the export route, the runner, study scheduling and conversation search, plus section breadcrumbs and whole-equation chunking, batched embeddings and their fallback, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, secret redaction, URL-reader host checks and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
+**Tests:** `python -m pytest` (125 tests, about 35 s) runs the unit and Streamlit `AppTest` UI integration tests in `tests/`: document & code attachments (PDF/Word/PowerPoint/LaTeX/Markdown/Jupyter/Python/JSON/YAML validation, secret redaction, question-targeted retrieval on long PDFs and follow-ups, multimodal PDF page snapshots, condensing, router/runner integration, cleanup, export, and Save-to-Notes promotion), PDF `[Page N]` tags and Markdown tables, `/read` arXiv HTML/PDF full-text with LaTeX preservation, extended researcher tools (`arxiv_read_paper`, `arxiv_citations`, `github_code_search`, `github_read_file`, `youtube_transcript`, `/web` venue reading) with strict URL/SSRF/allow-list guards, interactive `+N more` sources, persistent **Sources & Research Trace** UI and inline PDF page preview, the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, study scheduling, conversation search, section breadcrumbs, whole-equation chunking, batched embeddings, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
 
 **Eval robustness:** the golden-set writer, the answerer and the DeepEval judge back off on 429s like the app does, and a judge that is out of quota fails the metric instead of sending a second request. `generation --resume <run folder>` keeps finished questions and re-measures only the metrics that failed, reusing the saved answer.
 
@@ -542,9 +563,30 @@ The 10 golden-set files the new chunking changes most were rebuilt in a copy of 
 
 Run: `evals/runs/20261206-163801-realistic/`.
 
+### Changes on 11 December 2026
+
+- **Clickable `+N more` sources during live turns:** replaced the static `+N more` text in `Working…` status rows with a pure client-side HTML `<details>`/`<summary>` disclosure (`render.found_line` + `FOUND_SOURCES_CSS`) so remaining links and files expand/collapse inline without rerunning or rolling back an active turn.
+- **Deeper PDF & document reading:**
+  - Question-targeted BM25 + page/section retrieval (`attachments.retrieve_document_passages`) across the full text of long attached documents with `[Document outline]`, plus automatic follow-up passage lookup (`search_attached_files`) in `answer` turns from `doc_extracts.json` (by SHA-256).
+  - `[Page N]` tags and Markdown table extraction (`page.find_tables()`, empty gutter columns dropped) in `readers.py`, shared with `urlreader.py` (PDF cap raised to 35 MB); `/read https://arxiv.org/abs/<id>` automatically fetches full-paper HTML (`arxiv.org/html/<id>` with `<math alttext="…">` LaTeX preserved) and falls back to `/pdf/<id>.pdf`.
+  - Multimodal PDF page snapshots (`select_pdf_page_images`) pass up to 2 rendered page PNGs to `MAIN_LLM` when a prompt asks about pages/figures/derivations or when pages contain garbled math glyphs (`has_garbled_math`) or dense diagrams.
+  - Expanded chat attachments to `.tex`, `.md`, `.ipynb`, `.py`, `.json`, `.yaml`, and `.yml` with automatic `codeindex.redact()` secret scrubbing.
+- **Extended research sources with strict URL/SSRF guards:**
+  - **arXiv:** full abstracts (2,500 chars), `arxiv_read_paper` (BM25-ranked full-paper sections via `urlreader`), and `arxiv_citations` (Semantic Scholar references & citations, emitting `url` only for arXiv-verified papers).
+  - **GitHub:** `github_code_search` and `github_read_file` (reads `README.md` or source files with secret redaction and path/secret-file blocking).
+  - **YouTube:** `youtube_transcript` fetches English captions over DNS-pinned HTTPS on `*.youtube.com` and emits `&t=…s` deep links (`guards.norm_url` permits `t=\d+s?` only on already-allowed video IDs).
+  - **`/web`:** drops bare root domains, reads up to 3 allowlisted academic venues (OpenReview API2 notes, PMLR/NeurIPS/ACL/CVF/JMLR proceedings, Hugging Face `/papers/…`) via `urlreader`, and re-verifies the post-redirect host stays allowlisted.
+  - Multi-tool researcher loops (`MAX_TOOL_CALLS = 4`) enforce per-run allow-listing (`_check_followup_tool_allowlist`) so secondary readers can only inspect papers, repos or videos already returned by search in that run.
+  - Small-corpus (`N <= 2`) token-overlap fallback in `hybrid.KeywordIndex.top()` when BM25Okapi IDF hits zero.
+- **Persistent Sources & Trace UI, PDF preview & Save to Notes:**
+  - `runner.run_turn` persists a URL-verified `trace` on each saved `AIMessage`, powering the unified **🔗 Sources & Research Trace** drawer (grouped **Papers / GitHub / Videos / Web**, **Your Notes & Code** with page/line citations, **Attached Files**, and a **Trace** tab with step timings and expandable `+N more` rows).
+  - Added inline **👁 Preview** (`@st.dialog` PyMuPDF page viewer + extracted page text/tables) and one-click **📥 Save to Notes** (`attachments.promote_to_notes` → `<DOCS_DIR>/Imported` + ChromaDB upsert).
+- **Dark / Light mode switcher:** one-click **☀️ Light mode / 🌙 Dark mode** toggle in the sidebar (`shared.theme_toggle` in `ui.py`) switches Streamlit's native `theme.base` across all pages and persists the choice in `~/.ml_researcher/ui_prefs.json`.
+- **Background Agents (`🤖 Agents` page):** detached job runner (`ml_researcher/jobs.py`, `~/.ml_researcher/jobs.sqlite`) with 9 launchable agents (`ml_researcher/agents.py`): **Paper-to-Code Deep Dive**, **Code vs. Paper Auditor**, **Flashcard Maker**, **Literature & Gap Radar**, **Paper Comparator & Ablation Matrix**, **Weak-Spot Tutor**, **Lecture-to-Notes Synthesizer**, **Deep Fact & Math Verifier**, and **Minimal Repro & Sanity-Check Blueprint**; plus **Review & Flashcards** deck filtering, card browser, direct jump-to-deck, and Anki `.tsv` export (`study.add_flashcards`, `study.decks`, `study.weak_cards`, `study.to_anki_tsv`).
+
 ### Changes on 10 December 2026
 
-- **Documents in questions:** PDF, Word (`.docx`, `.doc`) and PowerPoint (`.pptx`, `.ppt`) attachments in the web UI (**+** → **Add attachments**, drag and drop) and the terminal (`/file`), read with the notes readers, condensed when long, and handled as untrusted data (see [Documents in questions](#documents-in-questions-pdf-word-powerpoint)).
+- **Documents in questions:** PDF, Word (`.docx`, `.doc`) and PowerPoint (`.pptx`, `.ppt`) attachments in the web UI (**+** → **Add attachments**, drag and drop) and the terminal (`/file`), read with the notes readers, condensed when long, and handled as untrusted data (see [Documents & code files in questions](#documents--code-files-in-questions)).
 - `readers.read_file` now reads every format through `read_sections`; `read_sections` takes `max_vision_pages` to bound vision calls; legacy `.doc` falls back to LibreOffice when `antiword` can't read it.
 - **Realistic eval** (`realistic.py`) and its review (see Evaluation).
 
@@ -615,8 +657,9 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | Path | What it does |
 |---|---|
 | `ui.py` | Streamlit entry point (`streamlit run ui.py`): registers the three pages and keeps the sidebar's collapse button visible |
-| `app_pages/researcher.py` | the **Researcher** page: the chat, with streaming replies, ⏹ Stop, copy buttons, ↑/↓ prompt history, LaTeX rendering, conversations and message search in the sidebar, one turn per conversation at a time; image attachments, PDF buttons, the Sources panel and the brief check |
-| `app_pages/review.py` | the **Review** page: spaced repetition over the briefs' Self-test questions |
+| `app_pages/researcher.py` | the **Researcher** page: streaming replies, ⏹ Stop, copy/PDF buttons, ↑/↓ prompt history, LaTeX rendering, conversations and Ctrl+K search in the sidebar, image/document/code attachments, inline PDF page preview, Save to Notes, persistent **Sources & Research Trace**, and the brief audit |
+| `app_pages/agents.py` | the **Agents** page: launch Paper-to-Code, Code Auditor and Flashcard Maker background runs, monitor/cancel live jobs, preview flashcards, export Anki TSV, and open reports in Researcher |
+| `app_pages/review.py` | the **Review** page: spaced repetition over the briefs' Self-test questions and generated flashcards |
 | `app_pages/shared.py` | the conversation store + graph shared by the pages (one per app process) |
 | `ml_researcher/chat.py` | terminal chat |
 | `ml_researcher/memory.py` | long-term memory (Generative Agents): memories in Chroma, the key-value profile, recall by recency + importance + relevance, extraction after each turn, reflection, `/remember` |
@@ -628,12 +671,13 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | Path | What it does |
 |---|---|
 | `ml_researcher/graph.py` | the agent graph: router, planner, guarded researchers, reviewer and follow-ups, Python checks, synthesizer, answer |
+| `ml_researcher/agents.py`, `jobs.py` | launchable background agents (Paper-to-Code Deep Dive, Code vs. Paper Auditor, Flashcard Maker) and SQLite detached job runner |
 | `ml_researcher/prompts.md` | **every prompt the agent sends to a model**, in one file: edit here, restart the app |
 | `ml_researcher/prompts.py` | loads `prompts.md`; `prompt("NAME", **values)` fills `{placeholders}` |
 | `ml_researcher/guards.py` | hashes for tool calls, results and follow-ups (repeat and progress detection); link filter; injection check |
-| `ml_researcher/tools.py` | the 5 search tools: arXiv, your notes, your code, GitHub, YouTube |
-| `ml_researcher/websearch.py` | `/web` search: Gemini Google Search as a source finder; domain allowlist, arXiv-API verification |
-| `ml_researcher/urlreader.py` | `/read <url>`: fetch one user-given page or PDF as text (HTTPS, public addresses only, size caps) |
+| `ml_researcher/tools.py` | search and deep-reader tools: arXiv (search, full-paper section reader, citation graph), your notes, your code, GitHub (repo search, code search, file/README reader with redaction), YouTube (search, timestamped transcripts) |
+| `ml_researcher/websearch.py` | `/web` search: Gemini Google Search as a source finder; domain/path allowlist, arXiv-API verification, and safe venue reading (OpenReview, NeurIPS/PMLR/ACL/CVF/JMLR, HF papers) |
+| `ml_researcher/urlreader.py` | `/read <url>`: fetch one user-given page or PDF as text (HTTPS, DNS-pinned public addresses only, 10/35 MB caps, LaTeX `<math>` preservation, auto arXiv HTML/PDF full-text) |
 
 **Models: provider-agnostic, each provider behind its own adapter**
 
@@ -651,21 +695,21 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 |---|---|
 | `ml_researcher/ingest.py` | indexing pipeline (LangGraph map-reduce over files), incremental by modification time; `--code` indexes your code |
 | `ml_researcher/codeindex.py` | your code as a separate index: structure-aware chunks, secret-file skipping and redaction |
-| `ml_researcher/readers.py` | PDF, DOCX, PPTX and Markdown readers with section breadcrumbs; paragraph- and sentence-aware chunking that keeps equations and code blocks whole |
-| `ml_researcher/attachments.py` | documents attached to questions: upload checks, temporary storage, extraction (cached), condensing, the `<attached_file>` block, cleanup |
+| `ml_researcher/readers.py` | PDF (`[Page N]`, Markdown tables, garbled-math detection, page PNG rendering), DOCX, PPTX, Markdown, LaTeX, Jupyter, Python and JSON/YAML readers with section breadcrumbs; whole-equation/code chunking |
+| `ml_researcher/attachments.py` | documents & code attached to questions: upload checks, temporary storage, cached extraction, question-targeted passage retrieval, multimodal PDF page snapshots, condensing, Save-to-Notes promotion, cleanup |
 | `ml_researcher/realistic.py` | realistic retrieval eval: real queries, pooled judge labels as verbatim quotes, chunking-agnostic scoring |
 | `ml_researcher/vision.py` | image captions with any multimodal model (`VISION_MODEL`), with cache; saving, transcribing and deleting images attached to questions |
 | `ml_researcher/export.py` | replies and whole conversations as PDF (pandoc + XeLaTeX), with fallbacks |
 | `ml_researcher/study.py` | Self-test questions as review cards: extraction, SM-2 scheduling, model answers, answer checks |
 | `ml_researcher/audit.py` | checks a brief's source claims against its findings |
-| `ml_researcher/sources.py` | which of your files a reply cites (for the Sources panel) |
+| `ml_researcher/sources.py` | cited local files, URL classification/grouping and per-reply verified turn traces (for the persistent Sources & Research Trace panel) |
 | `ml_researcher/context.py` | document summaries for contextual chunk headers (`CONTEXT_HEADERS`) |
 | `ml_researcher/expand.py` | query rewrites for multi-query search (`MULTI_QUERY`) |
 | `ml_researcher/embeddings.py` | Gemini embeddings, with retry, batching (with fallback) and a query-vector cache |
-| `ml_researcher/store_chroma.py`, `hybrid.py` | local vector store; BM25 keyword search and rank fusion |
+| `ml_researcher/store_chroma.py`, `hybrid.py` | local vector store; BM25 keyword search (with small-corpus overlap fallback) and rank fusion |
 | `ml_researcher/rerank.py` | Cohere reranker: 15 fused candidates down to the top 5 |
 | `ml_researcher/store_rag.py`, `vectordb.py` | Vertex AI RAG Engine backend (optional); backend switch |
-| `ml_researcher/render.py` | converts model Markdown and LaTeX into what Streamlit renders |
+| `ml_researcher/render.py` | converts model Markdown and LaTeX into what Streamlit renders, plus escaped HTML expandable `+N more` researcher source rows |
 
 **Evaluation, monitoring and scripts**
 

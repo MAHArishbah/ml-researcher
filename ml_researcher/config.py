@@ -1,6 +1,8 @@
+import contextlib
 import json
 import logging
 import os
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -136,3 +138,16 @@ def write_json(path: Path, data: dict, indent: int | None = None) -> None:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
         raise
+
+
+SQLITE_TIMEOUT_S = 30.0          # wait up to 30 s for another process's write instead of "database is locked"
+
+
+def concurrent_pragmas(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """WAL + a 30 s busy timeout. The UI, the terminal chat and detached agent workers write the same SQLite files
+    (checkpoints, study, jobs) from separate processes: WAL lets readers run during a write, and the timeout makes
+    an overlapping writer wait its turn. WAL needs a local filesystem; if it can't be enabled the default stays."""
+    with contextlib.suppress(sqlite3.OperationalError):
+        conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(f"PRAGMA busy_timeout = {int(SQLITE_TIMEOUT_S * 1000)}")
+    return conn

@@ -1,4 +1,6 @@
+import ast
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -32,6 +34,14 @@ _MD_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 _MD_HEADING = re.compile(r"^(#{1,4})\s+(.+?)\s*#*\s*$")
 _DOCX_HEADING = re.compile(r"heading\s*(\d+)", re.I)
 _PDF_NUM_HEADING = re.compile(r"^\s*(\d+(?:\.\d+){0,2})\s+([A-Z][^\n]{2,80})\s*$")
+_LATEX_HEADING = re.compile(r"^\s*\\(part|chapter|section|subsection|subsubsection)\*?\{([^{}\n]{1,120})\}")
+_LATEX_LEVEL = {"part": 1, "chapter": 1, "section": 1, "subsection": 2, "subsubsection": 3}
+_GARBLED_MATH = re.compile(r"[\ue000-\uf8ff\ufffd\x00-\x08\x0e-\x1f]")
+GARBLED_MIN_HITS = 4       # real broken math fonts leave ~8 per page; stray control chars in prose leave 1-2
+GARBLED_VISION_MAX = 4     # per document: pages transcribed by vision ONLY because their math glyphs are broken
+_TABLE_CAPTION = re.compile(r"\b(?:table|tab\.)\s*[0-9IVXivx]", re.I)
+MIN_GRID_RULES = 3         # >= this many horizontal AND vertical rules: a ruled grid worth find_tables()
+MIN_HRULES = 10            # or this many horizontal rules alone (booktabs tables continued without a caption)
 _ATOMIC_BLOCK = re.compile(
     r"```[\s\S]*?```|~~~[\s\S]*?~~~"
     r"|\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]"
@@ -75,10 +85,24 @@ def _append_section(out: list[tuple[str, str]], sec: str, text: str) -> None:
         out.append((sec, text))
 
 
-def _needs_vision(page, text: str, extra_drawings: int) -> bool:
-    if len(text) < MIN_TEXT:
+def has_garbled_math(text: str, min_hits: int | None = None) -> bool:
+    """Detect broken TeX/PDF glyph mappings (Private Use Area / replacement / control chars) where equation text
+    is corrupted. Needs GARBLED_MIN_HITS such characters on the page: a stray one or two in prose doesn't count."""
+    need = GARBLED_MIN_HITS if min_hits is None else min_hits
+    return len(_GARBLED_MATH.findall(text or "")) >= need
+
+
+def _needs_vision(page, text: str, extra_drawings: int, check_garbled: bool = True) -> bool:
+    if len(text) < MIN_TEXT or (check_garbled and has_garbled_math(text)):
         return True
+    return _has_figure(page, extra_drawings)
+
+
+def _has_figure(page, extra_drawings: int) -> bool:
+    """A large raster image or many vector paths beyond the document's baseline (a chart or diagram)."""
     area = page.rect.width * page.rect.height
+    if area <= 0:
+        return False
     for info in page.get_image_info():
         r = pymupdf.Rect(info["bbox"])
         if r.width * r.height / area > MIN_IMG_FRAC:
@@ -86,48 +110,203 @@ def _needs_vision(page, text: str, extra_drawings: int) -> bool:
     return extra_drawings > MIN_DRAWINGS
 
 
-def _pdf_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
+def _maybe_table(page, text: str) -> bool:
+    """Cheap gate (~12 ms) before the slow find_tables() (~300 ms/page): a 'Table N' caption on the page, a ruled
+    grid (>= 3 horizontal and >= 3 vertical rules), or many horizontal rules (a continued booktabs table).
+    Measured on the user's PDFs: passes ~26% of pages and keeps 19 of 21 pages where find_tables finds a table."""
+    if _TABLE_CAPTION.search(text or ""):
+        return True
+    h = v = 0
+    try:
+        for path in page.get_cdrawings():
+            for item in path.get("items") or ():
+                if item[0] == "re":
+                    h += 2
+                    v += 2
+                elif item[0] == "l":
+                    (x1, y1), (x2, y2) = item[1], item[2]
+                    if abs(y1 - y2) < 1 and abs(x1 - x2) > 20:
+                        h += 1
+                    elif abs(x1 - x2) < 1 and abs(y1 - y2) > 8:
+                        v += 1
+            if (h >= MIN_GRID_RULES and v >= MIN_GRID_RULES) or h >= MIN_HRULES:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _extract_pdf_tables(page, page_no: int, text: str | None = None) -> str:
+    """Extract >=2x2 structured tables on a PDF page as Markdown pipe tables (skips pages without table signs)."""
+    if not _maybe_table(page, page.get_text() if text is None else text):
+        return ""
+    try:
+        finder = page.find_tables()
+        raw_tables = getattr(finder, "tables", None) or []
+    except Exception:
+        return ""
+    blocks = []
+    for tbl in raw_tables:
+        try:
+            rows = tbl.extract()
+        except Exception:
+            continue
+        if not rows or len(rows) < 2 or len(rows[0]) < 2:
+            continue
+        raw_cleaned = [[" ".join(str(c or "").split()) for c in row] for row in rows]
+        width = max(len(r) for r in raw_cleaned)
+        padded = [(r + [""] * width)[:width] for r in raw_cleaned]
+        # Drop spacer columns that are completely empty across all rows
+        keep_cols = [c for c in range(width) if any(r[c] for r in padded)]
+        if len(keep_cols) < 2:
+            continue
+        cleaned = [[r[c] for c in keep_cols] for r in padded]
+        if sum(bool(c) for c in cleaned[0]) < 2:
+            continue
+        cols = len(cleaned[0])
+        header = "| " + " | ".join(cleaned[0]) + " |"
+        sep = "| " + " | ".join("---" for _ in range(cols)) + " |"
+        body = ["| " + " | ".join(r) + " |" for r in cleaned[1:] if any(r)]
+        if body:
+            blocks.append(f"[Table on page {page_no}]\n" + "\n".join([header, sep, *body]))
+    return "\n\n".join(blocks)
+
+
+def _pdf_doc_sections(doc, max_vision_pages: int | None = None,
+                      repair_garbled: bool = False) -> list[tuple[str, str]]:
+    """repair_garbled: also send pages whose math glyphs are broken to vision (OCR, at most GARBLED_VISION_MAX per
+    document). Chat uploads only: notes indexing keeps its old vision budget (scanned pages and figures)."""
     out: list[tuple[str, str]] = []
     stack: list[tuple[int, str]] = []
     cur = ""
     vision_used = 0
+    allow_vision = len(doc) <= VISION_MAX_PAGES if max_vision_pages is None else max_vision_pages > 0
+    toc = doc.get_toc(simple=True)
+    by_page: dict[int, list[tuple[int, str]]] = {}
+    for entry in toc:
+        if len(entry) >= 3 and entry[2] >= 1:
+            by_page.setdefault(int(entry[2]), []).append((int(entry[0]), str(entry[1])))
+    scan_drawings = allow_vision and len(doc) <= VISION_MAX_PAGES
+    drawings = [len(pg.get_drawings()) for pg in doc] if scan_drawings else [0] * len(doc)
+    base = min(drawings, default=0)     # plainest page = template/background paths
+    garbled_used = 0
+    for n, page in enumerate(doc, 1):
+        # content-stream order: sort=True would interleave the paragraphs of two-column papers
+        text = page.get_text().strip()
+        tables_md = _extract_pdf_tables(page, n, text)
+        if tables_md:
+            text = f"{text}\n\n{tables_md}".strip() if text else tables_md
+        can_caption = allow_vision and (max_vision_pages is None or vision_used < max_vision_pages)
+        if can_caption:
+            scanned = len(text) < MIN_TEXT
+            figure = not scanned and _has_figure(page, drawings[n - 1] - base)
+            # broken math glyphs alone: transcribe (math as LaTeX) on at most GARBLED_VISION_MAX pages per document
+            garbled = (repair_garbled and not scanned and not figure and garbled_used < GARBLED_VISION_MAX
+                       and has_garbled_math(text))
+            if scanned or figure or garbled:
+                vision_used += 1
+                garbled_used += garbled
+                png = page.get_pixmap(dpi=110).tobytes("png")
+                cap = caption(png, "image/png", ctx=text, ocr=scanned or garbled)
+                if cap:
+                    if scanned:
+                        text = cap
+                    elif garbled:
+                        text = f"[Page {n} transcribed from the page image: its math glyphs are garbled]\n{cap}"
+                        if tables_md and tables_md not in cap:
+                            text = f"{text}\n\n{tables_md}"
+                    else:
+                        text = f"{text}\n\n[Figure description, page {n}]\n{cap}"
+        if not text:
+            continue
+        page_tag = f"[Page {n}]"
+        if toc:
+            for lvl, title in by_page.get(n, ()):
+                cur = _push_heading(stack, lvl, title)
+            _append_section(out, cur, f"{page_tag}\n{text}")
+        else:
+            buf: list[str] = []
+            tagged = False
+            for line in text.splitlines():
+                m = _PDF_NUM_HEADING.match(line)
+                if m:
+                    if buf:
+                        chunk_txt = "\n".join(buf)
+                        _append_section(out, cur, chunk_txt if tagged else f"{page_tag}\n{chunk_txt}")
+                        tagged = True
+                        buf = []
+                    cur = _push_heading(stack, m[1].count(".") + 1, f"{m[1]} {m[2]}")
+                buf.append(line)
+            if buf:
+                chunk_txt = "\n".join(buf)
+                _append_section(out, cur, chunk_txt if tagged else f"{page_tag}\n{chunk_txt}")
+    return out
+
+
+def _pdf_sections(p: Path, max_vision_pages: int | None = None,
+                  repair_garbled: bool = False) -> list[tuple[str, str]]:
     with pymupdf.open(p) as doc:
-        allow_vision = len(doc) <= VISION_MAX_PAGES if max_vision_pages is None else max_vision_pages > 0
-        toc = doc.get_toc(simple=True)
-        by_page: dict[int, list[tuple[int, str]]] = {}
-        for entry in toc:
-            if len(entry) >= 3 and entry[2] >= 1:
-                by_page.setdefault(int(entry[2]), []).append((int(entry[0]), str(entry[1])))
-        scan_drawings = allow_vision and len(doc) <= VISION_MAX_PAGES
-        drawings = [len(pg.get_drawings()) for pg in doc] if scan_drawings else [0] * len(doc)
-        base = min(drawings, default=0)     # plainest page = template/background paths
+        return _pdf_doc_sections(doc, max_vision_pages=max_vision_pages, repair_garbled=repair_garbled)
+
+
+def pdf_bytes_sections(blob: bytes, max_vision_pages: int | None = 0) -> tuple[str, list[tuple[str, str]]]:
+    """Parse PDF bytes into (metadata_title, [(section_breadcrumb, text)]) for /read and arXiv PDF fallback."""
+    with pymupdf.open(stream=blob, filetype="pdf") as doc:
+        title = (doc.metadata or {}).get("title", "") or ""
+        return title, _pdf_doc_sections(doc, max_vision_pages=max_vision_pages)
+
+
+def pdf_page_count(p: Path) -> int:
+    with pymupdf.open(p) as doc:
+        return len(doc)
+
+
+def pdf_page_png(p: Path, page_no: int, dpi: int = 140) -> bytes:
+    """Render a 1-based PDF page to PNG bytes (clamped to valid range)."""
+    with pymupdf.open(p) as doc:
+        if len(doc) == 0:
+            raise ValueError("PDF has no pages")
+        idx = min(max(int(page_no) - 1, 0), len(doc) - 1)
+        return doc[idx].get_pixmap(dpi=dpi).tobytes("png")
+
+
+def pdf_page_text(p: Path, page_no: int) -> str:
+    """Extract text (+ Markdown tables) for a single 1-based PDF page."""
+    with pymupdf.open(p) as doc:
+        if len(doc) == 0:
+            return ""
+        idx = min(max(int(page_no) - 1, 0), len(doc) - 1)
+        page = doc[idx]
+        text = page.get_text().strip()
+        tbl = _extract_pdf_tables(page, idx + 1, text)
+        return f"{text}\n\n{tbl}".strip() if tbl else text
+
+
+def pdf_interesting_pages(p: Path, limit: int = 4) -> list[int]:
+    """1-based page numbers with garbled math glyphs, figures, or complex vector diagrams."""
+    hits: list[tuple[int, int]] = []
+    with pymupdf.open(p) as doc:
+        drawings = [len(pg.get_drawings()) for pg in doc] if len(doc) <= VISION_MAX_PAGES else [0] * len(doc)
+        base = min(drawings, default=0)
         for n, page in enumerate(doc, 1):
             text = page.get_text().strip()
-            can_caption = allow_vision and (max_vision_pages is None or vision_used < max_vision_pages)
-            if can_caption and _needs_vision(page, text, drawings[n - 1] - base):
-                vision_used += 1
-                png = page.get_pixmap(dpi=110).tobytes("png")
-                scanned = len(text) < MIN_TEXT
-                cap = caption(png, "image/png", ctx=text, ocr=scanned)
-                if cap:
-                    text = cap if scanned else f"{text}\n\n[Figure description, page {n}]\n{cap}"
-            if toc:
-                for lvl, title in by_page.get(n, ()):
-                    cur = _push_heading(stack, lvl, title)
-                _append_section(out, cur, text)
-            else:
-                buf: list[str] = []
-                for line in text.splitlines():
-                    m = _PDF_NUM_HEADING.match(line)
-                    if m:
-                        if buf:
-                            _append_section(out, cur, "\n".join(buf))
-                            buf = []
-                        cur = _push_heading(stack, m[1].count(".") + 1, f"{m[1]} {m[2]}")
-                    buf.append(line)
-                if buf:
-                    _append_section(out, cur, "\n".join(buf))
-    return out
+            score = 0
+            if has_garbled_math(text):
+                score += 3
+            if len(text) < MIN_TEXT:
+                score += 2
+            area = page.rect.width * page.rect.height
+            if area > 0 and any(
+                pymupdf.Rect(info["bbox"]).width * pymupdf.Rect(info["bbox"]).height / area > MIN_IMG_FRAC
+                for info in page.get_image_info()
+            ):
+                score += 2
+            if drawings[n - 1] - base > MIN_DRAWINGS:
+                score += 1
+            if score > 0:
+                hits.append((score, n))
+    hits.sort(key=lambda item: (-item[0], item[1]))
+    return [page_no for _, page_no in hits[:limit]]
 
 
 def _read_pdf(p: Path) -> str:
@@ -269,11 +448,98 @@ def _read_legacy_doc(p: Path, max_vision_pages: int | None = None) -> list[tuple
     return []
 
 
-def read_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
-    """Extract [(section_breadcrumb, text)] from any supported document with zero LLM calls."""
+def latex_sections(text: str) -> list[tuple[str, str]]:
+    """Split LaTeX .tex source on \\section / \\subsection headings while keeping math blocks intact."""
+    out: list[tuple[str, str]] = []
+    stack: list[tuple[int, str]] = []
+    cur, buf = "", []
+    for line in text.splitlines():
+        if hm := _LATEX_HEADING.match(line):
+            if buf:
+                _append_section(out, cur, "\n".join(buf))
+                buf = []
+            cur = _push_heading(stack, _LATEX_LEVEL.get(hm[1], 2), hm[2])
+        buf.append(line)
+    if buf:
+        _append_section(out, cur, "\n".join(buf))
+    return out or [("", text)]
+
+
+def notebook_sections(raw: str) -> list[tuple[str, str]]:
+    """Extract [(heading, text)] from a Jupyter .ipynb notebook, dropping base64 images and redacting secrets."""
+    from .codeindex import redact
+
+    nb = json.loads(raw)
+    out: list[tuple[str, str]] = []
+    stack: list[tuple[int, str]] = []
+    cur = "Notebook"
+    for idx, cell in enumerate(nb.get("cells") or [], 1):
+        ctype = cell.get("cell_type", "")
+        raw_src = cell.get("source") or []
+        src = "".join(raw_src) if isinstance(raw_src, list) else str(raw_src)
+        src, _ = redact(src.strip())
+        if not src:
+            continue
+        if ctype == "markdown":
+            for sec, body in markdown_sections(src):
+                if sec:
+                    cur = _push_heading(stack, 1, sec)
+                _append_section(out, cur, body)
+        elif ctype == "code":
+            outs = []
+            for o in cell.get("outputs") or []:
+                txt = o.get("text") or (o.get("data") or {}).get("text/plain")
+                if txt:
+                    s = "".join(txt) if isinstance(txt, list) else str(txt)
+                    s, _ = redact(s.strip())
+                    if s:
+                        outs.append(s[:400])
+            block = f"[Cell {idx}]\n```python\n{src}\n```"
+            if outs:
+                block += "\nOutput:\n```\n" + "\n".join(outs)[:600] + "\n```"
+            _append_section(out, cur, block)
+    return out
+
+
+def python_sections(source: str) -> list[tuple[str, str]]:
+    """Split a Python .py file by top-level functions/classes (AST) with secret redaction."""
+    from .codeindex import redact
+
+    clean, _ = redact(source)
+    try:
+        tree = ast.parse(clean)
+    except SyntaxError:
+        return [("Module", f"```python\n{clean}\n```")] if clean.strip() else []
+    lines = clean.splitlines()
+    out: list[tuple[str, str]] = []
+    cursor = 0
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = min([node.lineno, *(d.lineno for d in node.decorator_list)]) - 1
+            if start > cursor:
+                header = "\n".join(lines[cursor:start]).strip()
+                if header:
+                    _append_section(out, "Module header", f"```python\n{header}\n```")
+            end = getattr(node, "end_lineno", node.lineno)
+            body = "\n".join(lines[start:end]).strip()
+            kind = "class" if isinstance(node, ast.ClassDef) else "def"
+            _append_section(out, f"{kind} {node.name} (line {start + 1})", f"```python\n{body}\n```")
+            cursor = end
+    if cursor < len(lines):
+        tail = "\n".join(lines[cursor:]).strip()
+        if tail:
+            _append_section(out, "Module", f"```python\n{tail}\n```")
+    return out or ([("Module", f"```python\n{clean}\n```")] if clean.strip() else [])
+
+
+def read_sections(p: Path, max_vision_pages: int | None = None,
+                  repair_garbled: bool = False) -> list[tuple[str, str]]:
+    """Extract [(section_breadcrumb, text)] from any supported document."""
+    from .codeindex import redact
+
     s = p.suffix.lower()
     if s == ".pdf":
-        return _pdf_sections(p, max_vision_pages=max_vision_pages)
+        return _pdf_sections(p, max_vision_pages=max_vision_pages, repair_garbled=repair_garbled)
     if s == ".docx":
         return _docx_sections(p, max_vision_pages=max_vision_pages)
     if s in (".pptx", ".ppt"):
@@ -287,7 +553,18 @@ def read_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[st
         return _pptx_sections(p, max_vision_pages=max_vision_pages)
     if s == ".doc":
         return _read_legacy_doc(p, max_vision_pages=max_vision_pages)
-    return markdown_sections(read_file(p))
+    raw = p.read_text(encoding="utf-8", errors="ignore")
+    if s == ".tex":
+        return latex_sections(raw)
+    if s == ".ipynb":
+        return notebook_sections(raw)
+    if s == ".py":
+        return python_sections(raw)
+    if s in (".json", ".yaml", ".yml"):
+        clean, _ = redact(raw)
+        lang = "json" if s == ".json" else "yaml"
+        return [(p.name, f"```{lang}\n{clean.strip()}\n```")] if clean.strip() else []
+    return markdown_sections(raw)
 
 
 def read_file(p: Path) -> str:

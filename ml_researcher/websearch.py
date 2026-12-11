@@ -1,32 +1,39 @@
 """Optional web search for brand-new papers, behind strict guardrails.
 
-Runs only when the user's message starts with /web (and WEB_SEARCH is on). Uses Gemini's built-in Google
+Runs only when the user's message contains /web (and WEB_SEARCH is on). Uses Gemini's built-in Google
 Search grounding, but treats it purely as a source finder:
   1. Gemini's own grounded answer text is thrown away; only its list of sources is used.
-  2. Each source is a Google redirect link; its real target is read from the redirect WITHOUT following it
-     (the page itself is never fetched), and must be https on an allow-listed domain.
+  2. Each source is a Google redirect link; its real target is read from the redirect WITHOUT following it,
+     and must be https with a non-root path on an allow-listed academic/ML domain.
   3. arXiv papers are re-fetched from the official arXiv API: title, authors, date and abstract come from
-     arXiv, not from the web page. Other allow-listed sites (OpenReview, GitHub, ...) are passed as links only.
-  4. At most WEB_MAX_SOURCES results; only their verified URLs may appear in the brief.
+     arXiv, not from the web page.
+  4. Top allow-listed academic venue pages (OpenReview, NeurIPS, PMLR, ACL, CVF, JMLR, HuggingFace papers)
+     are read via urlreader's DNS-pinned HTTPS fetcher (re-verifying the final post-redirect host remains
+     on the allow-list); URLs inside their text are never added to allowed_urls.
 """
+import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import arxiv
 import requests
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from . import urlreader
 from .config import MAIN_MODEL, WEB_SEARCH
+from .guards import suspicious
 from .prompts import prompt
 
 log = logging.getLogger("ml_researcher.websearch")
 WEB_MAX_SOURCES = 8
+MAX_VENUE_READS = 3
 ARXIV_ID = re.compile(r"arxiv\.org/(?:abs|pdf|html)/(\d{4}\.\d{4,5})(?:v\d+)?")
 REDIRECT_DOMAINS = {"vertexaisearch.cloud.google.com", "google.com"}
-LINK_ONLY_DOMAINS = {"openreview.net", "github.com", "huggingface.co", "proceedings.neurips.cc",
-                     "proceedings.mlr.press", "aclanthology.org", "openaccess.thecvf.com", "jmlr.org"}
+VENUE_READ_DOMAINS = {"openreview.net", "proceedings.neurips.cc", "proceedings.mlr.press",
+                      "aclanthology.org", "openaccess.thecvf.com", "jmlr.org", "huggingface.co"}
+LINK_ONLY_DOMAINS = VENUE_READ_DOMAINS | {"github.com"}
 SEARCH_PROMPT = prompt("WEB_SEARCH")
 _llm = None
 
@@ -44,15 +51,22 @@ def _grounded_llm():
     return _llm
 
 
+def _has_nonroot_path(url: str) -> bool:
+    """Bare root domains (e.g. https://huggingface.co/) are rejected so they never enter allowed_urls."""
+    parts = urlparse(url or "")
+    return bool(parts.path.strip("/") or parts.query)
+
+
 def _resolve(redirect: str) -> str | None:
-    """Real target of a grounding redirect, read from its Location header (the target is never fetched)."""
+    """Real target of a grounding redirect, read from its Location header (the target is never fetched here)."""
     if _allowed(redirect, {"arxiv.org"} | LINK_ONLY_DOMAINS):
-        return redirect
+        return redirect if _has_nonroot_path(redirect) else None
     if not _allowed(redirect, REDIRECT_DOMAINS):
         return None
     try:
         with requests.get(redirect, allow_redirects=False, stream=True, timeout=10) as r:
-            return r.headers.get("Location") if r.status_code in (301, 302, 303, 307, 308) else None
+            loc = r.headers.get("Location") if r.status_code in (301, 302, 303, 307, 308) else None
+            return loc if (loc and _has_nonroot_path(loc)) else None
     except requests.RequestException:
         return None
 
@@ -66,8 +80,77 @@ def _allowed(url: str, domains: set) -> bool:
     return urlparse(url).scheme == "https" and any(host == d or host.endswith("." + d) for d in domains)
 
 
+def _openreview_note(url: str) -> dict | None:
+    """Fetch structured OpenReview paper metadata via DNS-pinned HTTPS when url is openreview.net/forum?id=..."""
+    parts = urlparse(url)
+    if _host(url) != "openreview.net":
+        return None
+    note_id = (parse_qs(parts.query).get("id") or [""])[0].strip()
+    if not re.match(r"^[A-Za-z0-9_-]{4,40}$", note_id):
+        return None
+    api_url = f"https://api2.openreview.net/notes?id={note_id}"
+    try:
+        r = urlreader._get(api_url, urlreader._check_host(api_url))
+        try:
+            if r.status != 200:
+                return None
+            raw = r.read(250_000)
+        finally:
+            urlreader._close(r)            # release the connection and close its pool
+        notes = (json.loads(raw.decode("utf-8", errors="ignore")).get("notes") or [])
+        if not notes or not isinstance(notes[0], dict):
+            return None
+        content = notes[0].get("content") or {}
+
+        def _val(field):
+            v = content.get(field)
+            if isinstance(v, dict):
+                v = v.get("value")
+            if isinstance(v, list):
+                return ", ".join(str(x) for x in v[:5])
+            return str(v or "").strip()
+
+        title, abstract = _val("title"), _val("abstract")
+        if not title and not abstract:
+            return None
+        authors = _val("authors")
+        venue = _val("venue")
+        canonical = f"https://openreview.net/forum?id={note_id}"
+        header = f"{title}" + (f" ({authors})" if authors else "") + (f" [{venue}]" if venue else "")
+        return {"url": canonical, "summary": f"- {header} {canonical}\n  Abstract: {abstract[:1500]}"}
+    except Exception:
+        return None
+
+
+def _read_venue(url: str) -> tuple[str, str] | None:
+    """Safely read an allow-listed ML venue page via urlreader (DNS-pinned HTTPS + redirect host re-check).
+    Returns (verified_final_url, formatted_entry) or None if reading fails or redirects off-allowlist."""
+    if not _allowed(url, VENUE_READ_DOMAINS) or not _has_nonroot_path(url):
+        return None
+    if _host(url) == "huggingface.co" and not urlparse(url).path.startswith("/papers/"):
+        return None
+    if note := _openreview_note(url):
+        if suspicious(note["summary"]):
+            log.warning("suspicious text in OpenReview note %s", note["url"])
+        return note["url"], note["summary"]
+    try:
+        page = urlreader.read(url)
+    except Exception:
+        return None
+    final_url = page["url"]
+    # Post-redirect defense: final URL must STILL be on VENUE_READ_DOMAINS with a non-root path
+    if not _allowed(final_url, VENUE_READ_DOMAINS) or not _has_nonroot_path(final_url):
+        log.warning("dropped web venue redirect leaving allow-list: %s -> %s", url, final_url)
+        return None
+    excerpt = re.sub(r"\s+", " ", page["text"]).strip()[:1200]
+    if suspicious(excerpt):
+        log.warning("suspicious phrases in web venue %s", final_url)
+    title = page["title"] or _host(final_url)
+    return final_url, f"- {title} — {final_url}\n  Verified venue excerpt: {excerpt}"
+
+
 def search(topic: str) -> tuple[str, list, dict]:
-    """(findings text, verified URLs, stats). Findings contain only arXiv-API metadata and bare links."""
+    """(findings text, verified URLs, stats). Only verified allow-listed URLs are returned."""
     reply = _grounded_llm().invoke([SystemMessage(SEARCH_PROMPT), HumanMessage(f"Topic: {topic}")])
     meta = reply.response_metadata.get("grounding_metadata") or {}
     chunks = [c["web"] for c in meta.get("grounding_chunks") or [] if c.get("web")]
@@ -81,7 +164,7 @@ def search(topic: str) -> tuple[str, list, dict]:
         elif (m := ARXIV_ID.search(target)) and _allowed(target, {"arxiv.org"}):
             if m[1] not in arxiv_ids:
                 arxiv_ids.append(m[1])
-        elif _allowed(target, LINK_ONLY_DOMAINS):
+        elif _allowed(target, LINK_ONLY_DOMAINS) and _has_nonroot_path(target):
             if target not in links:
                 links.append(target)
         else:
@@ -95,12 +178,36 @@ def search(topic: str) -> tuple[str, list, dict]:
             log.warning("arXiv verification failed: %s", e)
     links = links[: max(0, WEB_MAX_SOURCES - len(papers))]
 
-    parts = [f"- {p.title} ({', '.join(a.name for a in p.authors[:4])}, {p.published:%Y-%m-%d}) {p.entry_id}\n"
-             f"  Abstract: {p.summary[:800]}" for p in papers]
-    parts += [f"- link only (content not verified): {u}" for u in links]
-    stats = {"queries": meta.get("web_search_queries") or [], "sources": len(chunks), "arxiv_verified": len(papers),
+    parts = [f"- {p.title} ({', '.join(a.name for a in p.authors[:5])}, {p.published:%Y-%m-%d}) {p.entry_id}\n"
+             f"  Abstract: {p.summary.strip()[:2000]}" for p in papers]
+    verified_urls = [p.entry_id for p in papers]
+
+    to_read = [u for u in links if _allowed(u, VENUE_READ_DOMAINS)][:MAX_VENUE_READS]
+    read_map: dict[str, tuple[str, str]] = {}
+    if to_read:
+        with ThreadPoolExecutor(min(3, len(to_read))) as ex:
+            for orig, res in zip(to_read, ex.map(_read_venue, to_read), strict=True):
+                if res is not None:
+                    read_map[orig] = res
+
+    venue_verified = 0
+    for u in links:
+        if u in read_map:
+            final_u, formatted = read_map[u]
+            parts.append(formatted)
+            if final_u not in verified_urls:
+                verified_urls.append(final_u)
+            venue_verified += 1
+        else:
+            parts.append(f"- link only (content not verified): {u}")
+            if u not in verified_urls:
+                verified_urls.append(u)
+
+    stats = {"queries": meta.get("web_search_queries") or [], "sources": len(chunks),
+             "arxiv_verified": len(papers), "venue_verified": venue_verified,
              "links": len(links), "dropped": dropped}
-    log.info("web search: %d arXiv verified, %d links, %d dropped", len(papers), len(links), len(dropped),
+    log.info("web search: %d arXiv verified, %d venue read, %d links, %d dropped",
+             len(papers), venue_verified, len(links), len(dropped),
              extra={"json_fields": {"event": "web_search", "topic": topic[:200], **stats}})
     text = "\n".join(parts) if parts else "(no results: no verified sources found)"
-    return text, [p.entry_id for p in papers] + links, stats
+    return text, verified_urls, stats
