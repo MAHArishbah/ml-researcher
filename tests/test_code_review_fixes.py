@@ -89,6 +89,19 @@ def test_old_attached_doc_still_answers_follow_ups(uploads, saver_graph, monkeyp
     assert "0.8731" in attachments.search_attached_files([meta_full], "what is kappa in the lemma?")
 
 
+def test_same_document_attached_twice_is_searched_once(uploads, monkeypatch):
+    from ml_researcher import readers
+    monkeypatch.setattr(readers, "MIN_TEXT", 0)
+    monkeypatch.setattr(attachments, "DOC_DIRECT_CHARS", 1500)
+    pages = [f"Background prose page {i} on stochastic processes and estimators. " * 12 for i in range(1, 9)]
+    pages.append("Lemma C.4: the Wasserstein contraction constant kappa equals 0.8731.")
+    meta = attachments.save_doc_upload(_long_pdf(pages), "long.pdf")
+    _, meta_full = attachments.prepare_document_block(meta, 1, query="Summarise")
+    once = attachments.search_attached_files([meta_full], "what is kappa in the lemma?")
+    thrice = attachments.search_attached_files([meta_full, dict(meta_full), dict(meta_full)], "what is kappa?")
+    assert thrice.count("<attached_file_passages") == 1 and thrice.count("0.8731") == once.count("0.8731")
+
+
 def test_broad_first_question_condenses_instead_of_random_passages(uploads, monkeypatch):
     from ml_researcher import readers
     monkeypatch.setattr(readers, "MIN_TEXT", 0)

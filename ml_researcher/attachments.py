@@ -502,6 +502,13 @@ def _cached_or_disk_text(meta: dict) -> str:
 
 def search_attached_files(files: list, query: str, page: int = 0, max_chars: int = 12_000) -> str:
     """Retrieve verbatim passages matching `query` (or `page`) across attached documents in a conversation."""
+    # The same document attached on several turns is searched once (by content hash, else path): otherwise its
+    # passages were repeated once per attachment and each copy got only a fraction of the budget
+    unique: dict[str, dict] = {}
+    for meta in files or []:
+        if isinstance(meta, dict) and (key := meta.get("sha") or meta.get("path")):
+            unique.setdefault(key, meta)
+    files = list(unique.values())
     if not files:
         return ""
     per_file = max(3000, max_chars // max(1, len(files)))
