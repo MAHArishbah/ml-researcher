@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from typing import Callable, Optional
+from collections.abc import Callable
 
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 
@@ -35,7 +35,7 @@ def _error_code(e: Exception) -> str:
     return str(code) if isinstance(code, int) else type(e).__name__
 
 
-def _ms(seconds: Optional[float]) -> Optional[int]:
+def _ms(seconds: float | None) -> int | None:
     return None if seconds is None else round(seconds * 1000)
 
 
@@ -72,13 +72,13 @@ def _save_trace(graph, cfg: dict, steps: list, by_node: list, file_metas: list, 
                     extra={"json_fields": {"event": "trace_save_failed", **ids, "error": str(e)[:300]}})
 
 def run_turn(graph, thread_id: str, prompt: str,
-             on_step: Optional[Callable[[str, str], None]] = None,
-             on_token: Optional[Callable[[str], None]] = None,
-             should_stop: Optional[Callable[[], bool]] = None,
-             on_notice: Optional[Callable[[str], None]] = None,
-             images: Optional[list] = None,
-             on_sources: Optional[Callable[[str, dict], None]] = None,
-             files: Optional[list] = None) -> str:
+             on_step: Callable[[str, str], None] | None = None,
+             on_token: Callable[[str], None] | None = None,
+             should_stop: Callable[[], bool] | None = None,
+             on_notice: Callable[[str], None] | None = None,
+             images: list | None = None,
+             on_sources: Callable[[str, dict], None] | None = None,
+             files: list | None = None) -> str:
     """Stream one turn. on_step(node, status) after each node; on_token(text_so_far) per reply chunk.
     should_stop() is polled on every stream event; True aborts the turn with TurnCancelled.
     on_notice(message) receives status messages from inside the graph (e.g. "Google is busy, retrying in 30 s").

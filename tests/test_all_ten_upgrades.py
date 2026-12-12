@@ -334,33 +334,37 @@ def test_items_5_6_7_tools_and_strict_url_allowlist_guards(monkeypatch):
         attempts=[{"urls": ["https://www.youtube.com/watch?v=kCc8FmEb1nY"]}], task_text="gpt"
     ) is not None
 
-    # --- Item 7: youtube_transcript + timestamped URL security ---
-    watch_page = (
-        b'<html><script>var ytInitialPlayerResponse = {"captions":{"playerCaptionsTracklistRenderer":'
-        b'{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=kCc8FmEb1nY&lang=en",'
-        b'"languageCode":"en"}]}}};</script></html>'
-    )
-    timed_xml = (
-        b'<?xml version="1.0" encoding="utf-8" ?><transcript>'
-        b'<text start="12.0" dur="15.0">Welcome to building GPT from scratch.</text>'
-        b'<text start="1420.5" dur="20.0">Scaled dot product self attention divides by square root of head dim.</text>'
-        b'</transcript>'
-    )
-    def fake_download(u, extra_types=()):
-        # like the real _download: an XML caption track is refused unless the caller opts in to XML
-        if "watch?v=" in u:
-            return u, watch_page, "text/html"
-        if "text/xml" not in extra_types:
-            raise urlreader.ReadError("unsupported content type text/xml")
-        return u, timed_xml, "text/xml"
+    # --- Item 7: youtube_transcript (youtube-transcript-api primary + scraper fallback) + timestamped URL security ---
+    class FakeTranscriptApi:
+        def fetch(self, video_id, languages=("en",)):
+            assert video_id == "kCc8FmEb1nY"
+            return [
+                SimpleNamespace(start=12.0, text="Welcome to building GPT from scratch."),
+                SimpleNamespace(
+                    start=1420.5,
+                    text="Scaled dot product self attention divides by square root of head dim.",
+                ),
+            ]
 
-    monkeypatch.setattr(urlreader, "_download", fake_download)
+    monkeypatch.setattr(tools, "_YouTubeTranscriptApi", FakeTranscriptApi)
     yt_res = tools.youtube_transcript("kCc8FmEb1nY", query="scaled dot product self attention", max_segments=1)
     assert yt_res["status"] == "ok"
     assert yt_res["segments"][0]["url"] == "https://www.youtube.com/watch?v=kCc8FmEb1nY&t=1420s"
     assert "square root of head dim" in yt_res["segments"][0]["text"]
 
-    # Rejects off-domain captionTracks baseUrl (SSRF / unwanted domain protection)
+    # Empty XML / "Document is empty" error is replaced with a clear message
+    class EmptyDocApi:
+        def fetch(self, video_id, languages=("en",)):
+            raise RuntimeError("Document is empty, line 1, column 1")
+
+    monkeypatch.setattr(tools, "_YouTubeTranscriptApi", EmptyDocApi)
+    empty_err = tools.youtube_transcript("kCc8FmEb1nY")
+    assert empty_err["status"] == "error"
+    assert "document is empty" not in empty_err["message"].lower()
+    assert "empty caption track" in empty_err["message"].lower()
+
+    # Fallback scraper is used only when youtube-transcript-api is not installed, and still rejects off-domain URLs
+    monkeypatch.setattr(tools, "_YouTubeTranscriptApi", None)
     evil_watch = (
         b'{"captionTracks":[{"baseUrl":"https://evil.example/timedtext?v=kCc8FmEb1nY","languageCode":"en"}]}'
     )

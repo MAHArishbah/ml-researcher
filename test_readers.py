@@ -1,7 +1,9 @@
 """Usage: python test_readers.py <file> ["search query"]"""
-import sys,time
-from ml_researcher.readers import read_file,chunks,to_wsl_path
+import sys
+import time
+
 from ml_researcher import store_chroma as s
+from ml_researcher.readers import chunks, read_file, to_wsl_path
 
 p=to_wsl_path(sys.argv[1])          # accepts E:\... or /mnt/e/...
 t=time.time()
@@ -14,7 +16,8 @@ print(f"--- {len(pieces)} chunks, size min/max: {min(map(len,pieces),default=0)}
 for marker in ("[Figure description","[Image"):   # show first image description, else start of text
     i=text.find(marker)
     if i>=0:
-        print(text[i:i+600]); break
+        print(text[i:i+600])
+        break
 else:
     print(text[:600])
 

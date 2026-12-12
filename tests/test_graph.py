@@ -89,8 +89,11 @@ def test_runner_skips_memory_on_export(monkeypatch):
 
 
 def test_sources_found():
-    res = {"allowed_urls": ["https://arxiv.org/abs/1", "https://arxiv.org/abs/1"],
-           "source_hits": [{"name": "n.pdf"}, {"name": "n.pdf"}, {"name": "t.py", "rel_path": "p/t.py", "symbol": "fit"}]}
+    res = {
+        "allowed_urls": ["https://arxiv.org/abs/1", "https://arxiv.org/abs/1"],
+        "source_hits": [{"name": "n.pdf"}, {"name": "n.pdf"},
+                        {"name": "t.py", "rel_path": "p/t.py", "symbol": "fit"}],
+    }
     assert runner.sources_found(res) == {"links": ["https://arxiv.org/abs/1"], "files": ["n.pdf", "p/t.py :: fit"]}
     assert runner.sources_found({"arxiv_findings": "text"}) == {}
 

@@ -40,7 +40,7 @@ def test_add_brief_is_idempotent(conn):
 
 
 def test_sync_reads_every_brief_in_a_conversation(conn, saver_graph):
-    saver, graph = saver_graph
+    _saver, graph = saver_graph
     msgs = [HumanMessage("q1"), AIMessage(BRIEF), HumanMessage("q2"), AIMessage("follow-up answer, no quiz")]
     graph.invoke({"messages": msgs}, {"configurable": {"thread_id": "A"}})
     assert study.sync(conn, graph, ["A"]) == 3

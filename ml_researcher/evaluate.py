@@ -32,8 +32,8 @@ from tqdm import tqdm
 from . import config, ratelimit, rerank, store_chroma
 from .config import DOCS_DIR, JUDGE_MODEL, MAIN_MODEL
 from .llm import chat_model, structured, text_of
-from .prompts import prompt
 from .logging_config import setup_logging
+from .prompts import prompt
 from .readers import to_wsl_path
 
 EVAL_DIR = Path(__file__).resolve().parent.parent / "evals"      # golden set + runs/, kept in the project
@@ -492,7 +492,10 @@ def generation(args):
             summary[g][f"{name}_pass_rate"] = round(sum(v >= 0.5 for v in vals) / len(vals), 3) if vals else None
     summary["errors"] = sum("error" in r or any(r.get(n) is None for n in names) for r in rows)
 
-    print(f"\n{len(rows)} questions | top_k={args.top_k} | judge {JUDGE_MODEL} | answers {MAIN_MODEL} | errors {summary['errors']}")
+    print(
+        f"\n{len(rows)} questions | top_k={args.top_k} | judge {JUDGE_MODEL}"
+        f" | answers {MAIN_MODEL} | errors {summary['errors']}"
+    )
     print(f"{'metric':<22}{'all':>10}{'1-hop':>10}{'multi-hop':>11}   (mean score, pass rate at 0.5)")
     for name in names:
         cells = [summary[g][name] for g in ("all", "single", "multi_hop")]

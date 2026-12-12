@@ -8,6 +8,7 @@ Every agent runs inside a background job (jobs.py) under strict security and bud
   - Cooperative cancellation (ctx.check_cancel()) and hard LLM call / wall-clock budgets.
 """
 import logging
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -110,8 +111,9 @@ def _scrub(text: str, allowed_urls: list[str]) -> str:
 _TRUNC_NOTE = "\n[… truncated to fit the model's input budget]"
 _KW_STOP = frozenset((  # noqa: SIM905 - a word list reads better
     "a an the of for with via and on in to from towards toward using is are by at as its we our into through "
-    "beyond what how why do does can be language python"
+    "beyond what how why do does can be language python survey review overview tutorial novel improved approach"
 ).split())
+_SURVEY_WORDS = frozenset({"survey", "review", "overview", "tutorial"})
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9\-]*|\d+")
 
 
@@ -263,68 +265,230 @@ def _optional_math_check(report: str, request: str, allowed_urls: list[str], ctx
 
 
 _NON_CORE_DIRS = ("test", "tests", "example", "examples", "docs", "doc", "scripts", "benchmarks", "notebooks")
-_CORE_NAMES = ("model", "module", "layer", "network", "net", "arch", "attention", "transformer")
+_METHOD_NAMES = (
+    "loss", "path", "sampler", "solver", "trainer", "schedule", "objective",
+    "diffusion", "flow", "ode", "rope", "rotary", "embedding", "attention",
+)
+_CORE_NAMES = ("model", "models", "module", "layer", "network", "net", "arch", "transformer")
+_BACKBONE_NAMES = ("unet", "resnet", "convnext", "vgg", "backbone")
+_UTILITY_PREFIXES = (
+    "nvtx", "profil", "log", "util", "helper", "visual", "plot", "config", "const", "setup", "conftest",
+)
 
 
-def _pick_code_file(repo: str, label: str, allowed_urls: list[str]) -> dict | None:
-    """The repo's most likely core implementation file: a code search for nn.Module classes (then the generic
-    'class forward'), ranked by path: label keywords and model/layer names up; tests, examples, setup.py down."""
-    kws = [k.lower() for k in _keywords(label, 4).split()]
-    files: list[dict] = []
-    for q in ('"nn.Module" language:python', "class forward language:python"):
+def _pick_code_file(repo: str, label: str, allowed_urls: list[str], focus: str = "") -> dict | None:
+    """The repo's most likely method/core implementation file: merges topic-targeted, PyTorch `nn.Module`, and general
+    `def` code searches (falling back to `class`, then top-level repo contents for repos not in GitHub's code index).
+    Judges primarily by filename stem (focus words first), boosting method/core files and penalising private/utility."""
+    kws = {k.lower() for k in _keywords(f"{focus} {label}", 6).split()}
+    by_path: dict[str, dict] = {}
+    topic_kw = _keywords(focus or label, 2)
+    queries = []
+    if topic_kw:
+        queries.append(f"{topic_kw} language:python")
+    queries += ['"nn.Module" language:python', "def language:python"]
+    for q in queries:
         res = tools.github_code_search(q, repo=repo, max_results=8)
         _collect_urls(allowed_urls, res)
-        files = [f for f in (res.get("files") or [])
-                 if str(f.get("repo", "")).lower() == repo.lower() and str(f.get("path", "")).endswith(".py")]
-        if files:
-            break
-    if not files:
+        for f in res.get("files") or []:
+            if str(f.get("repo", "")).lower() == repo.lower() and str(f.get("path", "")).endswith(".py"):
+                by_path.setdefault(f["path"], f)
+    if not by_path:
+        res = tools.github_code_search("class language:python", repo=repo, max_results=8)
+        _collect_urls(allowed_urls, res)
+        for f in res.get("files") or []:
+            if str(f.get("repo", "")).lower() == repo.lower() and str(f.get("path", "")).endswith(".py"):
+                by_path.setdefault(f["path"], f)
+    if not by_path:
+        res = tools.github_list_files(repo)
+        _collect_urls(allowed_urls, res)
+        for f in res.get("files") or []:
+            if str(f.get("path", "")).endswith(".py"):
+                by_path.setdefault(f["path"], f)
+    if not by_path:
         return None
+    files = list(by_path.values())
 
     def score(f: dict) -> float:
         path = f["path"].lower()
         parts = path.split("/")
         stem = parts[-1]
-        s = 3.0 * sum(k in path for k in kws)
-        s += 2.0 if any(w in stem for w in _CORE_NAMES) else 0.0
-        s -= 4.0 if any(p in _NON_CORE_DIRS or p.startswith("test_") for p in parts) else 0.0
-        s -= 3.0 if stem in ("setup.py", "__init__.py", "conftest.py") else 0.0
+        base = stem.removesuffix(".py")
+        stem_toks = set(re.findall(r"[a-z0-9]+", base))
+        dir_toks = set(re.findall(r"[a-z0-9]+", "/".join(parts[:-1])))
+        s = 3.0 * len(stem_toks & kws) + 0.5 * len((dir_toks - stem_toks) & kws)
+        s -= 0.3 * len(stem_toks - kws)          # tie-break: vision_transformer.py beats vision_transformer_hybrid.py
+        s += 3.0 if (stem_toks & set(_METHOD_NAMES)) else 0.0
+        s += 1.5 if (stem_toks & set(_CORE_NAMES)) else 0.0
+        if (stem_toks & set(_BACKBONE_NAMES)) and not (kws & set(_BACKBONE_NAMES)):
+            s -= 1.5
+        if stem.startswith("_"):
+            s -= 3.5
+        if any(t.startswith(_UTILITY_PREFIXES) for t in stem_toks):
+            s -= 3.0
+        if any(p in _NON_CORE_DIRS or p.startswith("test_") for p in parts[:-1]) or stem.startswith("test_"):
+            s -= 4.0
         return s - 0.1 * len(parts)
 
     return max(files, key=score)                  # max() keeps the search's order among equal scores
 
 
+_LIST_REPO_WORDS = frozenset({
+    "awesome", "papers", "daily", "arxiv", "list", "survey", "reading", "curated", "collection",
+})
+
+
+def _pick_repo(repos: list[dict], query: str, cites_arxiv: set[str] | None = None) -> dict:
+    """Rank candidate GitHub repos by keyword overlap in repo name/description + log(stars) + a modest bonus for
+    repos whose README cites the paper's arXiv ID. Citing repos still need >= 1 title keyword (filtering out daily
+    arXiv listing repos like coronavirus_data_every_day), keyword-only repos need >= 2 when citing repos exist,
+    and paper-listing/awesome repos are penalised."""
+    kws = {k.lower() for k in _keywords(query, 8).split()}
+    cited = {n.lower() for n in (cites_arxiv or ())}
+
+    def toks(r: dict) -> tuple[str, set[str], set[str]]:
+        name = str(r.get("name") or "").lower()
+        return (
+            name,
+            set(re.findall(r"[a-z0-9]+", name)),
+            set(re.findall(r"[a-z0-9]+", str(r.get("description") or "").lower())),
+        )
+
+    pool = repos
+    if kws:
+        # Citing repos still need >= 1 title keyword so daily arXiv listing repos don't qualify automatically.
+        # When any qualifying citing repo exists, keyword-only repos must match >= 2 keywords (if query has >= 2).
+        valid_cited = [r for r in repos if (t := toks(r))[0] in cited and len((t[1] | t[2]) & kws) >= 1]
+        min_kw = 2 if (valid_cited and len(kws) >= 2) else 1
+        qualified = [
+            r for r in repos
+            if ((t := toks(r))[0] in cited and len((t[1] | t[2]) & kws) >= 1)
+            or (t[0] not in cited and len((t[1] | t[2]) & kws) >= min_kw)
+        ]
+        if qualified:
+            pool = qualified
+
+    def score(r: dict) -> float:
+        name, name_toks, desc_toks = toks(r)
+        stars = max(0, int(r.get("stars") or 0))
+        list_penalty = -4.0 if (name_toks & _LIST_REPO_WORDS) else 0.0
+        return (
+            3.0 * len(name_toks & kws)
+            + 1.0 * len(desc_toks & kws)
+            + 0.6 * math.log1p(stars)
+            + (1.0 if name in cited else 0.0)
+            + list_penalty
+        )
+
+    return max(pool, key=score)
+
+
+def _resolve_canonical_paper(topic: str, allowed_urls: list[str]) -> dict | None:
+    """Resolve a topic (e.g. 'ViT', 'RoPE', 'Rotary Position Embedding', 'Flow Matching') to the most-cited matching
+    arXiv paper via Semantic Scholar / OpenAlex. Matches against title OR abstract (so 'ViT' hits 'An Image is Worth
+    16x16 Words' and 'RoPE' hits 'RoFormer') while ranking survey/review/overview/tutorial papers down."""
+    want = {w.lower() for w in _WORD.findall(topic or "") if w.lower() not in _KW_STOP}
+    if not want:
+        return None
+    res = tools.find_canonical_paper(topic, max_results=8)
+    if res.get("status") != "ok" or not res.get("papers"):
+        return None
+    _collect_urls(allowed_urls, res)
+
+    candidates: list[tuple[float, dict]] = []
+    only_word = next(iter(want)) if len(want) == 1 else ""
+    for p in res["papers"]:
+        title = str(p.get("title") or "")
+        abstract = str(p.get("abstract") or "")
+        title_toks = {w.lower() for w in _WORD.findall(title)}
+        abs_toks = {w.lower() for w in _WORD.findall(abstract)}
+        all_toks = title_toks | abs_toks
+        cites = int(p.get("citations") or 0)
+
+        matched = False
+        if len(want) >= 2:
+            matched = (
+                len(want & title_toks) >= 0.6 * len(want)
+                or want <= all_toks
+                or (not abstract.strip() and bool(p.get("matched_query")) and cites >= 1000)
+            )
+        else:
+            in_title = only_word in title_toks or f"{only_word}s" in title_toks
+            in_abs = only_word in abs_toks or f"{only_word}s" in abs_toks
+            defines_acronym = bool(re.search(rf"\(\s*{re.escape(only_word)}s?\s*\)", abstract, re.I))
+            if (
+                (in_title and cites >= 100)
+                or (in_abs and (cites >= 1000 or (defines_acronym and cites >= 100)))
+                or (not abstract.strip() and bool(p.get("matched_query")) and cites >= 1000)
+            ):
+                matched = True
+        if not matched:
+            continue
+
+        is_survey = bool(title_toks & _SURVEY_WORDS)
+        eff_cites = cites * (0.05 if is_survey else 1.0)
+        candidates.append((eff_cites, p))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
 def _fetch_top_github_implementation(
-    query: str, allowed_urls: list[str], ctx, arxiv_id: str = ""
+    query: str, allowed_urls: list[str], ctx, arxiv_id: str = "", focus: str = ""
 ) -> tuple[str, list[str]]:
-    """Find the paper's implementation on GitHub and safely read its README + the most likely core Python file.
-    With an arXiv ID, first look for repos whose README cites that ID (official/faithful implementations);
-    otherwise (or if none) search a short keyword form of the title. The choice is logged as a visible step."""
+    """Find the paper's implementation on GitHub and safely read its README + the most likely method/core Python file.
+    Merges repos whose README cites `arxiv_id` with a concise 2-word keyword search so canonical implementations that
+    cite a follow-up paper (e.g. facebookresearch/flow_matching) are included alongside direct-citation repos."""
     ctx.check_cancel()
-    gh: dict = {}
-    how = ""
+    by_name: dict[str, dict] = {}
+    cites_arxiv: set[str] = set()
+    how_parts: list[str] = []
     if arxiv_id:
-        gh = tools.github_search(f"{arxiv_id} in:readme language:python", max_results=4)
-        _collect_urls(allowed_urls, gh)
-        how = f"README cites arXiv:{arxiv_id}"
-    if gh.get("status") != "ok" or not gh.get("repos"):
-        kw = _keywords(query)
-        gh = tools.github_search(f"{kw} language:python", max_results=4)
-        _collect_urls(allowed_urls, gh)
-        how = f"keyword search '{kw}'"
-    if gh.get("status") != "ok" or not gh.get("repos"):
-        ctx.step("No matching GitHub repository found", status="error", detail=how)
+        gh_arx = tools.github_search(f"{arxiv_id} in:readme language:python", max_results=6)
+        _collect_urls(allowed_urls, gh_arx)
+        if gh_arx.get("status") == "ok":
+            for r in gh_arx.get("repos") or []:
+                key = str(r.get("name") or "").lower()
+                if key:
+                    by_name.setdefault(key, r)
+                    cites_arxiv.add(key)
+            if cites_arxiv:
+                how_parts.append(f"README cites arXiv:{arxiv_id}")
+    kw = _keywords(query, 2)
+    if kw:
+        gh_kw = tools.github_search(f"{kw} language:python", max_results=6)
+        _collect_urls(allowed_urls, gh_kw)
+        if gh_kw.get("status") == "ok" and gh_kw.get("repos"):
+            for r in gh_kw["repos"]:
+                key = str(r.get("name") or "").lower()
+                if key:
+                    by_name.setdefault(key, r)
+            how_parts.append(f"keyword search '{kw}'")
+    if not by_name:
+        ctx.step("No matching GitHub repository found", status="error", detail="; ".join(how_parts) or query[:60])
         return "(no matching GitHub repositories found)", []
 
-    repos = gh["repos"]
+    repos = list(by_name.values())
     gh_links = [r["url"] for r in repos if r.get("url")]
     lines = [
         f"- {r['name']} ({r.get('stars', 0)}★) {r['url']}: {r.get('description', '')}"
         for r in repos
     ]
-    top_repo = repos[0]["name"]
-    others = ", ".join(r["name"] for r in repos[1:4])
-    ctx.step(f"Chose GitHub repo {top_repo} ({repos[0].get('stars', 0)}★, {how})",
+    chosen = _pick_repo(repos, query, cites_arxiv=cites_arxiv)
+    top_repo = chosen["name"]
+    how = (f"README cites arXiv:{arxiv_id}" if top_repo.lower() in cites_arxiv
+           else (f"keyword search '{kw}'" if kw else "; ".join(how_parts)))
+    kept: list[str] = []
+    for r in repos:
+        if r["name"] == top_repo:
+            continue
+        if kept and len(", ".join([*kept, r["name"]])) > 180:
+            break
+        kept.append(r["name"])
+    others = ", ".join(kept)
+    ctx.step(f"Chose GitHub repo {top_repo} ({chosen.get('stars', 0)}★, {how})",
              detail=f"other candidates: {others}" if others else "")
 
     # Strict allow-list: only read from `top_repo`, which came directly from github_search above
@@ -334,7 +498,7 @@ def _fetch_top_github_implementation(
         _flag_untrusted("github_readme", readme["content"])
         lines.append(f"\n--- {top_repo}/README.md ({readme['url']}) ---\n{readme['content'][:3500]}")
 
-    cf = _pick_code_file(top_repo, query, allowed_urls)
+    cf = _pick_code_file(top_repo, query, allowed_urls, focus=focus)
     if cf:
         ctx.step(f"Reading {top_repo}/{cf['path']}")
         fres = tools.github_read_file(top_repo, cf["path"])
@@ -387,23 +551,31 @@ def run_paper_to_code(params: dict, ctx) -> dict:
     if not paper_id and topic:
         ctx.check_cancel()
         ctx.step("Searching arXiv for the paper")
-        arx_s = tools.arxiv_search(topic, max_results=4)
-        _collect_urls(allowed_urls, arx_s)
-        if arx_s.get("status") == "ok" and arx_s.get("papers"):
-            pick = _pick_paper(arx_s["papers"], topic)
-            top_p = arx_s["papers"][pick]
-            paper_id = top_p.get("arxiv_id") or ""
-            paper_title = top_p.get("title") or topic
-            others = "; ".join(p.get("title", "")[:60] for i, p in enumerate(arx_s["papers"]) if i != pick)
+        canon = _resolve_canonical_paper(topic, allowed_urls)
+        if canon:
+            paper_id = canon["arxiv_id"]
+            paper_title = canon["title"]
             ctx.step(f"Chose arXiv paper: {paper_title[:90]} (arXiv:{paper_id})",
-                     detail=f"other candidates: {others}" if others else "")
-            by_node.append({"node": "arxiv_researcher", "found": {"links": guards.source_urls(arx_s), "files": []}})
-            sections.append(
-                "ARXIV SEARCH RESULTS:\n" + "\n".join(
-                    f"- {p['title']} ({p['authors']}, {p['year']}) {p['url']}\n  Abstract: {p['abstract'][:1200]}"
-                    for p in arx_s["papers"]
+                     detail=f"{canon.get('citations', 0):,} citations")
+            by_node.append({"node": "arxiv_researcher", "found": {"links": [canon["url"]], "files": []}})
+        else:
+            arx_s = tools.arxiv_search(topic, max_results=4)
+            _collect_urls(allowed_urls, arx_s)
+            if arx_s.get("status") == "ok" and arx_s.get("papers"):
+                pick = _pick_paper(arx_s["papers"], topic)
+                top_p = arx_s["papers"][pick]
+                paper_id = top_p.get("arxiv_id") or ""
+                paper_title = top_p.get("title") or topic
+                others = "; ".join(p.get("title", "")[:60] for i, p in enumerate(arx_s["papers"]) if i != pick)
+                ctx.step(f"Chose arXiv paper: {paper_title[:90]} (arXiv:{paper_id})",
+                         detail=f"other candidates: {others}" if others else "")
+                by_node.append({"node": "arxiv_researcher", "found": {"links": guards.source_urls(arx_s), "files": []}})
+                sections.append(
+                    "ARXIV SEARCH RESULTS:\n" + "\n".join(
+                        f"- {p['title']} ({p['authors']}, {p['year']}) {p['url']}\n  Abstract: {p['abstract'][:1200]}"
+                        for p in arx_s["papers"]
+                    )
                 )
-            )
 
     if paper_id:
         ctx.check_cancel()
@@ -425,9 +597,11 @@ def run_paper_to_code(params: dict, ctx) -> dict:
             "links": list(dict.fromkeys(guards.source_urls(read_res) + guards.source_urls(cits))), "files": []
         }})
 
-    search_query = topic or paper_title or paper_id
+    search_query = paper_title or topic or paper_id
     ctx.step("Searching GitHub implementations")
-    gh_text, gh_links = _fetch_top_github_implementation(search_query, allowed_urls, ctx, arxiv_id=paper_id)
+    gh_text, gh_links = _fetch_top_github_implementation(
+        search_query, allowed_urls, ctx, arxiv_id=paper_id, focus=focus
+    )
     sections.append(f"GITHUB IMPLEMENTATIONS:\n{gh_text}")
     if gh_links:
         by_node.append({"node": "github_researcher", "found": {"links": gh_links, "files": []}})
@@ -510,6 +684,7 @@ def run_code_auditor(params: dict, ctx) -> dict:
 
     ref_label = ref_topic or raw_aid
     ref_aid = ""
+    ref_title = ""
     if raw_aid:
         parsed = tools._parse_arxiv_id(raw_aid)
         if not parsed:
@@ -519,6 +694,8 @@ def run_code_auditor(params: dict, ctx) -> dict:
         ctx.step(f"Reading reference paper arXiv:{parsed[1]}")
         arx_read = tools.arxiv_read_paper(parsed[1], query=project_query or ref_topic, max_sections=4)
         _collect_urls(allowed_urls, arx_read)
+        if arx_read.get("title"):
+            ref_title = arx_read["title"]
         arx_txt = _format_arxiv_sections(arx_read)
         _flag_untrusted("audit_arxiv", arx_txt)
         sections.append(f"REFERENCE PAPER:\n{arx_txt}")
@@ -527,23 +704,46 @@ def run_code_auditor(params: dict, ctx) -> dict:
     else:
         ctx.check_cancel()
         ctx.step("Searching arXiv for reference specification")
-        arx_s = tools.arxiv_search(ref_topic, max_results=3)
-        _collect_urls(allowed_urls, arx_s)
-        if arx_s.get("status") == "ok" and arx_s.get("papers"):
-            sections.append(
-                "REFERENCE PAPERS:\n" + "\n".join(
-                    f"- {p['title']} ({p['authors']}, {p['year']}) {p['url']}\n  Abstract: {p['abstract'][:1400]}"
-                    for p in arx_s["papers"]
+        canon = _resolve_canonical_paper(ref_topic, allowed_urls)
+        if canon:
+            ref_aid = canon["arxiv_id"]
+            ref_title = canon["title"]
+            ctx.step(f"Chose arXiv paper: {ref_title[:90]} (arXiv:{ref_aid})",
+                     detail=f"{canon.get('citations', 0):,} citations")
+            arx_read = tools.arxiv_read_paper(ref_aid, query=project_query or ref_topic, max_sections=3)
+            _collect_urls(allowed_urls, arx_read)
+            if arx_read.get("status") == "ok":
+                arx_txt = _format_arxiv_sections(arx_read)
+                _flag_untrusted("audit_arxiv", arx_txt)
+                sections.append(f"REFERENCE PAPER:\n{arx_txt}")
+            by_node.append({"node": "arxiv_researcher", "found": {"links": [canon["url"]], "files": []}})
+        else:
+            arx_s = tools.arxiv_search(ref_topic, max_results=3)
+            _collect_urls(allowed_urls, arx_s)
+            if arx_s.get("status") == "ok" and arx_s.get("papers"):
+                pick = _pick_paper(arx_s["papers"], ref_topic)
+                top_p = arx_s["papers"][pick]
+                want = {w.lower() for w in _WORD.findall(ref_topic or "") if w.lower() not in _KW_STOP}
+                have = {w.lower() for w in _WORD.findall(str(top_p.get("title") or ""))}
+                if len(want) >= 2 and len(want & have) >= 0.8 * len(want):
+                    ref_aid = top_p.get("arxiv_id") or ""
+                    ref_title = top_p.get("title") or ""
+                sections.append(
+                    "REFERENCE PAPERS:\n" + "\n".join(
+                        f"- {p['title']} ({p['authors']}, {p['year']}) {p['url']}\n  Abstract: {p['abstract'][:1400]}"
+                        for p in arx_s["papers"]
+                    )
                 )
-            )
-            by_node.append({"node": "arxiv_researcher", "found": {"links": guards.source_urls(arx_s), "files": []}})
+                by_node.append({"node": "arxiv_researcher", "found": {"links": guards.source_urls(arx_s), "files": []}})
 
     ctx.check_cancel()
     ctx.step("Checking your notes & canonical GitHub reference")
-    notes_res = tools.search_local_notes(ref_label, top_k=5)
+    notes_res = tools.search_local_notes(ref_title or ref_label, top_k=5)
     _collect_hits(source_hits, notes_res)
     sections.append(f"MY NOTES ON REFERENCE:\n{_format_notes_hits(notes_res)}")
-    gh_text, gh_links = _fetch_top_github_implementation(ref_label, allowed_urls, ctx, arxiv_id=ref_aid)
+    gh_text, gh_links = _fetch_top_github_implementation(
+        ref_title or ref_label, allowed_urls, ctx, arxiv_id=ref_aid, focus=project_query or ref_topic
+    )
     sections.append(f"CANONICAL GITHUB REFERENCE:\n{gh_text}")
     if gh_links:
         by_node.append({"node": "github_researcher", "found": {"links": gh_links, "files": []}})
@@ -1228,6 +1428,7 @@ def run_repro_blueprint(params: dict, ctx) -> dict:
     by_node: list[dict] = []
     sections: list[str] = []
     paper_id = ""
+    paper_title = ""
     label = algorithm
 
     if raw_aid:
@@ -1240,19 +1441,27 @@ def run_repro_blueprint(params: dict, ctx) -> dict:
     elif algorithm:
         ctx.check_cancel()
         ctx.step(f"Searching arXiv for '{algorithm}'")
-        arx_s = tools.arxiv_search(algorithm, max_results=3)
-        _collect_urls(allowed_urls, arx_s)
-        if arx_s.get("status") == "ok" and arx_s.get("papers"):
-            pick = _pick_paper(arx_s["papers"], algorithm)
-            paper_id = arx_s["papers"][pick].get("arxiv_id") or ""
-            others = "; ".join(p.get("title", "")[:60] for i, p in enumerate(arx_s["papers"]) if i != pick)
-            ctx.step(f"Chose arXiv paper: {arx_s['papers'][pick].get('title', '')[:90]} (arXiv:{paper_id})",
-                     detail=f"other candidates: {others}" if others else "")
-            sections.append(
-                "ARXIV PAPERS:\n" + "\n".join(
-                    f"- {p['title']} ({p['year']}) {p['url']}: {p['abstract'][:1000]}" for p in arx_s["papers"]
+        canon = _resolve_canonical_paper(algorithm, allowed_urls)
+        if canon:
+            paper_id = canon["arxiv_id"]
+            paper_title = canon["title"]
+            ctx.step(f"Chose arXiv paper: {paper_title[:90]} (arXiv:{paper_id})",
+                     detail=f"{canon.get('citations', 0):,} citations")
+        else:
+            arx_s = tools.arxiv_search(algorithm, max_results=3)
+            _collect_urls(allowed_urls, arx_s)
+            if arx_s.get("status") == "ok" and arx_s.get("papers"):
+                pick = _pick_paper(arx_s["papers"], algorithm)
+                paper_id = arx_s["papers"][pick].get("arxiv_id") or ""
+                paper_title = arx_s["papers"][pick].get("title") or ""
+                others = "; ".join(p.get("title", "")[:60] for i, p in enumerate(arx_s["papers"]) if i != pick)
+                ctx.step(f"Chose arXiv paper: {paper_title[:90]} (arXiv:{paper_id})",
+                         detail=f"other candidates: {others}" if others else "")
+                sections.append(
+                    "ARXIV PAPERS:\n" + "\n".join(
+                        f"- {p['title']} ({p['year']}) {p['url']}: {p['abstract'][:1000]}" for p in arx_s["papers"]
+                    )
                 )
-            )
 
     if paper_id:
         ctx.check_cancel()
@@ -1262,13 +1471,18 @@ def run_repro_blueprint(params: dict, ctx) -> dict:
         arx_txt = _format_arxiv_sections(read_res)
         _flag_untrusted("repro_arxiv", arx_txt)
         sections.append(f"PAPER SPECIFICATION:\n{arx_txt}")
+        if read_res.get("title"):
+            paper_title = read_res["title"]
         if not label:
-            label = read_res.get("title") or f"arXiv:{paper_id}"
+            label = paper_title or f"arXiv:{paper_id}"
         if arx_urls := [u for u in allowed_urls if "arxiv.org" in u]:
             by_node.append({"node": "arxiv_researcher", "found": {"links": arx_urls, "files": []}})
 
     ctx.step("Finding canonical GitHub reference implementation")
-    gh_text, gh_links = _fetch_top_github_implementation(label, allowed_urls, ctx, arxiv_id=paper_id)
+    gh_query = paper_title or label
+    gh_text, gh_links = _fetch_top_github_implementation(
+        gh_query, allowed_urls, ctx, arxiv_id=paper_id, focus=algorithm
+    )
     sections.append(f"GITHUB REFERENCE:\n{gh_text}")
     if gh_links:
         by_node.append({"node": "github_researcher", "found": {"links": gh_links, "files": []}})

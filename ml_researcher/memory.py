@@ -24,8 +24,18 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
-from .config import (EMBED_DIM, EMBED_MODEL, MEMORY_CANDIDATES, MEMORY_DECAY, MEMORY_FILE, MEMORY_REFLECT_AT,
-                     MEMORY_TOP_K, MEMORY_WEIGHTS, read_json, write_json)
+from .config import (
+    EMBED_DIM,
+    EMBED_MODEL,
+    MEMORY_CANDIDATES,
+    MEMORY_DECAY,
+    MEMORY_FILE,
+    MEMORY_REFLECT_AT,
+    MEMORY_TOP_K,
+    MEMORY_WEIGHTS,
+    read_json,
+    write_json,
+)
 from .embeddings import embed
 from .llm import RESEARCH_LLM, structured
 from .prompts import prompt
@@ -182,7 +192,7 @@ def context(query: str) -> tuple[str, list]:
     if not facts and not memories:
         return "", []
     lines = [f"- {k}: {v}" for k, v in facts.items()]
-    days = lambda t: f"{(time.time() - t) / 86400:.0f} d ago"                       # noqa: E731
+    days = lambda t: f"{(time.time() - t) / 86400:.0f} d ago"
     lines += [f"- [{m['kind']}, importance {m['importance']}, {days(m['created'])}] {m['text']}" for m in memories]
     block = ("WHAT I REMEMBER ABOUT YOU (from earlier conversations):\n<memory>\n" + "\n".join(lines)
              + "\n</memory>\n" + prompt("MEMORY_USE"))

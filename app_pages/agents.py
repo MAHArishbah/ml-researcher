@@ -452,10 +452,22 @@ def runs_panel():
 
             if steps := job.get("steps"):
                 with st.expander(f"Steps ({len(steps)})", expanded=job["status"] == "running"):
-                    for s in steps:
+                    for idx, s in enumerate(steps):
                         mark = "✓" if s.get("status") == "ok" else "✗"
-                        det = f" — `{s['detail']}`" if s.get("detail") else ""
-                        st.write(f"{mark} {s.get('step', '')}{det}")
+                        step_lbl = s.get("step", "")
+                        detail = s.get("detail") or ""
+                        if step_lbl == "Saved result thread" and detail:
+                            if st.button(
+                                f"{mark} {step_lbl} — {detail}  ↗",
+                                key=f"open_step_{job['id']}_{idx}",
+                                type="tertiary",
+                                help="Open this result thread in Chat",
+                            ):
+                                st.session_state.thread = detail
+                                st.switch_page("app_pages/researcher.py")
+                        else:
+                            det = f" — `{detail}`" if detail else ""
+                            st.write(f"{mark} {step_lbl}{det}")
 
 
 runs_panel()

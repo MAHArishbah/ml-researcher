@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import html
 import json
 import re
@@ -12,6 +13,11 @@ import lxml.etree
 import requests
 from googleapiclient.discovery import build
 
+try:
+    from youtube_transcript_api import YouTubeTranscriptApi as _YouTubeTranscriptApi
+except ImportError:
+    _YouTubeTranscriptApi = None
+
 from . import codeindex, expand, hybrid, urlreader, vectordb
 from .config import GITHUB_TOKEN, MULTI_QUERY, NEIGHBOR_HITS, VECTOR_BACKEND, YOUTUBE_API_KEY
 
@@ -24,6 +30,7 @@ _YT_URL_ID = re.compile(r"(?:youtube\.com/watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11
 
 ARXIV_API_GAP_S = 3.0      # arXiv API terms of use: no more than one request every 3 seconds
 S2_GAP_S = 1.1             # Semantic Scholar's shared unauthenticated pool rejects bursts (HTTP 429)
+YOUTUBE_GAP_S = 1.0        # space back-to-back YouTube transcript fetches gently
 _pace_lock = threading.Lock()
 _next_slot: dict[str, float] = {}
 
@@ -206,6 +213,117 @@ def arxiv_citations(arxiv_id: str, direction: str = "both", max_results: int = 5
     return res
 
 
+def _openalex_abstract(inv_index) -> str:
+    """Reconstruct plain abstract text from OpenAlex's `abstract_inverted_index` dict."""
+    if not isinstance(inv_index, dict):
+        return ""
+    pos: dict[int, str] = {}
+    for word, slots in inv_index.items():
+        if isinstance(slots, list):
+            for idx in slots:
+                if isinstance(idx, int):
+                    pos[idx] = str(word)
+    return " ".join(pos[k] for k in sorted(pos))[:2000]
+
+
+def find_canonical_paper(query: str, max_results: int = 8) -> dict:
+    """Find the most-cited arXiv paper matching an ML topic via Semantic Scholar (with OpenAlex CS topics fallback
+    when S2's unauthenticated pool returns 429). Includes abstracts and emits only https://arxiv.org/abs/<id> URLs."""
+    q = (query or "").strip()
+    if not q:
+        return {"status": "error", "message": "Empty paper query."}
+    cap = min(max(int(max_results), 1), 10)
+    headers = {"User-Agent": "ml-researcher/1.0"}
+    papers: list[dict] = []
+    source = ""
+
+    # 1) Try Semantic Scholar paper search (same API & pacing as arxiv_citations)
+    with contextlib.suppress(Exception):
+        _pace("semantic_scholar", S2_GAP_S)
+        r = requests.get(
+            "https://api.semanticscholar.org/graph/v1/paper/search",
+            params={"query": q, "limit": cap, "fields": "title,year,citationCount,externalIds,authors,abstract"},
+            headers=headers,
+            timeout=12,
+        )
+        if getattr(r, "status_code", 0) == 200:
+            for it in r.json().get("data") or []:
+                if not isinstance(it, dict) or not it.get("title"):
+                    continue
+                ext = it.get("externalIds") or {}
+                aid = ext.get("ArXiv") if isinstance(ext, dict) else None
+                parsed = _parse_arxiv_id(str(aid)) if aid else None
+                if not parsed:
+                    continue
+                authors = ", ".join(
+                    str(a.get("name", "")) for a in (it.get("authors") or [])[:5] if isinstance(a, dict)
+                )
+                papers.append({
+                    "arxiv_id": parsed[1],
+                    "title": str(it["title"])[:240],
+                    "abstract": str(it.get("abstract") or "")[:2000],
+                    "authors": authors,
+                    "year": it.get("year"),
+                    "citations": int(it.get("citationCount") or 0),
+                    "url": f"https://arxiv.org/abs/{parsed[1]}",
+                })
+            if papers:
+                source = "semantic_scholar"
+
+    # 2) Fallback: OpenAlex works API (Computer Science topic field) when S2 returns 429 or no arXiv hits
+    if not papers:
+        safe_q = re.sub(r"[,:|!()]+", " ", q).strip()
+        oa_attempts = [
+            {"filter": f"title_and_abstract.search:{safe_q},primary_topic.field.id:fields/17",
+             "sort": "cited_by_count:desc", "per-page": cap},
+            {"search": q, "filter": "primary_topic.field.id:fields/17", "per-page": cap},
+        ]
+        try:
+            for idx, params in enumerate(oa_attempts):
+                _pace("openalex", 0.5)
+                r = requests.get("https://api.openalex.org/works", params=params, headers=headers, timeout=12)
+                r.raise_for_status()
+                for w in r.json().get("results") or []:
+                    if not isinstance(w, dict) or not w.get("title"):
+                        continue
+                    locs = [w.get("primary_location") or {}, *(w.get("locations") or [])]
+                    parsed = None
+                    for loc in locs:
+                        if not isinstance(loc, dict):
+                            continue
+                        lp = str(loc.get("landing_page_url") or "")
+                        if "arxiv.org" in lp.lower() and (p := _parse_arxiv_id(lp)):
+                            parsed = p
+                            break
+                    if not parsed:
+                        continue
+                    auths = [
+                        str((a.get("author") or {}).get("display_name") or "")
+                        for a in (w.get("authorships") or [])[:5]
+                        if isinstance(a, dict)
+                    ]
+                    papers.append({
+                        "arxiv_id": parsed[1],
+                        "title": str(w["title"])[:240],
+                        "abstract": _openalex_abstract(w.get("abstract_inverted_index")),
+                        "matched_query": idx == 0,  # title_and_abstract.search already confirmed match
+                        "authors": ", ".join(a for a in auths if a),
+                        "year": w.get("publication_year"),
+                        "citations": int(w.get("cited_by_count") or 0),
+                        "url": f"https://arxiv.org/abs/{parsed[1]}",
+                    })
+                if papers:
+                    source = "openalex"
+                    break
+        except Exception as e:
+            return {"status": "error", "message": f"Canonical paper lookup failed: {e}"}
+
+    if not papers:
+        return {"status": "ok", "source": source or "none", "papers": []}
+    papers.sort(key=lambda p: int(p.get("citations") or 0), reverse=True)
+    return {"status": "ok", "source": source, "papers": papers}
+
+
 def search_local_notes(query: str, top_k: int = 5, file_type: str = "") -> dict:
     """Search the user's own PDFs, Word documents, Markdown notes, power point presentations (semantic + keyword).
 
@@ -298,6 +416,46 @@ def github_code_search(query: str, repo: str = "", max_results: int = 5) -> dict
         return {"status": "ok", "files": files}
     except Exception as e:
         return {"status": "error", "message": str(e)}
+
+
+def github_list_files(repo: str, path: str = "") -> dict:
+    """List non-secret files at the top level (or a subdirectory) of a GitHub repo via the contents API."""
+    clean_repo = (repo or "").strip().strip("/")
+    if not _REPO_NAME.match(clean_repo):
+        return {"status": "error", "message": "Invalid repo; expected 'owner/name'."}
+    clean_path = (path or "").strip().strip("/")
+    if clean_path and (
+        ".." in clean_path.split("/")
+        or "\\" in clean_path
+        or "://" in clean_path
+        or any(ch in clean_path for ch in "?#%")
+        or any(ord(ch) < 32 for ch in clean_path)
+    ):
+        return {"status": "error", "message": f"Refused unsafe directory path '{path}'."}
+    endpoint = (
+        f"https://api.github.com/repos/{clean_repo}/contents/{quote(clean_path, safe='/')}"
+        if clean_path else f"https://api.github.com/repos/{clean_repo}/contents"
+    )
+    try:
+        r = requests.get(endpoint, headers=_github_headers(), timeout=20)
+        r.raise_for_status()
+        payload = r.json()
+    except Exception as e:
+        return {"status": "error", "message": f"Could not list files in {clean_repo}: {e}"}
+    if not isinstance(payload, list):
+        return {"status": "ok", "files": []}
+    files = []
+    for it in payload:
+        if not isinstance(it, dict) or it.get("type") != "file":
+            continue
+        fpath = str(it.get("path") or "")
+        html_url = str(it.get("html_url") or "")
+        if not fpath or codeindex.is_secret_file(Path(fpath)):
+            continue
+        if not html_url.startswith("https://github.com/"):
+            continue
+        files.append({"repo": clean_repo, "path": fpath, "url": html_url})
+    return {"status": "ok", "files": files}
 
 
 def github_read_file(repo: str, path: str = "README.md") -> dict:
@@ -447,8 +605,13 @@ def _extract_caption_track_url(watch_html: str) -> str | None:
 
 
 def _parse_timedtext_xml(xml_bytes: bytes) -> list[tuple[int, str]]:
+    if not (xml_bytes or b"").strip():
+        return []
     parser = lxml.etree.XMLParser(resolve_entities=False, no_network=True, recover=True)
-    root = lxml.etree.fromstring(xml_bytes, parser=parser)
+    try:
+        root = lxml.etree.fromstring(xml_bytes, parser=parser)
+    except lxml.etree.XMLSyntaxError:
+        return []
     if root is None:
         return []
     cues: list[tuple[int, str]] = []
@@ -472,6 +635,66 @@ def _parse_timedtext_xml(xml_bytes: bytes) -> list[tuple[int, str]]:
     return cues
 
 
+def _cues_from_snippets(snippets) -> list[tuple[int, str]]:
+    cues: list[tuple[int, str]] = []
+    for item in snippets or ():
+        start = item.get("start") if isinstance(item, dict) else getattr(item, "start", None)
+        raw_text = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
+        if start is None or raw_text is None:
+            continue
+        try:
+            sec = max(0, int(float(start)))
+        except (TypeError, ValueError):
+            continue
+        txt = html.unescape(" ".join(str(raw_text).split())).strip()
+        if txt:
+            cues.append((sec, txt))
+    return cues
+
+
+def _fetch_transcript_via_api(vid: str) -> list[tuple[int, str]]:
+    api = _YouTubeTranscriptApi()
+    try:
+        snippets = api.fetch(vid, languages=("en", "en-US", "en-GB"))
+    except Exception as e:
+        if type(e).__name__ != "NoTranscriptFound" or not hasattr(api, "list"):
+            raise
+        first = next(iter(api.list(vid)), None)
+        if first is None:
+            raise
+        if getattr(first, "is_translatable", False) and hasattr(first, "translate"):
+            first = first.translate("en")
+        snippets = first.fetch()
+    return _cues_from_snippets(snippets)
+
+
+def _fetch_transcript_via_scraper(vid: str) -> tuple[list[tuple[int, str]], str | None]:
+    _, watch_bytes, _ = urlreader._download(f"https://www.youtube.com/watch?v={vid}")
+    track_url = _extract_caption_track_url(watch_bytes.decode("utf-8", errors="ignore"))
+    if not track_url or not _is_youtube_https(track_url):
+        return [], "No public English captions available for this video."
+    _, xml_bytes, _ = urlreader._download(track_url, extra_types=urlreader.XML_TYPES)   # served as text/xml
+    return _parse_timedtext_xml(xml_bytes), None
+
+
+def _transcript_error_message(exc: Exception) -> str:
+    name = type(exc).__name__
+    raw = str(exc) or ""
+    low = raw.lower()
+    if name == "TranscriptsDisabled":
+        return "Captions are disabled for this video."
+    if name == "NoTranscriptFound":
+        return "No public captions are available for this video."
+    if name == "VideoUnavailable":
+        return "This YouTube video is unavailable."
+    if name in ("RequestBlocked", "IpBlocked"):
+        return "YouTube temporarily blocked caption requests from this network."
+    if "document is empty" in low or "no element found" in low or name in ("XMLSyntaxError", "ParseError"):
+        return "YouTube returned an empty caption track (captions may be unavailable or blocked for this video)."
+    first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), name)
+    return f"Transcript unavailable: {first_line[:200]}"
+
+
 def youtube_transcript(video_id: str, query: str = "", max_segments: int = 5) -> dict:
     """Fetch timestamped lecture transcript excerpts for a YouTube video returned by youtube_search.
 
@@ -486,17 +709,24 @@ def youtube_transcript(video_id: str, query: str = "", max_segments: int = 5) ->
         return {"status": "error", "message": "Invalid video_id; pass an 11-char ID from youtube_search."}
 
     try:
-        _, watch_bytes, _ = urlreader._download(f"https://www.youtube.com/watch?v={vid}")
-        track_url = _extract_caption_track_url(watch_bytes.decode("utf-8", errors="ignore"))
-        if not track_url or not _is_youtube_https(track_url):
-            return {"status": "error", "message": "No public English captions available for this video."}
-        _, xml_bytes, _ = urlreader._download(track_url, extra_types=urlreader.XML_TYPES)   # served as text/xml
-        cues = _parse_timedtext_xml(xml_bytes)
+        _pace("youtube", YOUTUBE_GAP_S)
+        if _YouTubeTranscriptApi is not None:
+            cues = _fetch_transcript_via_api(vid)
+        else:
+            cues, err_msg = _fetch_transcript_via_scraper(vid)
+            if err_msg:
+                return {"status": "error", "message": err_msg}
     except Exception as e:
-        return {"status": "error", "message": f"Transcript unavailable: {e}"}
+        return {"status": "error", "message": _transcript_error_message(e)}
 
     if not cues:
-        return {"status": "error", "message": "Caption track was empty."}
+        return {
+            "status": "error",
+            "message": (
+                "YouTube returned an empty caption track "
+                "(captions may be unavailable or blocked for this video)."
+            ),
+        }
 
     windows: list[dict] = []
     win_start, buf = cues[0][0], []

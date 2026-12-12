@@ -6,7 +6,7 @@ The same fields land in the local file and in Cloud Logging's jsonPayload.
 import json
 import logging
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 
 from .config import DATA_DIR, LOG_DIR, LOG_LEVEL, LOG_NAME, LOG_TO_GCP, private_dir, require_gcp_project
@@ -19,7 +19,7 @@ class JsonFormatter(logging.Formatter):
     """One JSON object per line: ts, level, logger, message + json_fields."""
 
     def format(self, record: logging.LogRecord) -> str:
-        entry = {"ts": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
+        entry = {"ts": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
                  "level": record.levelname, "logger": record.name, "message": record.getMessage()}
         entry.update(getattr(record, "json_fields", None) or {})
         if record.exc_info:

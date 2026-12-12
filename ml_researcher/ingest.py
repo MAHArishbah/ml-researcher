@@ -7,22 +7,24 @@ Run from /mnt/e/AI_ML/Prac/researchAgent:
     python -m ml_researcher.ingest --code     # your code -> the separate code index (CODE_DIRS from .env)
 """
 import argparse
+import contextlib
+import logging
 import operator
 import os
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Annotated
-from typing_extensions import TypedDict
+
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 from tqdm import tqdm
-import time
-import logging
+from typing_extensions import TypedDict
 
 from . import codeindex, ratelimit, vectordb
 from .config import CODE_DIRS, DOCS_DIR, FILE_WORKERS, VECTOR_BACKEND
-from .readers import to_wsl_path, walk
 from .logging_config import setup_logging
+from .readers import to_wsl_path, walk
 
 log = logging.getLogger("ml_researcher.ingest")
 STORE, WALK = vectordb, walk          # notes index by default; main() switches both for --code
@@ -46,10 +48,8 @@ def discover(state: IngestState) -> dict:
     files = []
     for root in state["roots"]:
         for p in WALK(Path(root)):
-            try:
+            with contextlib.suppress(OSError):
                 files.append({"path": str(p), "mtime": p.stat().st_mtime})
-            except OSError:
-                pass
     return {"files": files}
 
 def plan(state: IngestState) -> dict:

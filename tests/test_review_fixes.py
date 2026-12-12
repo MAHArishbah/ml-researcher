@@ -167,6 +167,69 @@ def test_download_accepts_xml_only_when_asked(monkeypatch):
         urlreader.read(url)                                             # /read still refuses XML
 
 
+def test_youtube_transcript_api_errors_and_scraper_fallback(monkeypatch):
+    from ml_researcher import urlreader
+
+    class TranscriptsDisabled(Exception):
+        pass
+
+    class DisabledApi:
+        def fetch(self, video_id, languages=("en",)):
+            raise TranscriptsDisabled("giant boilerplate with https://github.com/jdepoix/...")
+
+    monkeypatch.setattr(tools, "_YouTubeTranscriptApi", DisabledApi)
+    res = tools.youtube_transcript("kCc8FmEb1nY")
+    assert res["status"] == "error"
+    assert "disabled" in res["message"].lower()
+    assert "github.com" not in res["message"]
+
+    # Scraper fallback handles empty XML body without leaking lxml's "Document is empty"
+    monkeypatch.setattr(tools, "_YouTubeTranscriptApi", None)
+    watch = (
+        b'{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=kCc8FmEb1nY&lang=en",'
+        b'"languageCode":"en"}]}'
+    )
+
+    def fake_empty_xml(u, extra_types=()):
+        return (u, watch, "text/html") if "watch?v=" in u else (u, b"", "text/xml")
+
+    monkeypatch.setattr(urlreader, "_download", fake_empty_xml)
+    empty_res = tools.youtube_transcript("kCc8FmEb1nY")
+    assert empty_res["status"] == "error"
+    assert "document is empty" not in empty_res["message"].lower()
+    assert "empty caption track" in empty_res["message"].lower()
+
+
+def test_youtube_transcript_translates_non_english_when_translatable(monkeypatch):
+    class NoTranscriptFound(Exception):
+        pass
+
+    translated_to = []
+
+    class FakeTrack:
+        is_translatable = True
+
+        def translate(self, lang):
+            translated_to.append(lang)
+            return SimpleNamespace(fetch=lambda: [SimpleNamespace(start=5.0, text="Translated to English.")])
+
+        def fetch(self):
+            return [SimpleNamespace(start=5.0, text="Original non-English.")]
+
+    class NonEnglishApi:
+        def fetch(self, video_id, languages=("en",)):
+            raise NoTranscriptFound("no en")
+
+        def list(self, video_id):
+            return [FakeTrack()]
+
+    monkeypatch.setattr(tools, "_YouTubeTranscriptApi", NonEnglishApi)
+    res = tools.youtube_transcript("kCc8FmEb1nY")
+    assert res["status"] == "ok"
+    assert translated_to == ["en"]
+    assert "Translated to English." in res["segments"][0]["text"]
+
+
 # ------------------------------------------------------------------ researcher tool budget
 
 def _scripted_llm(calls: list[tuple[str, dict]]):
@@ -331,11 +394,44 @@ def test_keywords_paper_choice_and_code_file_ranking(monkeypatch):
     allowed: list[str] = []
     assert agents._pick_code_file("o/r", "Flow Matching", allowed)["path"] == "torchcfm/flow_matching.py"
 
+    # Method files (path/loss/solver/sampler) beat generic backbones (models/unet.py)
+    fm_files = {
+        '"nn.Module" language:python': [
+            {"repo": "o/fm", "path": "flow_matching/models/unet.py",
+             "url": "https://github.com/o/fm/blob/main/flow_matching/models/unet.py"},
+        ],
+        "def language:python": [
+            {"repo": "o/fm", "path": "flow_matching/path/path.py",
+             "url": "https://github.com/o/fm/blob/main/flow_matching/path/path.py"},
+            {"repo": "o/fm", "path": "flow_matching/utils.py",
+             "url": "https://github.com/o/fm/blob/main/flow_matching/utils.py"},
+        ],
+    }
+    monkeypatch.setattr(tools, "github_code_search",
+                        lambda q, repo="", max_results=8: {"status": "ok", "files": fm_files.get(q, [])})
+    picked_file = agents._pick_code_file(
+        "o/fm", "Flow Matching", [], focus="Derive conditional vector field and training loss"
+    )
+    assert picked_file["path"] == "flow_matching/path/path.py"
+
+    # Non-PyTorch (Keras/TF/JAX) repos without nn.Module still find code via def/class fallback,
+    # and private / profiling helpers inside a keyword-named folder (rope/_nvtx.py) are penalized
+    keras_files = {
+        "class language:python": [
+            {"repo": "o/roformer", "path": "rope/_nvtx.py",
+             "url": "https://github.com/o/roformer/blob/main/rope/_nvtx.py"},
+            {"repo": "o/roformer", "path": "train.py", "url": "https://github.com/o/roformer/blob/main/train.py"},
+        ],
+    }
+    monkeypatch.setattr(tools, "github_code_search",
+                        lambda q, repo="", max_results=8: {"status": "ok", "files": keras_files.get(q, [])})
+    assert agents._pick_code_file("o/roformer", "RoPE", [])["path"] == "train.py"
+
 
 def test_github_lookup_prefers_repos_citing_the_arxiv_id(monkeypatch):
     queries = []
 
-    def fake_search(q, max_results=4):
+    def fake_search(q, max_results=6):
         queries.append(q)
         if "in:readme" in q:
             return {"status": "ok", "repos": []}
@@ -344,13 +440,218 @@ def test_github_lookup_prefers_repos_citing_the_arxiv_id(monkeypatch):
     monkeypatch.setattr(tools, "github_search", fake_search)
     monkeypatch.setattr(tools, "github_read_file", lambda repo, path="README.md": {"status": "error"})
     monkeypatch.setattr(tools, "github_code_search", lambda q, repo="", max_results=3: {"status": "ok", "files": []})
+    monkeypatch.setattr(tools, "github_list_files", lambda repo, path="": {"status": "ok", "files": []})
     ctx = _ctx()
     _, links = agents._fetch_top_github_implementation(
         "Flow Matching for Generative Modeling", [], ctx, arxiv_id="2210.02747")
     assert queries == ["2210.02747 in:readme language:python",
-                       "Flow Matching Generative Modeling language:python"]
+                       "Flow Matching language:python"]
     assert links == ["https://github.com/o/cfm"]
     assert any(label.startswith("Chose GitHub repo o/cfm") for label, *_ in ctx.state["steps"])
+
+    # Canonical library (facebookresearch/flow_matching) beats unrelated/smaller repos when merged
+    picked = agents._pick_repo([
+        {"name": "jjunak-yun/FLowHigh_code", "stars": 125, "description": "Audio super-resolution"},
+        {"name": "keishihara/flow-matching", "stars": 131, "description": "Flow Matching for Generative Modeling"},
+        {"name": "facebookresearch/flow_matching", "stars": 4883,
+         "description": "A PyTorch library for Flow Matching generative modeling"},
+    ], "Flow Matching for Generative Modeling", cites_arxiv={"jjunak-yun/flowhigh_code", "keishihara/flow-matching"})
+    assert picked["name"] == "facebookresearch/flow_matching"
+
+    # Unrelated namesake repo (Hillobar/Rope face-swap) matches < 2 title keywords and loses to official arXiv repo
+    rope_picked = agents._pick_repo([
+        {"name": "Hillobar/Rope", "stars": 5422, "description": "GUI-focused roop face swapping"},
+        {"name": "ZhuiyiTechnology/roformer", "stars": 1168, "description": "Rotary Transformer"},
+    ], "RoFormer: Enhanced Transformer with Rotary Position Embedding", cites_arxiv={"zhuiyitechnology/roformer"})
+    assert rope_picked["name"] == "ZhuiyiTechnology/roformer"
+
+
+def test_code_auditor_passes_matched_paper_id_and_title_to_github(monkeypatch):
+    seen = []
+    monkeypatch.setattr(tools, "search_my_code", lambda q, top_k=8: {"status": "ok", "hits": []})
+    monkeypatch.setattr(tools, "search_local_notes", lambda q, top_k=5: {"status": "ok", "hits": []})
+    monkeypatch.setattr(tools, "arxiv_search", lambda q, max_results=3: {
+        "status": "ok",
+        "papers": [
+            {"arxiv_id": "2210.02747", "title": "Flow Matching for Generative Modeling",
+             "authors": "Lipman", "year": 2022, "url": "https://arxiv.org/abs/2210.02747", "abstract": "fm"},
+        ],
+    })
+    monkeypatch.setattr(
+        agents, "_fetch_top_github_implementation",
+        lambda q, allowed, ctx, arxiv_id="", focus="": seen.append((q, arxiv_id)) or ("", []),
+    )
+    monkeypatch.setattr(g, "SANDBOX", None)
+    monkeypatch.setattr(agents, "MAIN_LLM", FakeLLM(AIMessage("## Audit\nok")))
+
+    agents.run_code_auditor({"project_query": "cfm_loss", "reference_topic": "Flow Matching for Generative Modeling",
+                             "run_sandbox_check": False}, _ctx())
+    assert seen == [("Flow Matching for Generative Modeling", "2210.02747")]
+
+    # Single-word repo name ('nanoGPT') isn't hijacked by an unrelated arXiv paper title
+    seen.clear()
+    monkeypatch.setattr(tools, "arxiv_search", lambda q, max_results=3: {
+        "status": "ok",
+        "papers": [
+            {"arxiv_id": "2506.22419", "title": "LLM Speedrunning Benchmark: Reproducing NanoGPT",
+             "authors": "X", "year": 2025, "url": "https://arxiv.org/abs/2506.22419", "abstract": "bench"},
+        ],
+    })
+    agents.run_code_auditor({"project_query": "CausalSelfAttention", "reference_topic": "nanoGPT",
+                             "run_sandbox_check": False}, _ctx())
+    assert seen == [("nanoGPT", "")]
+
+
+def test_pick_repo_drops_daily_listing_repos_and_penalises_awesome_lists():
+    picked = agents._pick_repo([
+        {"name": "launchpad001/coronavirus_data_every_day", "stars": 1, "description": "Daily data tracker"},
+        {"name": "user/awesome-rotary-papers", "stars": 400, "description": "Curated list of rotary position papers"},
+        {"name": "naver-ai/rope-vit", "stars": 472, "description": "Rotary Position Embedding for Vision Transformer"},
+    ], "Context-aware Rotary Position Embedding", cites_arxiv={"launchpad001/coronavirus_data_every_day"})
+    assert picked["name"] == "naver-ai/rope-vit"
+
+
+def test_find_canonical_paper_falls_back_from_s2_429_to_openalex(monkeypatch):
+    def fake_get(url, **kw):
+        if "semanticscholar.org" in url:
+            return SimpleNamespace(status_code=429, raise_for_status=lambda: None, json=lambda: {})
+        return SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "results": [
+                    {
+                        "title": "Context-aware Rotary Position Embedding",
+                        "publication_year": 2025,
+                        "cited_by_count": 14,
+                        "primary_location": {"landing_page_url": "https://arxiv.org/abs/2501.00001"},
+                        "locations": [],
+                        "authorships": [{"author": {"display_name": "Someone"}}],
+                    },
+                    {
+                        "title": "RoFormer: Enhanced Transformer with Rotary Position Embedding",
+                        "publication_year": 2023,
+                        "cited_by_count": 8310,
+                        "primary_location": {"landing_page_url": "http://arxiv.org/abs/2104.09864"},
+                        "locations": [],
+                        "authorships": [{"author": {"display_name": "Jianlin Su"}}],
+                    },
+                ]
+            },
+        )
+
+    monkeypatch.setattr(tools.requests, "get", fake_get)
+    monkeypatch.setattr(tools, "_pace", lambda *a, **k: None)
+    allowed: list[str] = []
+    canon = agents._resolve_canonical_paper("Rotary Position Embedding", allowed)
+    assert canon is not None and canon["arxiv_id"] == "2104.09864"
+    assert "https://arxiv.org/abs/2104.09864" in allowed
+
+
+def test_canonical_paper_matches_abstract_penalises_surveys_and_stops_generic_words(monkeypatch):
+    # Generic title words don't pollute GitHub keyword queries
+    assert agents._keywords("A Survey of Novel Vision Transformer Approaches", 2) == "Vision Transformer"
+
+    # Abstract matching lets 'ViT' hit 'An Image is Worth 16x16 Words' and penalises surveys
+    monkeypatch.setattr(tools, "find_canonical_paper", lambda q, max_results=8: {
+        "status": "ok",
+        "source": "semantic_scholar",
+        "papers": [
+            {"arxiv_id": "2012.12556", "title": "A Survey on Vision Transformer", "citations": 6000,
+             "abstract": "A comprehensive survey of Vision Transformer (ViT) methods.",
+             "url": "https://arxiv.org/abs/2012.12556"},
+            {"arxiv_id": "2010.11929", "title": "An Image is Worth 16x16 Words: Transformers for Image Recognition",
+             "citations": 50000, "abstract": "We introduce Vision Transformer (ViT) applied directly to image patches.",
+             "url": "https://arxiv.org/abs/2010.11929"},
+        ],
+    })
+    assert agents._resolve_canonical_paper("ViT", [])["arxiv_id"] == "2010.11929"
+
+    # Survey with more raw citations than an original paper still loses to the non-survey paper
+    monkeypatch.setattr(tools, "find_canonical_paper", lambda q, max_results=8: {
+        "status": "ok",
+        "source": "semantic_scholar",
+        "papers": [
+            {"arxiv_id": "2301.00001", "title": "A Comprehensive Survey on Flow Matching", "citations": 2000,
+             "abstract": "We review Flow Matching.", "url": "https://arxiv.org/abs/2301.00001"},
+            {"arxiv_id": "2210.02747", "title": "Flow Matching for Generative Modeling", "citations": 500,
+             "abstract": "We introduce Flow Matching.", "url": "https://arxiv.org/abs/2210.02747"},
+        ],
+    })
+    assert agents._resolve_canonical_paper("Flow Matching", [])["arxiv_id"] == "2210.02747"
+
+    # Single-word acronym 'RoPE' resolves to RoFormer via abstract, while 'nanoGPT' (casual mention) is ignored
+    monkeypatch.setattr(tools, "find_canonical_paper", lambda q, max_results=8: {
+        "status": "ok",
+        "source": "openalex",
+        "papers": [
+            {"arxiv_id": "2104.09864", "title": "RoFormer: Enhanced Transformer with Rotary Position Embedding",
+             "citations": 8310, "abstract": "We propose Rotary Position Embedding (RoPE) for transformers.",
+             "url": "https://arxiv.org/abs/2104.09864"},
+        ],
+    })
+    assert agents._resolve_canonical_paper("RoPE", [])["arxiv_id"] == "2104.09864"
+
+    monkeypatch.setattr(tools, "find_canonical_paper", lambda q, max_results=8: {
+        "status": "ok",
+        "source": "openalex",
+        "papers": [
+            {"arxiv_id": "2502.07529", "title": "Training Deep Learning Models with Norm-Constrained LMOs",
+             "citations": 265, "abstract": "We evaluate our optimizer on nanoGPT benchmarks.",
+             "url": "https://arxiv.org/abs/2502.07529"},
+        ],
+    })
+    assert agents._resolve_canonical_paper("nanoGPT", []) is None
+
+
+def test_pick_code_file_prioritises_focus_and_falls_back_to_contents_api(monkeypatch):
+    # 1) Big repo (timm): focus words ('Vision Transformer') come before long title and trigger a topic code search
+    seen_queries = []
+
+    def fake_code_search(q, repo="", max_results=8):
+        seen_queries.append(q)
+        if q == "Vision Transformer language:python":
+            return {"status": "ok", "files": [
+                {"repo": "huggingface/pytorch-image-models", "path": "timm/models/vision_transformer.py",
+                 "url": "https://github.com/huggingface/pytorch-image-models/blob/main/timm/models/vision_transformer.py"},
+            ]}
+        return {"status": "ok", "files": [
+            {"repo": "huggingface/pytorch-image-models", "path": "inference.py",
+             "url": "https://github.com/huggingface/pytorch-image-models/blob/main/inference.py"},
+        ]}
+
+    monkeypatch.setattr(tools, "github_code_search", fake_code_search)
+    picked = agents._pick_code_file(
+        "huggingface/pytorch-image-models",
+        "An Image is Worth 16x16 Words: Transformers for Image Recognition at Scale",
+        [],
+        focus="Vision Transformer",
+    )
+    assert "Vision Transformer language:python" in seen_queries
+    assert picked["path"] == "timm/models/vision_transformer.py"
+
+    # 2) Repo missing from GitHub code search (DiT): falls back to top-level contents API and skips secret files
+    monkeypatch.setattr(tools, "github_code_search", lambda q, repo="", max_results=8: {"status": "ok", "files": []})
+    monkeypatch.setattr(tools.requests, "get", lambda url, **kw: SimpleNamespace(
+        raise_for_status=lambda: None,
+        json=lambda: [
+            {"type": "file", "path": ".env", "html_url": "https://github.com/facebookresearch/DiT/blob/main/.env"},
+            {"type": "file", "path": "download.py",
+             "html_url": "https://github.com/facebookresearch/DiT/blob/main/download.py"},
+            {"type": "file", "path": "models.py",
+             "html_url": "https://github.com/facebookresearch/DiT/blob/main/models.py"},
+            {"type": "dir", "path": "diffusion", "html_url": "https://github.com/facebookresearch/DiT/tree/main/diffusion"},
+        ],
+    ))
+    dit_picked = agents._pick_code_file("facebookresearch/DiT", "Scalable Diffusion Models with Transformers", [])
+    assert dit_picked["path"] == "models.py"
+
+
+def test_tests_never_log_to_real_app_log():
+    from ml_researcher import config, logging_config
+    assert logging_config.LOG_DIR != config.DATA_DIR / "logs"
+    assert logging_config.LOG_FILE.parent == logging_config.LOG_DIR
+    assert "ml_researcher_test_logs_" in str(logging_config.LOG_DIR)
 
 
 def test_lecture_notes_stop_without_captions(monkeypatch):

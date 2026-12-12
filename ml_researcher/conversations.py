@@ -21,7 +21,7 @@ import logging
 import re
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from langchain_core.messages import HumanMessage, RemoveMessage
@@ -59,7 +59,7 @@ def prune(conn: sqlite3.Connection, thread_ids) -> int:
 def idle_threads(conn: sqlite3.Connection, graph, busy: set) -> list:
     """Conversations safe to prune: not running here, and not saved in the last IDLE_SECS (a turn may be
     running in the terminal chat, which the UI's registry doesn't see)."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     out = []
     for t in _thread_ids(conn):
         saved = graph.get_state({"configurable": {"thread_id": t}}).created_at
@@ -280,7 +280,7 @@ def compact() -> None:
     graph = build_graph(SqliteSaver(conn))
     size = CHECKPOINT_DB.stat().st_size
     threads = [t for (t,) in conn.execute("SELECT DISTINCT thread_id FROM checkpoints").fetchall()]
-    state = lambda t: graph.get_state({"configurable": {"thread_id": t}}).values     # noqa: E731
+    state = lambda t: graph.get_state({"configurable": {"thread_id": t}}).values
     before = {t: state(t) for t in threads}
     removed = prune(conn, threads)
     for t in threads:
@@ -293,7 +293,7 @@ def compact() -> None:
         conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
         conn.execute("VACUUM")                      # rewrites the file; needs nobody else using it
     except sqlite3.OperationalError as e:
-        raise SystemExit(f"VACUUM failed ({e}): stop the app (streamlit) and run this again")
+        raise SystemExit(f"VACUUM failed ({e}): stop the app (streamlit) and run this again") from e
     conn.close()
     print(f"{CHECKPOINT_DB.name}: {size / 1e6:.1f} MB -> {CHECKPOINT_DB.stat().st_size / 1e6:.1f} MB")
     for p in [DATA_DIR, *DATA_DIR.rglob("*")]:

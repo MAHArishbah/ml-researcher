@@ -60,7 +60,7 @@ SUMMARY_TRIGGER_TOKENS = int(os.getenv("SUMMARY_TRIGGER_TOKENS", "30000"))  # fo
                                                                           # once the conversation is this long
 REPLY_TIMEOUT = float(os.getenv("REPLY_TIMEOUT", "90"))          # answer + synthesizer
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "90"))            # captions, judge, article condensing, summaries
-FAST_LLM_TIMEOUT = float(os.getenv("FAST_LLM_TIMEOUT", "45"))  # router, planner, reviewer, researchers (normally 2-10 s)
+FAST_LLM_TIMEOUT = float(os.getenv("FAST_LLM_TIMEOUT", "45"))  # router, planner, reviewer, researchers (2-10 s)
 SANDBOX_TIMEOUT = float(os.getenv("SANDBOX_TIMEOUT", "180"))   # Python checks: code runs before any reply comes back
 MATH_CHECK = os.getenv("MATH_CHECK", "auto").lower()   # re-derive key results after a reply: auto | always | off
 MATH_CHECK_MAX = int(os.getenv("MATH_CHECK_MAX", "12"))  # results re-derived per reply
@@ -77,7 +77,9 @@ MEMORY_AUTO = os.getenv("MEMORY_AUTO", "true").lower() == "true"     # mine ever
 MEMORY_TOP_K = int(os.getenv("MEMORY_TOP_K", "8"))                    # memories recalled per /memory turn
 MEMORY_CANDIDATES = int(os.getenv("MEMORY_CANDIDATES", "200"))        # nearest memories scored per recall
 MEMORY_DECAY = float(os.getenv("MEMORY_DECAY", "0.995"))              # recency = DECAY ** hours since last use
-MEMORY_WEIGHTS = tuple(float(w) for w in os.getenv("MEMORY_WEIGHTS", "1,1,1").split(","))  # recency, importance, relevance
+MEMORY_WEIGHTS = tuple(
+    float(w) for w in os.getenv("MEMORY_WEIGHTS", "1,1,1").split(",")
+)  # recency, importance, relevance
 MEMORY_REFLECT_AT = int(os.getenv("MEMORY_REFLECT_AT", "150"))        # importance sum that triggers a reflection
 
 LOG_DIR = Path(os.path.expanduser(os.getenv("LOG_DIR", "~/.ml_researcher/logs")))
@@ -104,10 +106,8 @@ def private_dir(path: Path) -> Path:
     elsewhere in .env is created but its permissions are left alone."""
     path.mkdir(parents=True, exist_ok=True)
     if path == DATA_DIR or DATA_DIR in path.parents:
-        try:
+        with contextlib.suppress(OSError):               # e.g. a folder on a Windows drive: leave it
             path.chmod(0o700)
-        except OSError:                              # e.g. a folder on a Windows drive: leave it
-            pass
     return path
 
 

@@ -11,8 +11,8 @@ Guardrails:
     verifies the certificate for the real hostname;
   - web pages (up to 10 MB) and PDFs (up to 15 MB) only; per-read timeouts AND a total deadline, so a
     server that drips bytes can't hold the turn open;
-  - only text is kept (scripts, styles, navigation, forms dropped), capped at MAX_CHARS (then condensed to ~5k tokens in graph.py); the caller treats it
-    as untrusted data (wrapped, scanned for injection phrases).
+  - only text is kept (scripts, styles, navigation, forms dropped), capped at MAX_CHARS (then condensed to ~5k
+    tokens in graph.py); the caller treats it as untrusted data (wrapped, scanned for injection phrases).
 """
 import contextlib
 import ipaddress

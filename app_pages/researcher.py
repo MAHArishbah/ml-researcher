@@ -1,4 +1,5 @@
 """Researcher page (registered in ui.py): the chat with the research agent."""
+import contextlib
 import json
 import logging
 import queue
@@ -260,15 +261,16 @@ PLUS_PICKER_HTML = """
     w.__mlrPlusHooked = true;
     new w.MutationObserver(fixPlusButton).observe(doc.body, {childList: true, subtree: true, characterData: true});
     let wasOpen = false;
+    const triggerSel = '.st-key-attach_popover [data-testid="stPopoverButton"], .st-key-attach_popover button';
     doc.addEventListener("pointerdown", (e) => {
       if (!e.target.closest || !e.target.closest('[data-testid="stChatInputFileUploadButton"]')) return;
-      const trigger = doc.querySelector('.st-key-attach_popover [data-testid="stPopoverButton"], .st-key-attach_popover button');
+      const trigger = doc.querySelector(triggerSel);
       wasOpen = Boolean(trigger && trigger.getAttribute("aria-expanded") === "true");
     }, true);
     doc.addEventListener("click", (e) => {
       const plus = e.target.closest && e.target.closest('[data-testid="stChatInputFileUploadButton"]');
       if (!plus) return;
-      const trigger = doc.querySelector('.st-key-attach_popover [data-testid="stPopoverButton"], .st-key-attach_popover button');
+      const trigger = doc.querySelector(triggerSel);
       if (!trigger) return;
       e.preventDefault();
       e.stopPropagation();
@@ -334,10 +336,8 @@ def indexed_names() -> dict:
     from ml_researcher import codeindex
     paths = []
     for index_files in (vectordb.indexed_files, codeindex.indexed_files):
-        try:
+        with contextlib.suppress(Exception):             # an index that isn't built yet
             paths += list(index_files())
-        except Exception:                            # an index that isn't built yet
-            pass
     return sources.name_index(paths)
 
 
@@ -446,10 +446,11 @@ def sources_panel(message, key: str):
                             cols = st.columns([5, 1, 1] if (is_pdf and exists) else [5, 1])
                             cols[0].markdown(f"**{name}**")
                             cols[0].caption(str(p_obj.parent))
-                            if is_pdf and exists:
-                                if cols[1].button("👁 Preview", key=f"{key}_prev_{f_no}_{p_no}", type="tertiary",
-                                                  help=f"Preview {name} (page {first_page}) inline"):
-                                    pdf_preview_dialog(path, first_page)
+                            if is_pdf and exists and cols[1].button(
+                                "👁 Preview", key=f"{key}_prev_{f_no}_{p_no}", type="tertiary",
+                                help=f"Preview {name} (page {first_page}) inline",
+                            ):
+                                pdf_preview_dialog(path, first_page)
                             cols[-1].download_button(
                                 "Open", data=_download(path), file_name=name, key=f"{key}_{f_no}_{p_no}",
                                 on_click="ignore", disabled=not exists,
@@ -479,9 +480,9 @@ def sources_panel(message, key: str):
                         cov = f" — {f['coverage']}" if f.get("coverage") else ""
                         cols = st.columns([4, 1, 1])
                         cols[0].markdown(f"📄 **{f['name']}**{cov}")
-                        if exists and p_obj.suffix.lower() == ".pdf":
-                            if cols[1].button("👁 Preview", key=f"{key}_att_prev_{a_no}", type="tertiary"):
-                                pdf_preview_dialog(p_str, 1)
+                        if (exists and p_obj.suffix.lower() == ".pdf"
+                                and cols[1].button("👁 Preview", key=f"{key}_att_prev_{a_no}", type="tertiary")):
+                            pdf_preview_dialog(p_str, 1)
                         if exists and p_obj.suffix.lower() in readers.EXTS:
                             with cols[2]:
                                 _promote_doc_button(f, f"{key}_att_prom_{a_no}")
@@ -496,7 +497,7 @@ def sources_panel(message, key: str):
                     mark = {"ok": "✓", "degraded": "⚠", "error": "✗"}.get(s.get("status", "ok"), "✓")
                     dur = f" ({s['duration_ms']:,} ms)" if isinstance(s.get("duration_ms"), int) else ""
                     st.write(f"{mark} {STEP_LABELS.get(node, node)}{dur}")
-                    if node in by_node_map and by_node_map[node]:
+                    if by_node_map.get(node):
                         found_item = by_node_map[node].pop(0)
                         if line := found_line(node, found_item):
                             st.html(line)
@@ -604,10 +605,10 @@ def user_bubble(m, key_prefix: str = "ub"):
             ext = Path(f["path"]).suffix.lower()
             if ext == ".pdf" or ext in readers.EXTS:
                 c1, c2, _ = st.columns([1.3, 1.6, 5])
-                if ext == ".pdf":
-                    if c1.button(f"👁 Preview {f.get('name', 'PDF')[:22]}", key=f"{key_prefix}_pdf_{idx}",
-                                 type="tertiary"):
-                        pdf_preview_dialog(f["path"], 1)
+                if ext == ".pdf" and c1.button(
+                    f"👁 Preview {f.get('name', 'PDF')[:22]}", key=f"{key_prefix}_pdf_{idx}", type="tertiary"
+                ):
+                    pdf_preview_dialog(f["path"], 1)
                 if ext in readers.EXTS:
                     with c2:
                         _promote_doc_button(f, f"{key_prefix}_prom_{idx}")
@@ -677,7 +678,7 @@ with st.sidebar:
             st.session_state.thread = name.strip()
             st.session_state.focus_chat = True
     stars = starred_threads(saver)
-    options = threads if st.session_state.thread in threads else [st.session_state.thread] + threads
+    options = threads if st.session_state.thread in threads else [st.session_state.thread, *threads]
     starred, general = [t for t in options if t in stars], [t for t in options if t not in stars]  # newest first
     # Two pickers, one current conversation: the picker that holds it shows it, the other shows nothing.
     current = st.session_state.thread

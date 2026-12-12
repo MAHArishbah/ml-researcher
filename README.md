@@ -5,15 +5,24 @@ A personal research agent for machine-learning topics. You ask a question, and i
 It's built on LangGraph with Gemini (through Vertex AI). Your notes (PDF, Word, PowerPoint, Markdown) are indexed into a local Chroma database, and figures and diagrams are captioned by Gemini so they can be searched too.
 
 ```
-                    ┌─> arxiv_researcher   ─┐
-                    ├─> notes_researcher   ─┤
-                    ├─> code_researcher    ─┤
-router ─> planner ──┼─> github_researcher  ─┼─> reviewer ─> synthesizer ─> study brief
-   │                ├─> youtube_researcher ─┤     │  ▲
-   │                └─> web_researcher     ─┘     ▼  │      (web: only with /web)
-   │                               follow-ups: search a source again, or a Python check
-   └─> answer  (follow-ups: answered from the conversation, no search)
+your message (+ attached images and documents, read at the start of the turn)
+  │
+router ─┬─> planner ──┬─> arxiv_researcher   ─┐
+        │  (/read:    ├─> notes_researcher   ─┤
+        │   reads the ├─> code_researcher    ─┤
+        │   article)  ├─> github_researcher  ─┼─> reviewer ─> synthesizer ─┐
+        │             ├─> youtube_researcher ─┤     │  ▲                   │
+        │             └─> web_researcher     ─┘     ▼  │                   ├─> math_check ─> reply
+        │                                         followup                  │
+        ├─> answer ─────────────────────────────────────────────────────────┘
+        │     (follow-ups: from the conversation and earlier attachments, no search)
+        └─> export_help ─> reply   ("give me a PDF": points to the export buttons, no model call)
 ```
+
+- **Researchers** search first, then may take one deep read of something the search returned: arXiv (search, read paper sections, citation graph), GitHub (repo search, code search, read a file), YouTube (search, timestamped transcript), your notes, your code. `web_researcher` runs only with `/web`.
+- **followup** is what the reviewer sends back: search a source again, or a Python check in the hosted sandbox.
+- **math_check** re-derives the reply's key results with SymPy in the sandbox; it does nothing unless the reply has real derivations.
+- **Background agents** (the 🤖 Agents page) don't go through this graph: each runs as its own worker process with its own fixed steps, using the same tools and link guards, and saves its result as a conversation you can open in Researcher.
 
 After the first pass, a **reviewer** looks for gaps. For example, a video might use a term your notes weren't searched for, or a formula could be checked. It can then send follow-ups back to any source, or ask for a **Python check**. If the code findings describe a function without showing its code, or have nothing from a project you named, the follow-up searches for it by name; the code researcher itself may only explain code it actually got back, and lists the rest as "not retrieved". The brief gets a `## Checks` section when one runs. The review is optional: if its call fails (for example while Google is overloaded), the brief is written from the researchers' findings and `review_skipped` is logged, instead of the turn failing.
 
@@ -459,7 +468,7 @@ python -m ml_researcher.realistic eval [--modes vector,hybrid,rerank] [--index m
 
 **Brief audit:** `python -m ml_researcher.evaluate audit [--thread NAME]` checks every saved conversation's latest brief (the only one whose findings are kept) the same way as the sidebar button, and reports the share of supported source claims.
 
-**Tests:** `python -m pytest` (125 tests, about 35 s) runs the unit and Streamlit `AppTest` UI integration tests in `tests/`: document & code attachments (PDF/Word/PowerPoint/LaTeX/Markdown/Jupyter/Python/JSON/YAML validation, secret redaction, question-targeted retrieval on long PDFs and follow-ups, multimodal PDF page snapshots, condensing, router/runner integration, cleanup, export, and Save-to-Notes promotion), PDF `[Page N]` tags and Markdown tables, `/read` arXiv HTML/PDF full-text with LaTeX preservation, extended researcher tools (`arxiv_read_paper`, `arxiv_citations`, `github_code_search`, `github_read_file`, `youtube_transcript`, `/web` venue reading) with strict URL/SSRF/allow-list guards, interactive `+N more` sources, persistent **Sources & Research Trace** UI and inline PDF page preview, the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, study scheduling, conversation search, section breadcrumbs, whole-equation chunking, batched embeddings, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
+**Tests:** `python -m pytest` (175 tests, about 30 s) runs the unit and Streamlit `AppTest` UI integration tests in `tests/`: document & code attachments (PDF/Word/PowerPoint/LaTeX/Markdown/Jupyter/Python/JSON/YAML validation, secret redaction, question-targeted retrieval on long PDFs and follow-ups, multimodal PDF page snapshots, condensing, router/runner integration, cleanup, export, and Save-to-Notes promotion), PDF `[Page N]` tags and Markdown tables, `/read` arXiv HTML/PDF full-text with LaTeX preservation, extended researcher tools (`arxiv_read_paper`, `arxiv_citations`, `github_code_search`, `github_read_file`, `youtube_transcript`, `/web` venue reading) with strict URL/SSRF/allow-list guards, interactive `+N more` sources, persistent **Sources & Research Trace** UI and inline PDF page preview, the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, study scheduling, conversation search, section breadcrumbs, whole-equation chunking, batched embeddings, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
 
 **Eval robustness:** the golden-set writer, the answerer and the DeepEval judge back off on 429s like the app does, and a judge that is out of quota fails the metric instead of sending a second request. `generation --resume <run folder>` keeps finished questions and re-measures only the metrics that failed, reusing the saved answer.
 
@@ -574,7 +583,7 @@ Run: `evals/runs/20261206-163801-realistic/`.
 - **Extended research sources with strict URL/SSRF guards:**
   - **arXiv:** full abstracts (2,500 chars), `arxiv_read_paper` (BM25-ranked full-paper sections via `urlreader`), and `arxiv_citations` (Semantic Scholar references & citations, emitting `url` only for arXiv-verified papers).
   - **GitHub:** `github_code_search` and `github_read_file` (reads `README.md` or source files with secret redaction and path/secret-file blocking).
-  - **YouTube:** `youtube_transcript` fetches English captions over DNS-pinned HTTPS on `*.youtube.com` and emits `&t=…s` deep links (`guards.norm_url` permits `t=\d+s?` only on already-allowed video IDs).
+  - **YouTube:** `youtube_transcript` fetches English captions (translating non-English tracks when available) via `youtube-transcript-api` (falling back to the DNS-pinned `*.youtube.com` scraper only if the library isn't installed) and emits `&t=…s` deep links (`guards.norm_url` permits `t=\d+s?` only on already-allowed video IDs).
   - **`/web`:** drops bare root domains, reads up to 3 allowlisted academic venues (OpenReview API2 notes, PMLR/NeurIPS/ACL/CVF/JMLR proceedings, Hugging Face `/papers/…`) via `urlreader`, and re-verifies the post-redirect host stays allowlisted.
   - Multi-tool researcher loops (`MAX_TOOL_CALLS = 4`) enforce per-run allow-listing (`_check_followup_tool_allowlist`) so secondary readers can only inspect papers, repos or videos already returned by search in that run.
   - Small-corpus (`N <= 2`) token-overlap fallback in `hybrid.KeywordIndex.top()` when BM25Okapi IDF hits zero.

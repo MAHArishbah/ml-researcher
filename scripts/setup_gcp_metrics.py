@@ -13,7 +13,7 @@ import google.auth
 from google.auth.transport.requests import AuthorizedSession
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ml_researcher.config import LOG_NAME, PROJECT  # noqa: E402
+from ml_researcher.config import LOG_NAME, PROJECT
 
 LOGGING = f"https://logging.googleapis.com/v2/projects/{PROJECT}/metrics"
 DASHBOARDS = f"https://monitoring.googleapis.com/v1/projects/{PROJECT}/dashboards"
