@@ -562,9 +562,9 @@ def select_pdf_page_images(files: list, query: str = "", max_pages: int = 2) -> 
                     break
                 png = readers.pdf_page_png(path, pno, dpi=130)
                 blocks.append({
-                    "type": "image",
-                    "mime_type": "image/png",
-                    "data": base64.b64encode(png).decode("ascii"),
+                    "type": "image",                 # LangChain standard image block, same keys as
+                    "mime_type": "image/png",        # vision.image_block ("base64", not "data": Gemini's
+                    "base64": base64.b64encode(png).decode("ascii"),   # converter rejects "data")
                 })
         except Exception as e:
             log.warning("could not render PDF snapshot for %s: %s", path.name, e)

@@ -201,7 +201,10 @@ def test_item3_multimodal_pdf_page_snapshots_for_garbled_math(isolated_docs, mon
     snaps = isolated_docs.select_pdf_page_images([meta], query="Explain the derivation", max_pages=2)
     assert len(snaps) == 1
     assert snaps[0]["type"] == "image" and snaps[0]["mime_type"] == "image/png"
-    assert base64.b64decode(snaps[0]["data"]).startswith(b"\x89PNG")
+    assert base64.b64decode(snaps[0]["base64"]).startswith(b"\x89PNG")
+    # the real Gemini message converter must accept the block (a "data" key raised "Unrecognized message part type")
+    from langchain_google_genai.chat_models import _convert_to_parts
+    assert len(_convert_to_parts([{"type": "text", "text": "q"}, snaps[0]])) == 2
 
     # Verify graph._image_blocks includes the rendered PDF page snapshot for image-capable MAIN_LLM
     monkeypatch.setattr(g, "provider_of", lambda llm: "google_genai")
