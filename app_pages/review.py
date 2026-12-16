@@ -172,7 +172,7 @@ with tab_study:
             nxt = study.schedule(card, g)
             if col.button(f"{g.capitalize()} · {_when(nxt['due'] - time.time())}", key=f"grade_{g}_{card['id']}",
                           type="primary" if view["check"] and view["check"]["suggested_grade"] == g else "secondary",
-                          use_container_width=True):
+                          width="stretch"):
                 study.grade(conn, card["id"], g)
                 st.session_state.pop(state_key, None)
                 st.rerun()
@@ -185,7 +185,7 @@ with tab_browse:
     top_l, top_r = st.columns([3, 1.4])
     q_search = top_l.text_input("Search cards", placeholder="Filter by keyword, formula, or source…",
                                 key="browse_search", label_visibility="collapsed")
-    if top_r.button("🤖 Make New Flashcards", key="browse_make_cards", use_container_width=True):
+    if top_r.button("🤖 Make New Flashcards", key="browse_make_cards", width="stretch"):
         st.switch_page("app_pages/agents.py")
 
     if not thread_filter and deck_list:

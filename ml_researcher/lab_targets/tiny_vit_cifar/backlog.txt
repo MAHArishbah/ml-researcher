@@ -1,0 +1,6 @@
+# Classic Vision Transformer backbone architecture papers (verified on arXiv).
+2103.17239  # CaiT (LayerScale & Class-Attention)
+2106.14881  # Early Convolutions Help Transformers See Better (ConvStem)
+2104.05704  # Compact Convolutional Transformers (SeqPool + Conv Tokenizer)
+2302.05442  # ViT-22B (QK-Norm & Parallel Attention/MLP Blocks)
+2309.16588  # Vision Transformers Need Registers

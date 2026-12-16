@@ -1,0 +1,77 @@
+id = "nanogpt_shakespeare"
+name = "Shakespeare nanoGPT (~1.8M)"
+description = "a small (~1.8M-param, 4-layer, CPU-trained) LLaMA-style char-level decoder-only Transformer (RMSNorm, RoPE, SwiGLU, SDPA causal attention) trained on Shakespeare"
+
+editable_files = ["model.py"]
+harness = "train.py"
+harness_sha256 = "309f23aa396ba7bde36c0eb237d796e31ff8908b9060eb2b5bae271408c5665c"
+
+data = "/mnt/e/AI_ML/Prac/NanoGpt/shakespeare_input.txt"
+data_env = "LAB_DATA_PATH"
+data_mount_name = "shakespeare_input.txt"
+data_sha256 = "59a0ad62833b2e15ec811c548618876359e902717431236e52699a0e2bc253ca"
+
+metric = "val_loss"
+metric_key = "final_val_loss"
+metric_label = "Val Loss"
+throughput_key = "tokens_per_sec"
+throughput_label = "tok/s"
+direction = "lower"
+win_threshold = 0.01
+seeds = 1
+
+default_steps = 300
+default_eval_interval = 50
+default_batch_size = 16
+smoke_checks = ["causality", "logits_shape", "grad_flows", "param_range"]
+required_classes = ["GPTConfig", "GPT"]
+param_range = [50000, 25000000]
+allowed_metric_keys = ["final_val_loss", "best_val_loss", "final_bpb", "tokens_per_sec", "total_tokens", "vocab_size"]
+venv = ""
+
+scout_queries = [
+    '(cat:cs.LG OR cat:cs.CL) AND (ti:attention OR ti:transformer OR ti:residual OR ti:MoE OR ti:"mixture of experts")',
+    '(cat:cs.LG OR cat:cs.CL) AND (abs:"transformer architecture" OR abs:"causal attention" OR abs:"residual connection")',
+]
+scout_categories = ["cs.LG", "cs.CL"]
+title_reject_terms = [
+    "vit",
+    "vision",
+    "image",
+    "video",
+    "jepa",
+    "joint-embedding",
+    "self-supervised",
+    "masked image",
+    "diffusion",
+    "segmentation",
+    "detection",
+    "contrastive",
+    "point cloud",
+    "3d",
+    "audio",
+    "speech",
+    "multimodal",
+    "vlm",
+    "survey",
+    "benchmark",
+    "rlhf",
+    "grpo",
+]
+
+shortlist_rules = """ACCEPT papers that propose a concrete, self-contained, pure-PyTorch architectural change to a causal decoder-only Transformer (for example: attention variants like GQA/MQA/differential/gated/value-residual/talking-heads/MLA, residual connection changes like Hyper-Connections/DenseFormer/ReZero/DeepNorm, normalization/QK-norm/nGPT tweaks, activation/MLP changes, or hybrid dense-first-k-then-MoE layers).
+Note: the baseline ALREADY uses RMSNorm, RoPE, and SwiGLU, so skip papers whose sole contribution is one of those three.
+REJECT papers that:
+- require custom CUDA/Triton kernels, hardware-specific ops, or 10B+ scale to function;
+- are only about datasets, alignment/RLHF/GRPO, prompting, RAG, benchmarks, or surveys;
+- target vision/image/video/audio/diffusion/multimodal encoders, detection, or segmentation;
+- rely on self-supervised / contrastive / JEPA-style objectives (these need a separate pre-train + probe harness, not a single model.py swap);
+- do not describe a concrete architectural change implementable inside a single `model.py` file."""
+
+contract = """- Keep the public contract intact: `GPTConfig(block_size=..., vocab_size=..., n_layer=4, n_head=4, n_embd=192, dropout=0.05, bias=False)` and `GPT(config)` whose `forward(idx, targets=None)` returns `(logits, loss)` with `logits.shape == (B, T, vocab_size)`. You may add optional fields with defaults to `GPTConfig`.
+- Strict causality is verified mechanically: token `t` must NEVER influence logits at positions `< t`.
+- Keep total trainable parameters within ~0.5x–2.0x of the baseline (unless the paper is MoE, where active parameters per token should stay comparable and total params <= 6M) so CPU training stays fast and fair.
+- Implement ONLY the paper's core architectural idea cleanly — do not touch unrelated boilerplate, and if the paper specifies an auxiliary loss (e.g. MoE load-balancing loss), add it cleanly to `loss` when `targets is not None`."""
+
+[harness_args]
+block_size = 128

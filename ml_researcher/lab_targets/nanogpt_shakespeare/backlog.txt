@@ -1,0 +1,17 @@
+# Classic decoder-only Transformer architecture papers (verified on arXiv).
+# Baseline already includes RoPE, SwiGLU, and RMSNorm, so those are excluded.
+# 2410.05258 (Differential Transformer) was already run and is skipped if in seen papers.
+2305.13245  # GQA
+1911.02150  # MQA
+2003.02436  # Talking-Heads Attention
+2010.04245  # QK-Norm
+2108.12409  # ALiBi
+2003.04887  # ReZero
+2203.00555  # DeepNet / DeepNorm
+2409.19606  # Hyper-Connections
+2402.02622  # DenseFormer
+2410.17897  # Value Residual Learning
+2410.01131  # nGPT
+2101.03961  # Switch Transformers
+2401.06066  # DeepSeekMoE
+2405.04434  # DeepSeek-V2 (Multi-head Latent Attention)

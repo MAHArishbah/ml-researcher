@@ -1,0 +1,81 @@
+id = "tiny_vit_cifar"
+name = "Tiny ViT CIFAR-10 (~1.5M)"
+description = "a small (~1.5M-param, 4-layer, CPU-trained) pure-PyTorch Vision Transformer (PatchEmbed 4x4, learnable CLS + pos_embed, bidirectional Pre-LN Transformer encoder, linear classification head) trained on a balanced 32x32 CIFAR-10 subset"
+
+editable_files = ["model.py"]
+harness = "train.py"
+harness_sha256 = "def614eedd9b615b45e3cc3f2de00ff6a59f4ef1d626481edafda82c38da83ab"
+
+data = "~/.ml_researcher/lab_data/cifar-10-python.tar.gz"
+data_env = "LAB_VIT_DATA_PATH"
+data_mount_name = "cifar-10-python.tar.gz"
+data_sha256 = "6d958be074577803d12ecdefd02955f39262c83c16fe9348329d7fe0b5c001ce"
+
+metric = "val_acc"
+metric_key = "final_val_acc"
+metric_label = "Val Acc (%)"
+throughput_key = "samples_per_sec"
+throughput_label = "img/s"
+direction = "higher"
+win_threshold = 0.5
+seeds = 3
+
+default_steps = 200
+default_eval_interval = 40
+default_batch_size = 64
+smoke_checks = ["output_shape", "grad_flows", "param_range"]
+required_classes = ["ViTConfig", "TinyViT"]
+param_range = [50000, 15000000]
+allowed_metric_keys = ["final_val_acc", "best_val_acc", "final_val_loss", "best_val_loss", "samples_per_sec", "num_classes"]
+venv = ""
+
+scout_queries = [
+    '(cat:cs.CV OR cat:cs.LG) AND (ti:"vision transformer" OR ti:ViT OR ti:"patch embedding" OR ti:"image transformer")',
+    '(cat:cs.CV OR cat:cs.LG) AND (abs:"vision transformer" AND (abs:"attention" OR abs:"patch" OR abs:"backbone" OR abs:"positional"))',
+]
+scout_categories = ["cs.CV", "cs.LG"]
+title_reject_terms = [
+    "language model",
+    "llm",
+    "diffusion",
+    "flow matching",
+    "object detection",
+    "detection",
+    "segmentation",
+    "jepa",
+    "contrastive",
+    "self-supervised",
+    "masked autoencoder",
+    "mae",
+    "dino",
+    "video",
+    "3d",
+    "point cloud",
+    "text-to-image",
+    "vlm",
+    "multimodal",
+    "survey",
+    "benchmark",
+    "rlhf",
+    "grpo",
+]
+
+shortlist_rules = """ACCEPT papers that propose a concrete, self-contained, pure-PyTorch Vision Transformer backbone/encoder change for supervised image classification (for example: LayerScale, convolutional patch stems, sequence/attention pooling, register tokens, 2D RoPE or relative positional bias, QK-Norm, parallel attention+MLP blocks, gated/hybrid conv-attention mixing, or residual/norm improvements).
+REJECT papers that:
+- require custom CUDA/Triton kernels, torchvision-only ops, or 100M+ scale pre-training to function;
+- are language-only / causal LLM / RLHF / prompting / RAG papers;
+- target diffusion, generative image synthesis, object detection heads, semantic/instance segmentation, video, or 3D point clouds;
+- rely on self-supervised / contrastive / JEPA / MAE / DINO pre-training objectives (these need a separate pre-train + probe harness, not a single model.py swap);
+- are surveys, benchmarks, datasets, or do not describe a concrete architectural change implementable inside a single `model.py` file."""
+
+contract = """- Keep the public contract intact: `ViTConfig(image_size=32, patch_size=4, in_channels=3, num_classes=10, n_layer=4, n_head=4, n_embd=192, mlp_ratio=3.0, dropout=0.05, bias=True)` and `TinyViT(config)` whose `forward(x, targets=None)` takes `(B, 3, image_size, image_size)` and returns `(logits, loss)` with `logits.shape == (B, num_classes)`. You may add optional fields with defaults to `ViTConfig`.
+- Bidirectional self-attention (NOT causal): vision encoder tokens attend globally across patches.
+- Pure PyTorch only (`torch`, `torch.nn`, `torch.nn.functional`, `math`, `dataclasses`, etc.) — do NOT import `torchvision`, `timm`, or `einops`.
+- Keep total trainable parameters within ~0.5x–2.0x of the baseline (~0.75M–3.5M params, hard cap 15M) so 3-seed CPU training finishes in a few minutes.
+- Implement ONLY the paper's core architectural idea cleanly — do not touch unrelated boilerplate, and if the paper specifies an auxiliary loss, add it cleanly to `loss` when `targets is not None`."""
+
+[harness_args]
+image_size = 32
+num_classes = 10
+train_samples = 4000
+val_samples = 1000

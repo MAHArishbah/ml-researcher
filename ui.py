@@ -1,7 +1,7 @@
 """Streamlit UI for the research agent:  streamlit run ui.py
 
-Three pages in the sidebar: Researcher (the chat, app_pages/researcher.py), Review (spaced repetition of the
-briefs' Self-test questions, app_pages/review.py) and Dashboard (the local log dashboard, app_pages/dashboard.py).
+Pages in the sidebar: Researcher (chat), Agents (background agents), Nightly Lab (sandboxed CPU nanoGPT A/B
+architecture experiments), Review (spaced repetition), and Dashboard (local log dashboard).
 """
 import streamlit as st
 
@@ -21,6 +21,7 @@ theme_toggle()
 st.navigation([
     st.Page("app_pages/researcher.py", title="Researcher", icon="🔬", default=True),
     st.Page("app_pages/agents.py", title="Agents", icon="🤖"),
+    st.Page("app_pages/lab.py", title="Nightly Lab", icon="🧪"),
     st.Page("app_pages/review.py", title="Review", icon="🔁"),
     st.Page("app_pages/dashboard.py", title="Dashboard", icon="📈"),
 ]).run()
