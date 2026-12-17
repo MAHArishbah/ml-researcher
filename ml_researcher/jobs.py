@@ -529,7 +529,7 @@ def run_job(
 def main():
     setup_logging(app="agent_worker")
     ratelimit.batch_mode()                       # background agents pace gently so interactive chat stays fast
-    ap = argparse.ArgumentParser(description="Run a background ML Researcher agent job.")
+    ap = argparse.ArgumentParser(description="Run a background Residual agent job.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_run = sub.add_parser("run", help="Execute a queued job by id")
     p_run.add_argument("job_id")

@@ -217,7 +217,7 @@ with tab_browse:
         st.caption("No matching cards in this view.")
     else:
         if any(c.get("answer") for c in shown_cards):
-            tag_name = deck_by_id[thread_filter]["topic"] if thread_filter in deck_by_id else "ml-researcher"
+            tag_name = deck_by_id[thread_filter]["topic"] if thread_filter in deck_by_id else "residual"
             st.download_button(
                 f"⬇ Export visible cards for Anki ({sum(bool(c.get('answer')) for c in shown_cards)} answered)",
                 data=study.to_anki_tsv(shown_cards, tag=tag_name),

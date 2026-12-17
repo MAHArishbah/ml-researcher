@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Nightly Architecture Lab: scouts 1-2 new ML architecture papers on arXiv (or picks 1 unseen classic backlog paper),
 # implements each on a git branch off the chosen target baseline, runs fair CPU A/B training inside a zero-network
-# bwrap sandbox, and saves the morning summary report locally + into ML Researcher Chat.
+# bwrap sandbox, and saves the morning summary report locally + into Residual's Researcher chat.
 #
 #   bash scripts/nightly_lab.sh                                      # default: nanogpt_shakespeare, 2 papers
 #   bash scripts/nightly_lab.sh --target tiny_vit_cifar --max-papers 1

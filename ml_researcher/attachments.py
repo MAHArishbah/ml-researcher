@@ -240,11 +240,43 @@ def extract_document(item: dict | str | Path, max_vision_pages: int | None = CHA
 _PAGE_TAG_RE = re.compile(r"\[Page\s+(\d+)\]", re.I)
 _SEC_TAG_RE = re.compile(r"^\[Section:\s*(.+?)\]\s*$", re.M)
 _QUERY_PAGE_RE = re.compile(r"\b(?:pages?|pp?\.?)\s*(\d{1,4})(?:\s*[-–to]+\s*(\d{1,4}))?\b", re.I)
-_GENERIC_DOC_QUERY = re.compile(
-    r"^\s*(?:explain(?:\s+and\s+summari[sz]e)?|summari[sz]e|overview|what\s+is\s+this)"
-    r"(?:\s+(?:these|this|the))?(?:\s+attached)?(?:\s+(?:documents?|files?|papers?|pdfs?|slides?))?[.?!\s]*$",
-    re.I,
+_TLDR_RE = re.compile(r"\btl\s*[;/.-]?\s*dr\b", re.I)
+
+_DOC_NOUNS = frozenset((  # noqa: SIM905 - a word list reads better
+    "article articles attachment attachments book books chapter chapters deck doc docs document documents "
+    "file files handout manuscript note notes notebook notebooks paper papers pdf pdfs presentation "
+    "reading report section sections slide slides text texts upload uploads"
+).split())
+
+_SUMMARY_WORDS = frozenset((  # noqa: SIM905
+    "gist overview recap summarise summarised summarising summarize summarized summarizing summaries summary "
+    "synopsis tldr"
+).split())
+
+_SUMMARY_PHRASES = (
+    "main point",
+    "main points",
+    "main idea",
+    "main ideas",
+    "main takeaway",
+    "main takeaways",
+    "main claim",
+    "main claims",
+    "key idea",
+    "key ideas",
+    "key point",
+    "key points",
+    "key takeaway",
+    "key takeaways",
+    "big picture",
+    "high level",
 )
+
+_SUMMARY_FILLER = frozenset((  # noqa: SIM905
+    "attached above big brief briefly central claim claims complete concise core detail detailed details "
+    "entire following full here high idea ideas key level main major overall picture plain point points "
+    "provided quick quickly short simple simply takeaway takeaways terms theme themes uploaded whats whole words"
+).split()) | _SUMMARY_WORDS
 
 
 def _requested_pages(query: str, explicit_page: int = 0) -> set[int]:
@@ -255,6 +287,30 @@ def _requested_pages(query: str, explicit_page: int = 0) -> set[int]:
         if 1 <= start <= end and end - start <= 15:
             pages.update(range(start, end + 1))
     return pages
+
+
+def is_summary_query(query: str) -> bool:
+    """True when `query` asks for a broad whole-document summary/overview without naming pages or a specific topic."""
+    if not (query or "").strip() or _requested_pages(query):
+        return False
+    lowered = _TLDR_RE.sub(" tldr ", (query or "").lower())
+    norm = " ".join(re.sub(r"[^a-z0-9\s]+", " ", lowered).split())
+    if not norm:
+        return False
+    tokens = norm.split()
+    token_set = set(tokens)
+    has_cue = (
+        bool(token_set & _SUMMARY_WORDS)
+        or any(phrase in norm for phrase in _SUMMARY_PHRASES)
+        or ("about" in token_set and bool({"what", "whats"} & token_set))
+    )
+    if not has_cue:
+        return False
+    topic_words = [
+        t for t in tokens
+        if t not in _STOPWORDS and t not in _DOC_NOUNS and t not in _SUMMARY_FILLER
+    ]
+    return not topic_words
 
 
 def _build_segments(raw_text: str, seg_chars: int = 1600) -> tuple[list[dict], str]:
@@ -305,8 +361,10 @@ _STOPWORDS = frozenset((  # noqa: SIM905 - a word list reads better
     "a an and are as at be but by can could did do does for from had has have how i if in into is it its me "
     "my of on or our please say said should so some tell than that the their them then there these they this "
     "those to us was we were what when where which while who why will with would you your about again also "
-    "any just more most explain show give mean means such only other same very thanks thank"
-).split())
+    "any just more most explain show give mean means such only other same very thanks thank "
+    "attached brief briefly describe discuss entire full main key overall page pages pp provided quick "
+    "quickly review whole"
+).split()) | _DOC_NOUNS | _SUMMARY_WORDS
 
 
 # Tokens of select_pdf_page_images' visual trigger words (figure, table, equation, matrix, derivation, proof, ...):
@@ -349,18 +407,25 @@ def retrieve_document_passages(
         return "", 0, False
 
     req_pages = _requested_pages(query, explicit_page)
-    is_generic = not req_pages and (not (query or "").strip() or bool(_GENERIC_DOC_QUERY.match(query or "")))
+    is_generic = not req_pages and (not (query or "").strip() or is_summary_query(query or ""))
     if is_generic:
         return "", 0, False
 
     ids = [s["idx"] for s in segments]
     docs = [f"{s['section']}\n{s['text']}" for s in segments]
-    kw_query = query
+    page_num_tokens = {str(p) for p in req_pages}
+    query_for_kw = _QUERY_PAGE_RE.sub(" ", query or "") if req_pages else (query or "")
     if strict:
-        distinct = _distinctive_tokens(query, docs)
+        distinct = _distinctive_tokens(query_for_kw, docs) - page_num_tokens
         if not distinct and not req_pages:
             return "", 0, False
         kw_query = " ".join(sorted(distinct))
+    elif req_pages:
+        kw_query = " ".join(
+            t for t in hybrid.tokenize(query_for_kw) if t not in page_num_tokens and t not in _STOPWORDS
+        )
+    else:
+        kw_query = query_for_kw
     kw = hybrid.KeywordIndex(ids, docs)
     bm25_top = kw.top(kw_query, min(len(segments), 20)) if kw_query.strip() else []
     bm25_rank = {idx: rank for rank, idx in enumerate(bm25_top, 1)}
@@ -423,6 +488,109 @@ def retrieve_document_passages(
     return (header + "\n\n".join(blocks)).strip()[:budget_chars], len(ordered), True
 
 
+def stratified_document_sample(raw_text: str, max_chars: int = MAX_RAW_DOC_CHARS) -> tuple[str, int]:
+    """Build a whole-document stratified sample (<= `max_chars`) containing `[Document outline]` plus evenly spread
+    passages from every top-level section in document order, preserving `[Section: ...]` and `[Page N]` tags."""
+    segments, outline = _build_segments(raw_text)
+    if not segments:
+        return raw_text[:max_chars], 0
+
+    header = f"[Document outline]\n{outline}\n\n" if outline else ""
+    if len(header) >= max_chars:
+        return header[:max_chars], 1
+    avail = max_chars - len(header)
+
+    raw_secs = [s["section"].strip() for s in segments if s["section"].strip()]
+    groups: dict[str, list[dict]] = {}
+    if raw_secs:
+        top_distinct = {s.split(" > ", 1)[0].strip() for s in raw_secs if s.split(" > ", 1)[0].strip()}
+        full_distinct = set(raw_secs)
+        use_top_prefix = len(top_distinct) >= 3 or len(top_distinct) == len(full_distinct)
+        for seg in segments:
+            sec = seg["section"].strip()
+            key = (sec.split(" > ", 1)[0].strip() if use_top_prefix else sec) or "Front matter"
+            groups.setdefault(key, []).append(seg)
+    else:
+        n_buckets = min(20, max(4, round(len(raw_text) / 25_000)))
+        n_buckets = min(n_buckets, len(segments))
+        for i, seg in enumerate(segments):
+            b_idx = min(n_buckets - 1, (i * n_buckets) // len(segments))
+            groups.setdefault(f"Part {b_idx + 1}", []).append(seg)
+
+    group_items = list(groups.items())
+    n_sections = len(group_items)
+
+    def _seg_cost(seg: dict) -> int:
+        sec = seg["section"].strip()
+        return len(seg["text"]) + (len(sec) + 16 if sec else 4)
+
+    totals = [sum(_seg_cost(s) for s in g_segs) for _, g_segs in group_items]
+    alloc = [0] * n_sections
+    remaining = set(range(n_sections))
+    rem_budget = avail
+    while remaining:
+        share = max(1, rem_budget // len(remaining))
+        under = [k for k in remaining if totals[k] <= share]
+        if not under:
+            for k in remaining:
+                alloc[k] = share
+            break
+        for k in under:
+            alloc[k] = totals[k]
+            rem_budget -= totals[k]
+            remaining.remove(k)
+
+    picked: list[tuple[int, str, str]] = []
+    for k, (_key, g_segs) in enumerate(group_items):
+        budget_k = max(1, alloc[k])
+        avg_c = max(1, totals[k] // len(g_segs))
+        want = min(len(g_segs), max(1, budget_k // avg_c))
+        if want == 1:
+            cand_indices = [0]
+        elif want >= len(g_segs):
+            cand_indices = list(range(len(g_segs)))
+        else:
+            cand_indices = sorted({round(j * (len(g_segs) - 1) / (want - 1)) for j in range(want)})
+
+        used_k = 0
+        took_any = False
+        for gi in cand_indices:
+            seg = g_segs[gi]
+            sec = seg["section"].strip()
+            sec_overhead = len(sec) + 16 if sec else 4
+            txt = seg["text"]
+            cost = len(txt) + sec_overhead
+            if not took_any and cost > budget_k:
+                trim_len = max(80, budget_k - sec_overhead)
+                picked.append((seg["idx"], sec, txt[:trim_len]))
+                break
+            if took_any and used_k + cost > budget_k:
+                continue
+            picked.append((seg["idx"], sec, txt))
+            used_k += cost
+            took_any = True
+
+    picked.sort(key=lambda item: item[0])
+    blocks: list[str] = []
+    used_total = len(header)
+    last_sec = None
+    for _idx, sec, txt in picked:
+        prefix = f"[Section: {sec}]\n" if sec and sec != last_sec else ""
+        piece = f"{prefix}{txt}"
+        sep_len = 2 if blocks else 0
+        if used_total + sep_len + len(piece) > max_chars:
+            room = max_chars - used_total - sep_len
+            if room > len(prefix) + 80:
+                blocks.append(piece[:room])
+            break
+        blocks.append(piece)
+        used_total += sep_len + len(piece)
+        if sec:
+            last_sec = sec
+
+    return (header + "\n\n".join(blocks))[:max_chars], n_sections
+
+
 def prepare_document_block(
     item: dict | str | Path,
     index: int = 1,
@@ -432,7 +600,7 @@ def prepare_document_block(
     """Build (<attached_file ...>...</attached_file>, metadata_dict) ready to append to a turn's HumanMessage.
     Short documents (<= DOC_DIRECT_CHARS) go in verbatim. Long documents use zero-LLM question-targeted retrieval
     across the ENTIRE document when the question targets specific content/pages, falling back to multi-part
-    condensing for broad whole-document summary requests."""
+    condensing (using a whole-document stratified sample when > MAX_RAW_DOC_CHARS) for broad summary requests."""
     path, name, ext = _normalize_item(item)
     sha = item.get("sha") if isinstance(item, dict) else None
     if not sha and path.is_file():
@@ -451,8 +619,7 @@ def prepare_document_block(
         body = raw
         coverage = f"full text ({total_chars:,} characters)"
     else:
-        # strict: only distinctive words (or named pages) select passages; "summarize this paper for me" and other
-        # broad requests that share only common words with the document go to whole-document condensing below
+        # strict: only distinctive words (or named pages) select passages; broad summary requests go to condensing
         targeted_body, n_sel, matched = retrieve_document_passages(raw, query, budget_chars=DOC_DIRECT_CHARS,
                                                                    strict=True)
         if matched and targeted_body:
@@ -462,21 +629,34 @@ def prepare_document_block(
                 f"(searched full {total_chars:,} characters)"
             )
         else:
-            capped = raw[:MAX_RAW_DOC_CHARS]
-            truncated = total_chars > MAX_RAW_DOC_CHARS
+            if total_chars > MAX_RAW_DOC_CHARS:
+                source_for_condense, n_sections = stratified_document_sample(raw, max_chars=MAX_RAW_DOC_CHARS)
+            else:
+                source_for_condense, n_sections = raw, 0
             body, n_parts = "", 0
             if condense_fn is not None:
                 try:
-                    body, n_parts = condense_fn(capped)
+                    body, n_parts = condense_fn(source_for_condense)
                 except Exception as e:
                     log.warning("could not condense attached file %s: %s", name, e, extra={"json_fields": {
                         "event": "doc_condense_failed", "file": name, "error": str(e)[:200]}})
-            if body and n_parts:
+            if n_sections:
+                if body:
+                    parts_note = f", {n_parts} parts" if n_parts else ""
+                    coverage = (
+                        f"condensed from a sample across {n_sections} sections "
+                        f"({len(source_for_condense):,} of {total_chars:,} characters{parts_note})"
+                    )
+                else:
+                    body = source_for_condense[:DOC_DIRECT_CHARS]
+                    coverage = (
+                        f"sample across {n_sections} sections "
+                        f"({len(body):,} of {total_chars:,} characters)"
+                    )
+            elif body and n_parts:
                 coverage = f"condensed claims & verified quotes from {n_parts} parts ({total_chars:,} characters)"
-                if truncated:
-                    coverage += f"; first {MAX_RAW_DOC_CHARS:,} characters read"
             else:
-                body = capped[:DOC_DIRECT_CHARS]
+                body = source_for_condense[:DOC_DIRECT_CHARS]
                 coverage = f"first {len(body):,} of {total_chars:,} characters"
 
     block = f'<attached_file n={index} name="{name}" type="{ext}" coverage="{coverage}">\n{body}\n</attached_file>'
@@ -501,7 +681,10 @@ def _cached_or_disk_text(meta: dict) -> str:
 
 
 def search_attached_files(files: list, query: str, page: int = 0, max_chars: int = 12_000) -> str:
-    """Retrieve verbatim passages matching `query` (or `page`) across attached documents in a conversation."""
+    """Retrieve verbatim passages matching `query` (or `page`) across attached documents in a conversation.
+    Broad summary follow-ups return empty so `answer` uses the conversation's existing summary."""
+    if not page and is_summary_query(query):
+        return ""
     # The same document attached on several turns is searched once (by content hash, else path): otherwise its
     # passages were repeated once per attachment and each copy got only a fraction of the budget
     unique: dict[str, dict] = {}
@@ -536,6 +719,8 @@ def select_pdf_page_images(files: list, query: str = "", max_pages: int = 2) -> 
     if not files or max_pages <= 0:
         return blocks
     req_pages = sorted(_requested_pages(query))
+    if not req_pages and is_summary_query(query):
+        return blocks
     visual_pat = r"\b(?:fig(?:ure)?|diagram|plot|chart|table|eq(?:uation)?|matrix|deriv\w*|proof|formula)\b"
     wants_visual = bool(re.search(visual_pat, query or "", re.I))
     for meta in files:

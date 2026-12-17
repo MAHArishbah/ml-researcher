@@ -662,16 +662,24 @@ def prune_at_start() -> int:
         return removed
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_chunk_count() -> int:
+    return vectordb.count()
+
+
 saver, graph = backend()
 prune_at_start()
 reg = running()
 threads = list_threads(saver)
-if "thread" not in st.session_state:
+if q_thread := st.query_params.get("thread"):
+    st.session_state.thread = str(q_thread)
+    st.query_params.clear()
+elif "thread" not in st.session_state:
     st.session_state.thread = threads[0] if threads else "default"
 
 # ---------- sidebar: conversations + run details ----------
 with st.sidebar:
-    st.title("🔬 ML Researcher")
+    st.title("🔬 Residual")
     with st.form("new_thread", clear_on_submit=True, border=False):
         name = st.text_input("New conversation", placeholder="e.g. ggn-fisher")
         if st.form_submit_button("Start") and name.strip():
@@ -713,7 +721,7 @@ with st.sidebar:
                  help="Search every message in every conversation (Ctrl+K)"):
         search_dialog()
     try:
-        st.caption(f"{vectordb.count():,} chunks indexed")
+        st.caption(f"{_cached_chunk_count():,} chunks indexed")
     except Exception as e:
         st.caption(f"index unavailable: {e}")
 

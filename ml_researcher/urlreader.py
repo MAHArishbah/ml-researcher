@@ -41,7 +41,7 @@ MAX_CHARS = 200_000                      # read long articles whole; graph.py co
 MAX_REDIRECTS = 3
 TIMEOUT = urllib3.Timeout(connect=10, read=20)   # per connect / per read (s)
 TOTAL_SECONDS = 60                       # whole download, however slowly bytes arrive
-HEADERS = {"User-Agent": "ml-researcher/1.0 (personal study assistant; reads one page on request)"}
+HEADERS = {"User-Agent": "residual/1.0 (personal study assistant; reads one page on request)"}
 HTML_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
 DROP = "//script|//style|//noscript|//svg|//nav|//footer|//form|//iframe|//button|//aside"
 BLOCKS = ("h1", "h2", "h3", "h4", "p", "li", "pre", "blockquote", "figcaption", "td")

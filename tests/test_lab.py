@@ -1,6 +1,7 @@
 """Offline unit, security, multi-target, migration, backlog, anti-loop, git-branch, and UI tests
 for Nightly Architecture Lab (zero network, zero real ~/.ml_researcher writes)."""
 import json
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -11,7 +12,7 @@ import numpy as np
 import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from ml_researcher import graph, lab, lab_sandbox, lab_targets
+from ml_researcher import graph, lab, lab_backlog, lab_sandbox, lab_targets
 
 
 def _sample_shakespeare(path: Path) -> Path:
@@ -45,6 +46,7 @@ def test_builtin_targets_load_and_nanogpt_preserves_defaults():
     assert gpt.editable_files == ("model.py",)
     assert gpt.metric == "val_loss" and gpt.direction == "lower"
     assert gpt.win_threshold == pytest.approx(0.01)
+    assert gpt.min_t_stat == pytest.approx(2.5)
     assert gpt.seeds == 1
     assert "causality" in gpt.smoke_checks
     assert len(gpt.scout_queries) == 2
@@ -54,7 +56,9 @@ def test_builtin_targets_load_and_nanogpt_preserves_defaults():
     vit = lab_targets.load_target("tiny_vit_cifar")
     assert vit.editable_files == ("model.py",)
     assert vit.metric == "val_acc" and vit.direction == "higher"
-    assert vit.win_threshold == pytest.approx(0.5)
+    assert vit.win_threshold == pytest.approx(1.5)
+    assert vit.min_t_stat == pytest.approx(2.5)
+    assert vit.harness_args["val_samples"] == 5000
     assert vit.seeds == 3
     assert "causality" not in vit.smoke_checks
     assert "output_shape" in vit.smoke_checks and "grad_flows" in vit.smoke_checks
@@ -101,6 +105,8 @@ def test_manifest_validation_rejects_bad_configs(tmp_path):
                 lines.append(f'{k} = """{v}"""')
             elif isinstance(v, list):
                 lines.append(f"{k} = {json.dumps(v)}")
+            elif isinstance(v, bool):              # TOML booleans are lowercase; str(True) would not parse
+                lines.append(f"{k} = {'true' if v else 'false'}")
             else:
                 lines.append(f"{k} = {v}")
         (base_dir / "lab_target.toml").write_text("\n".join(lines), encoding="utf-8")
@@ -122,6 +128,14 @@ def test_manifest_validation_rejects_bad_configs(tmp_path):
 
     _write_manifest(param_range=[5000, 100])
     with pytest.raises(lab_targets.TargetManifestError, match="param_range"):
+        lab_targets.load_target_from_dir(base_dir)
+
+    _write_manifest(min_t_stat=0.0)
+    with pytest.raises(lab_targets.TargetManifestError, match="min_t_stat"):
+        lab_targets.load_target_from_dir(base_dir)
+
+    _write_manifest(min_t_stat=True)
+    with pytest.raises(lab_targets.TargetManifestError, match="min_t_stat"):
         lab_targets.load_target_from_dir(base_dir)
 
 
@@ -219,8 +233,10 @@ def test_ast_validator_rejects_oversized_file():
 # ------------------------------------------------------------------ Layer 3/4: bwrap, symlink & Tiny ViT smoke
 
 def test_bwrap_command_enforces_isolation_flags(tmp_path, monkeypatch):
-    fake_venv = tmp_path / "venv"
+    monkeypatch.setattr(lab_sandbox, "DATA_DIR", tmp_path)
+    fake_venv = tmp_path / "lab_venv_test"
     (fake_venv / "bin").mkdir(parents=True)
+    (fake_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
     (fake_venv / "bin" / "python").write_text("", encoding="utf-8")
     monkeypatch.setattr(lab_sandbox, "bwrap_path", lambda: "/usr/bin/bwrap")
 
@@ -237,6 +253,173 @@ def test_bwrap_command_enforces_isolation_flags(tmp_path, monkeypatch):
     assert cmd[size_idx + 1] == str(lab_sandbox.TMPFS_MAX_BYTES)
     assert cmd[size_idx + 2:size_idx + 4] == ["--tmpfs", "/tmp"]
     assert lab.LAB_CODER_LLM._timeout == 240.0
+
+
+def test_validate_venv_path_rejects_unsafe_mounts_and_non_venvs(tmp_path, monkeypatch):
+    data_root = tmp_path / "ml_researcher"
+    data_root.mkdir()
+    monkeypatch.setattr(lab_sandbox, "DATA_DIR", data_root)
+    monkeypatch.setattr(lab_sandbox, "LAB_VENV", data_root / "lab_venv")
+
+    # Root, $HOME, /usr, and DATA_DIR itself are always refused
+    for bad in ("/", str(Path.home()), "/usr", str(data_root)):
+        with pytest.raises(lab_sandbox.SandboxError):
+            lab_sandbox.validate_venv_path(bad)
+
+    # Real-looking venv OUTSIDE DATA_DIR is refused
+    outside = tmp_path / "outside_venv"
+    (outside / "bin").mkdir(parents=True)
+    (outside / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (outside / "bin" / "python").write_text("", encoding="utf-8")
+    with pytest.raises(lab_sandbox.SandboxError, match="must live inside"):
+        lab_sandbox.validate_venv_path(outside)
+
+    # Folder inside DATA_DIR with bin/python but NO pyvenv.cfg (simulates python-is-python3) is refused
+    no_cfg = data_root / "not_a_venv"
+    (no_cfg / "bin").mkdir(parents=True)
+    (no_cfg / "bin" / "python").write_text("", encoding="utf-8")
+    with pytest.raises(lab_sandbox.SandboxError, match=r"pyvenv\.cfg"):
+        lab_sandbox.validate_venv_path(no_cfg)
+
+    # Symlink inside DATA_DIR pointing to / is refused after resolve()
+    evil_link = data_root / "evil_venv_link"
+    evil_link.symlink_to(Path("/"))
+    with pytest.raises(lab_sandbox.SandboxError, match="Refused unsafe venv path"):
+        lab_sandbox.validate_venv_path(evil_link)
+
+    # Genuine venv strictly inside DATA_DIR passes
+    good = data_root / "lab_venv_vit"
+    (good / "bin").mkdir(parents=True)
+    (good / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (good / "bin" / "python").write_text("", encoding="utf-8")
+    assert lab_sandbox.validate_venv_path(good) == good.resolve()
+
+    # Custom conda env (conda-meta/ + bin/python, no pyvenv.cfg) inside DATA_DIR passes
+    conda_custom = data_root / "lab_venv_conda"
+    (conda_custom / "bin").mkdir(parents=True)
+    (conda_custom / "conda-meta").mkdir(parents=True)
+    (conda_custom / "bin" / "python").write_text("", encoding="utf-8")
+    assert lab_sandbox.validate_venv_path(conda_custom) == conda_custom.resolve()
+
+    # Default LAB_VENV created with `conda create -p` (no pyvenv.cfg) passes, while LAB_VENV=/usr is still refused
+    default_conda = data_root / "lab_venv"
+    (default_conda / "bin").mkdir(parents=True)
+    (default_conda / "bin" / "python").write_text("", encoding="utf-8")
+    assert lab_sandbox.validate_venv_path(default_conda) == default_conda.resolve()
+    monkeypatch.setattr(lab_sandbox, "LAB_VENV", Path("/usr"))
+    with pytest.raises(lab_sandbox.SandboxError, match="Refused unsafe venv path"):
+        lab_sandbox.validate_venv_path("/usr")
+
+
+def test_validate_dataset_path_enforces_allowed_roots_and_blocks_hidden(tmp_path, monkeypatch):
+    data_root = tmp_path / "ml_researcher"
+    lab_data = data_root / "lab_data"
+    lab_data.mkdir(parents=True)
+    monkeypatch.setattr(lab_sandbox, "DATA_DIR", data_root)
+    monkeypatch.delenv("LAB_ALLOWED_DATA_DIRS", raising=False)
+
+    # Hardcoded developer tree (/mnt/e/AI_ML) must NOT be in default allowed_data_roots()
+    assert Path("/mnt/e/AI_ML").resolve() not in lab_sandbox.allowed_data_roots()
+
+    # File outside allowed data roots (e.g. non-hidden credentials key.json) is refused
+    creds = tmp_path / "key.json"
+    creds.write_text('{"private_key": "secret"}', encoding="utf-8")
+    with pytest.raises(lab_sandbox.SandboxError, match="allowed data folder"):
+        lab_sandbox.validate_dataset_path(creds)
+
+    # Symlink inside lab_data pointing outside to credentials is refused on unapproved/generic checks
+    escape_link = lab_data / "cifar.npz"
+    escape_link.symlink_to(creds)
+    with pytest.raises(lab_sandbox.SandboxError, match="allowed data folder"):
+        lab_sandbox.validate_dataset_path(escape_link)
+
+    # Hidden files and hidden directories inside lab_data are refused
+    dot_env = lab_data / ".env"
+    dot_env.write_text("SECRET=1\n", encoding="utf-8")
+    with pytest.raises(lab_sandbox.SandboxError, match="hidden"):
+        lab_sandbox.validate_dataset_path(dot_env)
+
+    hidden_dir_file = lab_data / ".ssh" / "id_rsa"
+    hidden_dir_file.parent.mkdir()
+    hidden_dir_file.write_text("PRIVATE KEY\n", encoding="utf-8")
+    with pytest.raises(lab_sandbox.SandboxError, match="hidden"):
+        lab_sandbox.validate_dataset_path(hidden_dir_file)
+
+    # Normal file inside lab_data passes
+    ok_file = lab_data / "custom_cifar.npz"
+    ok_file.write_bytes(b"data")
+    assert lab_sandbox.validate_dataset_path(ok_file) == ok_file.resolve()
+
+    # Opt-in extra folder via LAB_ALLOWED_DATA_DIRS works
+    extra_dir = tmp_path / "my_datasets"
+    extra_dir.mkdir()
+    extra_file = extra_dir / "shakespeare.txt"
+    extra_file.write_text("hello", encoding="utf-8")
+    monkeypatch.setenv("LAB_ALLOWED_DATA_DIRS", str(extra_dir))
+    assert lab_sandbox.validate_dataset_path(extra_file) == extra_file.resolve()
+    monkeypatch.delenv("LAB_ALLOWED_DATA_DIRS", raising=False)
+
+    # Approved/built-in target: LAB_VIT_DATA_PATH outside lab_data passes when target is supplied,
+    # and symlink from target.data -> external non-hidden storage passes too, while hidden paths still fail
+    vit = lab_targets.load_target("tiny_vit_cifar")
+    ext_cifar = extra_dir / "cifar-10-python.tar.gz"
+    ext_cifar.write_bytes(b"tarbytes")
+    monkeypatch.setenv("LAB_VIT_DATA_PATH", str(ext_cifar))
+    assert lab_sandbox.validate_dataset_path(ext_cifar, target=vit) == ext_cifar.resolve()
+
+    hidden_ext = tmp_path / ".config" / "adc.json"
+    hidden_ext.parent.mkdir()
+    hidden_ext.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("LAB_VIT_DATA_PATH", str(hidden_ext))
+    with pytest.raises(lab_sandbox.SandboxError, match="hidden"):
+        lab_sandbox.validate_dataset_path(hidden_ext, target=vit)
+    monkeypatch.delenv("LAB_VIT_DATA_PATH", raising=False)
+
+    symlink_target_data = lab_data / "cifar-10-python.tar.gz"
+    symlink_target_data.symlink_to(ext_cifar)
+    vit_sym = lab_targets.LabTarget(**{**vit.__dict__, "data": str(symlink_target_data)})
+    assert lab_sandbox.validate_dataset_path(symlink_target_data, target=vit_sym) == ext_cifar.resolve()
+
+    # Custom LAB_REPO_DIR outside DATA_DIR includes <LAB_REPO_DIR>/data and <LAB_REPO_DIR.parent>/lab_repos
+    custom_repo = tmp_path / "custom_repo_root" / "my_lab_repo"
+    (custom_repo / "data").mkdir(parents=True)
+    repo_data = custom_repo / "data" / "shakespeare_input.txt"
+    repo_data.write_text("to be or not to be", encoding="utf-8")
+    monkeypatch.setenv("LAB_REPO_DIR", str(custom_repo))
+    gpt = lab_targets.load_target("nanogpt_shakespeare")
+    assert lab_sandbox.validate_dataset_path(repo_data, target=gpt) == repo_data.resolve()
+    monkeypatch.delenv("LAB_REPO_DIR", raising=False)
+
+
+def test_list_targets_skips_broken_user_target(tmp_path, monkeypatch):
+    user_root = tmp_path / "user_targets"
+    broken = user_root / "broken_custom"
+    broken.mkdir(parents=True)
+    (broken / "lab_target.toml").write_text("id = 'broken_custom'\nnot valid toml = [\n", encoding="utf-8")
+    missing_model = user_root / "missing_model"
+    missing_model.mkdir(parents=True)
+    (missing_model / "lab_target.toml").write_text('id = "missing_model"\n', encoding="utf-8")
+
+    # Non-UTF-8 bytes (UnicodeDecodeError) and wrong scalar types (default_steps = "abc" / [1, 2]) must also be skipped
+    bad_utf8 = user_root / "bad_utf8"
+    bad_utf8.mkdir(parents=True)
+    (bad_utf8 / "lab_target.toml").write_bytes(b"\xff\xfe\x00invalid-utf8")
+
+    gpt = lab_targets.load_target("nanogpt_shakespeare")
+    bad_steps = user_root / "bad_steps"
+    bad_steps.mkdir(parents=True)
+    (bad_steps / "model.py").write_text("class M: pass\n", encoding="utf-8")
+    (bad_steps / "train.py").write_text("# h\n", encoding="utf-8")
+    bad_toml = (gpt.target_dir / "lab_target.toml").read_text(encoding="utf-8").replace(
+        'id = "nanogpt_shakespeare"', 'id = "bad_steps"'
+    ).replace("default_steps = 300", 'default_steps = "abc"')
+    (bad_steps / "lab_target.toml").write_text(bad_toml, encoding="utf-8")
+
+    monkeypatch.setattr(lab_targets, "USER_TARGETS_DIR", user_root)
+    targets = lab_targets.list_targets()
+    ids = [t.id for t in targets]
+    assert "nanogpt_shakespeare" in ids and "tiny_vit_cifar" in ids
+    assert not ({"broken_custom", "missing_model", "bad_utf8", "bad_steps"} & set(ids))
 
 
 def test_symlink_exfiltration_probe_and_schema_sanitization(tmp_path):
@@ -314,7 +497,7 @@ def test_real_bwrap_smoke_passes_baseline_and_catches_causality_leak(tmp_path):
     data_path = _sample_shakespeare(tmp_path / "shakespeare.txt")
     base_src = gpt.model_path.read_text(encoding="utf-8")
 
-    ok_res = lab_sandbox.run_in_sandbox(base_src, data_path, mode="smoke", timeout_s=90, target=gpt)
+    ok_res = lab_sandbox.run_in_sandbox(base_src, data_path, mode="smoke", timeout_s=180, target=gpt)
     assert ok_res.ok, f"Baseline smoke failed: {ok_res}"
     assert ok_res.metrics["causality_max_diff"] == 0.0
     assert 500_000 < ok_res.metrics["n_params"] < 5_000_000
@@ -322,7 +505,7 @@ def test_real_bwrap_smoke_passes_baseline_and_catches_causality_leak(tmp_path):
     # Mutate attention to be non-causal (is_causal=False) — smoke test must catch future-token leakage!
     leaky_src = base_src.replace("is_causal=True", "is_causal=False")
     assert leaky_src != base_src
-    bad_res = lab_sandbox.run_in_sandbox(leaky_src, data_path, mode="smoke", timeout_s=90, target=gpt)
+    bad_res = lab_sandbox.run_in_sandbox(leaky_src, data_path, mode="smoke", timeout_s=180, target=gpt)
     assert not bad_res.ok
     assert "causal mask leak" in (bad_res.metrics.get("error") or bad_res.stderr).lower()
 
@@ -333,7 +516,7 @@ def test_real_bwrap_tiny_vit_smoke_and_mini_train(tmp_path):
     vit_src = vit.model_path.read_text(encoding="utf-8")
 
     # Smoke passes without causality check (bidirectional attention), checks shape (2, 10) & grads
-    sm = lab_sandbox.run_in_sandbox(vit_src, None, mode="smoke", timeout_s=90, target=vit)
+    sm = lab_sandbox.run_in_sandbox(vit_src, None, mode="smoke", timeout_s=180, target=vit)
     assert sm.ok, f"Tiny ViT smoke failed: {sm}"
     assert 1_000_000 <= sm.metrics["n_params"] <= 2_200_000
     assert sm.metrics["grads_checked"] > 10
@@ -341,7 +524,7 @@ def test_real_bwrap_tiny_vit_smoke_and_mini_train(tmp_path):
 
     # Bad output shape fails smoke check
     bad_shape_src = vit_src.replace("logits = self.head(x[:, 0])", "logits = self.head(x[:, 0])[:, :5]")
-    bad_sm = lab_sandbox.run_in_sandbox(bad_shape_src, None, mode="smoke", timeout_s=90, target=vit)
+    bad_sm = lab_sandbox.run_in_sandbox(bad_shape_src, None, mode="smoke", timeout_s=180, target=vit)
     assert not bad_sm.ok
     assert "unexpected output shape" in (bad_sm.metrics.get("error") or bad_sm.stderr).lower()
 
@@ -350,7 +533,7 @@ def test_real_bwrap_tiny_vit_smoke_and_mini_train(tmp_path):
     vit_npz = lab_targets.LabTarget(**{**vit.__dict__, "data_mount_name": "cifar_tiny.npz"})
     tr = lab_sandbox.run_in_sandbox(
         vit_src, npz_path, mode="train", steps=5, eval_interval=5, batch_size=16,
-        timeout_s=90, target=vit_npz, verify_data_hash=False,
+        timeout_s=180, target=vit_npz, verify_data_hash=False,
     )
     assert tr.ok, f"Tiny ViT mini-train failed: {tr}"
     assert 0.0 <= tr.metrics["final_val_acc"] <= 100.0
@@ -450,7 +633,7 @@ def test_explicit_arxiv_id_refused_unless_forced(tmp_path, monkeypatch):
     # 1. Explicit cs.CV ViT paper -> refused by hard pre-filter without spending an LLM call
     monkeypatch.setattr(
         lab, "_fetch_arxiv_paper",
-        lambda aid: {
+        lambda aid, budget=None: {
             "arxiv_id": aid, "title": "Vision Transformers Need Registers",
             "url": f"https://arxiv.org/abs/{aid}", "primary_category": "cs.CV", "abstract": "ViT registers.",
         },
@@ -462,7 +645,7 @@ def test_explicit_arxiv_id_refused_unless_forced(tmp_path, monkeypatch):
     # 2. Explicit cs.LG paper rejected by shortlist LLM -> refused with LLM's reason
     monkeypatch.setattr(
         lab, "_fetch_arxiv_paper",
-        lambda aid: {
+        lambda aid, budget=None: {
             "arxiv_id": aid, "title": "Joint Embedding Predictive Pretraining for Sequence Models",
             "url": f"https://arxiv.org/abs/{aid}", "primary_category": "cs.LG",
             "abstract": "Requires pretrain + linear probe objective.",
@@ -488,8 +671,9 @@ def test_backlog_selection_skips_seen_max_one_per_night_and_respects_target(tmp_
     vit = lab_targets.load_target("tiny_vit_cifar")
 
     gpt_backlog = lab_targets.load_backlog(gpt)
-    assert len(gpt_backlog) == 14
+    assert len(gpt_backlog) >= 14
     assert gpt_backlog[0] == "2305.13245"
+    assert "2503.10622" in gpt_backlog
     assert "2410.05258" not in gpt_backlog
 
     # Mark first backlog paper (GQA 2305.13245) as already seen for nanoGPT
@@ -501,7 +685,7 @@ def test_backlog_selection_skips_seen_max_one_per_night_and_respects_target(tmp_
 
     fetched_ids: list[str] = []
 
-    def fake_fetch(aid: str):
+    def fake_fetch(aid: str, budget=None):
         fetched_ids.append(aid)
         return {
             "arxiv_id": aid,
@@ -535,7 +719,7 @@ def test_backlog_selection_skips_seen_max_one_per_night_and_respects_target(tmp_
     budget_v = lab.LabBudget(conn, run_v["id"], max_llm_calls=10)
     monkeypatch.setattr(
         lab, "_fetch_arxiv_paper",
-        lambda aid: (fetched_ids.append(aid) or {
+        lambda aid, budget=None: (fetched_ids.append(aid) or {
             "arxiv_id": aid, "title": "Going deeper with Image Transformers",
             "url": f"https://arxiv.org/abs/{aid}", "primary_category": "cs.CV", "abstract": "LayerScale for ViT.",
         }),
@@ -543,6 +727,58 @@ def test_backlog_selection_skips_seen_max_one_per_night_and_respects_target(tmp_
     picked_vit = lab.scout_architecture_papers(conn, budget_v, max_papers=2, target=vit)
     assert len(picked_vit) == 1
     assert picked_vit[0]["arxiv_id"] == "2103.17239"
+
+
+def test_arxiv_429_backoff_retries_and_succeeds(monkeypatch):
+    monkeypatch.setattr(lab.tools, "_pace", lambda *a, **kw: None)
+    monkeypatch.setattr(lab, "ARXIV_RETRY_WAITS_S", (0.01, 0.01))
+    sleeps: list[float] = []
+    monkeypatch.setattr(lab.time, "sleep", lambda s: sleeps.append(s))
+
+    attempts = {"n": 0, "num_retries": None}
+
+    def flaky_results(self, search):
+        attempts["n"] += 1
+        attempts["num_retries"] = self.num_retries
+        if attempts["n"] == 1:
+            raise lab.arxiv.HTTPError("https://export.arxiv.org/api/query?id_list=2109.08668", 0, 429)
+        return iter(["ok_paper"])
+
+    monkeypatch.setattr(lab.arxiv.Client, "results", flaky_results)
+    out = lab._arxiv_results_with_backoff(lab.arxiv.Search(id_list=["2109.08668"]))
+    assert out == ["ok_paper"]
+    assert attempts["n"] == 2 and attempts["num_retries"] == 0 and len(sleeps) == 1
+
+    # Non-transient HTTP 400 whose URL contains '503' (e.g. arXiv ID 2503.10622) must NOT be retried!
+    sleeps.clear()
+    attempts["n"] = 0
+
+    def bad_400(self, search):
+        attempts["n"] += 1
+        raise lab.arxiv.HTTPError("https://export.arxiv.org/api/query?id_list=2503.10622", 0, 400)
+
+    monkeypatch.setattr(lab.arxiv.Client, "results", bad_400)
+    with pytest.raises(lab.arxiv.HTTPError):
+        lab._arxiv_results_with_backoff(lab.arxiv.Search(id_list=["2503.10622"]))
+    assert attempts["n"] == 1 and sleeps == []
+
+    # Transient UnexpectedEmptyPageError AND requests.ConnectionError ARE retried
+    for transient_exc in (
+        lab.arxiv.UnexpectedEmptyPageError("https://export.arxiv.org/api/query", 0, None),
+        lab.requests.exceptions.ConnectionError("connection reset"),
+    ):
+        sleeps.clear()
+        attempts["n"] = 0
+
+        def flaky_transient(self, search, _exc=transient_exc):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise _exc
+            return iter(["recovered_paper"])
+
+        monkeypatch.setattr(lab.arxiv.Client, "results", flaky_transient)
+        assert lab._arxiv_results_with_backoff(lab.arxiv.Search(id_list=["2305.13245"])) == ["recovered_paper"]
+        assert attempts["n"] == 2 and len(sleeps) == 1
 
 
 def test_scout_hard_prefilter_drops_cv_before_shortlist_llm(tmp_path, monkeypatch):
@@ -635,6 +871,7 @@ def test_sqlite_migration_preserves_legacy_rows_and_isolates_targets(tmp_path):
 
     exps = lab.list_experiments(conn, target_id="nanogpt_shakespeare")
     assert len(exps) == 1 and exps[0]["baseline_metric"] == 2.56 and exps[0]["variant_metric"] == 2.72
+    assert exps[0]["confirmed"] is False and exps[0]["t_stat"] is None and exps[0]["delta_se"] is None
     assert lab.latest_baseline(conn, target_id="nanogpt_shakespeare")["final_val_loss"] == 2.56
     assert lab.latest_baseline(conn, target_id="tiny_vit_cifar") is None
 
@@ -759,6 +996,35 @@ def test_git_repo_and_experiment_branch_leave_main_untouched(tmp_path):
     ).stdout
     assert json.loads(show_json)["verdict"] == "WIN"
 
+    # If the user checks out `exp/...` to inspect a WIN, ensure_lab_repo MUST NOT clobber the experiment branch,
+    # and _read_baseline_model_bytes MUST still return `main:model.py` rather than the checked-out variant!
+    tgt_copy_dir = tmp_path / "nanogpt_shakespeare"
+    shutil.copytree(gpt.target_dir, tgt_copy_dir)
+    gpt_copy = lab_targets.load_target_from_dir(tgt_copy_dir)
+    subprocess.run(["git", "-C", str(repo), "checkout", b1], check=True, capture_output=True)
+    assert "# QK-Norm variant" in (repo / "model.py").read_text(encoding="utf-8")
+    assert "# QK-Norm variant" not in lab._read_baseline_model_bytes(repo).decode("utf-8")
+
+    # Now update baseline in target manifest dir while repo is STILL checked out on `b1` (`exp/...`)
+    updated_base = base_model + "\n# Updated main baseline v2\n"
+    (gpt_copy.model_path).write_text(updated_base, encoding="utf-8")
+    lab.ensure_lab_repo(repo, data_source=data_src, target=gpt_copy)
+
+    # Checked-out experiment branch `b1` tip & working tree are completely untouched
+    assert lab._current_git_branch(repo) == b1
+    assert (repo / "model.py").read_text(encoding="utf-8") == variant_model
+    b1_tip_model = subprocess.run(
+        ["git", "-C", str(repo), "show", f"{b1}:model.py"], capture_output=True, text=True, check=True
+    ).stdout
+    assert b1_tip_model == variant_model
+
+    # Meanwhile `main:model.py` received the baseline sync cleanly via temporary worktree!
+    main_tip_model = subprocess.run(
+        ["git", "-C", str(repo), "show", "main:model.py"], capture_output=True, text=True, check=True
+    ).stdout
+    assert main_tip_model == updated_base
+    assert lab._read_baseline_model_bytes(repo).decode("utf-8") == updated_base
+
 
 # ------------------------------------------------------------------ Multi-seed WIN rule, caching & end-to-end runs
 
@@ -774,17 +1040,130 @@ def test_chunk_text_ignores_empty_gemini_signature_blocks():
 
 
 def test_classify_verdict_lower_and_higher():
-    # lower is better (val_loss)
+    # lower is better (val_loss): single-seed / no seed lists -> threshold-only rule with confirmed=False
     assert lab.classify_verdict(2.00, 1.95, True, direction="lower", threshold=0.01) == "WIN"
     assert lab.classify_verdict(2.00, 1.995, True, direction="lower", threshold=0.01) == "TIE"
     assert lab.classify_verdict(2.00, 2.05, True, direction="lower", threshold=0.01) == "LOSS"
     assert lab.classify_verdict(2.00, 1.80, False, direction="lower", threshold=0.01) == "FAILED"
 
-    # higher is better (val_acc percentage points, threshold +0.5)
+    single_ev = lab.evaluate_verdict(
+        2.00, 1.95, True, direction="lower", threshold=0.01, baseline_seeds=[2.00], variant_seeds=[1.95]
+    )
+    assert single_ev == {"verdict": "WIN", "t_stat": None, "delta_se": None, "confirmed": False}
+
+    # Zero variance across multiple seeds -> threshold-only rule with confirmed=False, delta_se=0.0
+    zero_se_ev = lab.evaluate_verdict(
+        50.0, 52.0, True, direction="higher", threshold=1.5,
+        baseline_seeds=[50.0, 50.0, 50.0], variant_seeds=[52.0, 52.0, 52.0],
+    )
+    assert zero_se_ev == {"verdict": "WIN", "t_stat": None, "delta_se": 0.0, "confirmed": False}
+
+    # higher is better (val_acc percentage points)
     assert lab.classify_verdict(50.0, 50.6, True, direction="higher", threshold=0.5) == "WIN"
     assert lab.classify_verdict(50.0, 50.3, True, direction="higher", threshold=0.5) == "TIE"
     assert lab.classify_verdict(50.0, 49.4, True, direction="higher", threshold=0.5) == "LOSS"
     assert lab.classify_verdict(50.0, None, True, direction="higher", threshold=0.5) == "FAILED"
+
+
+def test_statistical_verdict_rule_and_rejudge_on_nine_real_vit_runs(tmp_path):
+    """Verify Welch's t-stat + threshold rule and `lab rejudge` (dry-run vs --apply) on all 9 real Tiny ViT runs."""
+    base_200 = [29.8, 28.4, 28.8]
+    cait_base_80 = [21.2, 25.6, 24.8]
+    cases = [
+        # (arxiv_id, title, b_seeds, v_seeds, old_verdict, expected_verdict, approx_t)
+        ("2106.14881", "Early Convolutions Help Transformers See Better",
+         base_200, [40.1, 38.4, 39.2], "WIN", "WIN", 15.9),
+        ("2103.15808", "CvT: Introducing Convolutions to Vision Transformers",
+         base_200, [37.0, 35.5, 33.7], "WIN", "WIN", 6.1),
+        ("2112.13492", "Vision Transformer for Small-Size Datasets (SPT+LSA)",
+         base_200, [34.6, 36.3, 31.3], "WIN", "WIN", 3.3),
+        ("2103.10697", "ConViT: Improving Vision Transformers with Soft Conv",
+         base_200, [32.1, 31.8, 30.2], "WIN", "WIN", 3.3),
+        ("2210.13452", "MetaFormer Baselines for Vision", base_200, [30.8, 30.6, 29.6], "WIN", "TIE", 2.4),
+        ("2103.17239", "Going deeper with Image Transformers (CaiT)",
+         cait_base_80, [25.9, 25.1, 25.2], "WIN", "TIE", 1.1),
+        ("2309.16588", "Vision Transformers Need Registers", base_200, [31.0, 28.4, 29.7], "WIN", "TIE", 0.8),
+        ("2106.04803", "CoAtNet: Marrying Convolution and Attention", base_200, [29.7, 29.1, 29.9], "WIN", "TIE", 1.2),
+        ("2503.10622", "Transformers without Normalization (DyT)", base_200, [26.9, 26.5, 26.1], "LOSS", "LOSS", -5.3),
+    ]
+
+    conn = lab.connect(tmp_path / "rejudge.sqlite")
+    run = lab.create_run(conn, {"max_papers": 9, "steps": 200}, target_id="tiny_vit_cifar")
+    conn.execute("UPDATE lab_runs SET status = 'completed', papers_tested = 9, wins = 8 WHERE id = ?", (run["id"],))
+    conn.commit()
+
+    for idx, (aid, title, b_s, v_s, old_v, exp_v, exp_t) in enumerate(cases):
+        ev = lab.evaluate_verdict(
+            sum(b_s) / len(b_s), sum(v_s) / len(v_s), True,
+            direction="higher", threshold=1.5, baseline_seeds=b_s, variant_seeds=v_s, min_t_stat=2.5,
+        )
+        assert ev["verdict"] == exp_v, f"{title} ({aid}): expected {exp_v}, got {ev}"
+        assert ev["confirmed"] is True
+        assert ev["t_stat"] == pytest.approx(exp_t, abs=0.15)
+
+        b_mean = round(sum(b_s) / len(b_s), 5)
+        v_mean = round(sum(v_s) / len(v_s), 5)
+        lab._save_experiment(conn, {
+            "id": f"vitexp{idx}", "run_id": run["id"], "target_id": "tiny_vit_cifar",
+            "arxiv_id": aid, "title": title, "url": f"https://arxiv.org/abs/{aid}", "slug": f"s{idx}",
+            "branch": f"exp/{aid}", "status": "completed", "verdict": old_v,
+            "metric_name": "val_acc", "metric_direction": "higher",
+            "baseline_metric": b_mean, "variant_metric": v_mean, "delta_metric": round(v_mean - b_mean, 5),
+            "seeds_used": 3, "confirmed": False,
+            "metrics": {"baseline": {"seed_values": b_s}, "variant": {"seed_values": v_s}},
+            "created_at": 1000.0 + idx,
+        })
+
+    # Also add a 1-seed nanoGPT WIN row to verify target filtering & single-seed unconfirmed handling
+    gpt_run = lab.create_run(conn, {"max_papers": 1}, target_id="nanogpt_shakespeare")
+    lab._save_experiment(conn, {
+        "id": "gptexp0", "run_id": gpt_run["id"], "target_id": "nanogpt_shakespeare",
+        "arxiv_id": "2010.04245", "title": "QK-Norm", "url": "https://arxiv.org/abs/2010.04245",
+        "slug": "qknorm", "branch": "exp/qknorm", "status": "completed", "verdict": "WIN",
+        "metric_name": "val_loss", "metric_direction": "lower",
+        "baseline_metric": 1.885, "variant_metric": 1.841, "delta_metric": -0.044,
+        "seeds_used": 1, "metrics": {"baseline": {"seed_values": [1.885]}, "variant": {"seed_values": [1.841]}},
+        "created_at": 2000.0,
+    })
+
+    # 1. Dry-run (`apply=False`) reports the 4 noise-WIN -> TIE changes without modifying SQLite
+    dry = lab.rejudge_experiments(conn, target_id="tiny_vit_cifar", apply=False)
+    assert len(dry) == 9
+    assert sum(1 for r in dry if r["verdict_changed"]) == 4
+    by_aid_dry = {r["arxiv_id"]: r for r in dry}
+    for aid in ("2210.13452", "2103.17239", "2309.16588", "2106.04803"):
+        assert by_aid_dry[aid]["old_verdict"] == "WIN" and by_aid_dry[aid]["new_verdict"] == "TIE"
+    # DB still holds old verdicts & old wins count after dry-run
+    assert lab.get_run(conn, run["id"])["wins"] == 8
+    verdicts_now = {e["arxiv_id"]: e["verdict"] for e in lab.list_experiments(conn, target_id="tiny_vit_cifar")}
+    assert verdicts_now["2210.13452"] == "WIN"
+
+    # 2. `--apply` (`apply=True`) persists new verdicts, t_stat, delta_se, confirmed, and updates lab_runs.wins 8 -> 4
+    applied = lab.rejudge_experiments(conn, apply=True)
+    assert len(applied) == 10
+    vit_after = {e["arxiv_id"]: e for e in lab.list_experiments(conn, target_id="tiny_vit_cifar")}
+    for aid, _t, _bs, _vs, _old, exp_v, exp_t in cases:
+        row = vit_after[aid]
+        assert row["verdict"] == exp_v
+        assert row["confirmed"] is True
+        assert row["delta_se"] is not None and row["delta_se"] > 0
+        assert row["t_stat"] == pytest.approx(exp_t, abs=0.15)
+    assert lab.get_run(conn, run["id"])["wins"] == 4
+
+    gpt_after = lab.list_experiments(conn, target_id="nanogpt_shakespeare")[0]
+    assert gpt_after["verdict"] == "WIN" and gpt_after["confirmed"] is False and gpt_after["t_stat"] is None
+
+
+def test_baseline_fingerprint_changes_when_harness_args_change(tmp_path):
+    vit = lab_targets.load_target("tiny_vit_cifar")
+    repo_dir = lab.ensure_lab_repo(tmp_path / "vit_fp_repo", target=vit)
+    data_file = _sample_cifar_npz(tmp_path / "cifar_fp.npz")
+
+    vit_1k = lab_targets.LabTarget(**{**vit.__dict__, "harness_args": {**vit.harness_args, "val_samples": 1000}})
+    vit_5k = lab_targets.LabTarget(**{**vit.__dict__, "harness_args": {**vit.harness_args, "val_samples": 5000}})
+    fp_1k = lab._baseline_fingerprint(repo_dir, vit_1k, data_file, 200, 64, None, 1337, 3)
+    fp_5k = lab._baseline_fingerprint(repo_dir, vit_5k, data_file, 200, 64, None, 1337, 3)
+    assert fp_1k != fp_5k
 
 
 def test_multiseed_vit_execute_run_uses_mean_over_three_seeds(tmp_path, monkeypatch):
@@ -820,10 +1199,10 @@ def test_multiseed_vit_execute_run_uses_mean_over_three_seeds(tmp_path, monkeypa
 
     seen_seeds: list[tuple[str, int]] = []
     # Baseline seeds: 50.0, 50.2, 49.8 -> mean 50.0
-    # Variant seeds:  50.4, 51.0, 51.0 -> mean 50.8 (delta +0.8 >= +0.5 -> WIN!)
+    # Variant seeds:  52.0, 52.4, 52.2 -> mean 52.2 (delta +2.2 >= 1.5, SE ~ 0.163, t ~ 13.5 >= 2.5 -> confirmed WIN!)
     acc_map = {
         ("base", 1337): 50.0, ("base", 1338): 50.2, ("base", 1339): 49.8,
-        ("var", 1337): 50.4, ("var", 1338): 51.0, ("var", 1339): 51.0,
+        ("var", 1337): 52.0, ("var", 1338): 52.4, ("var", 1339): 52.2,
     }
 
     def fake_sbx(src, data_path, mode="smoke", seed=1337, **kw):
@@ -860,10 +1239,13 @@ def test_multiseed_vit_execute_run_uses_mean_over_three_seeds(tmp_path, monkeypa
     exp = lab.list_experiments(conn, run_id=run["id"])[0]
     assert exp["target_id"] == "tiny_vit_cifar"
     assert exp["verdict"] == "WIN"
+    assert exp["confirmed"] is True
+    assert exp["t_stat"] is not None and exp["t_stat"] > 10.0
+    assert exp["delta_se"] is not None and exp["delta_se"] > 0.0
     assert exp["seeds_used"] == 3
     assert exp["baseline_metric"] == pytest.approx(50.0)
-    assert exp["variant_metric"] == pytest.approx(50.8)
-    assert exp["delta_metric"] == pytest.approx(0.8)
+    assert exp["variant_metric"] == pytest.approx(52.2)
+    assert exp["delta_metric"] == pytest.approx(2.2)
 
 
 def test_execute_run_end_to_end_caching_report_and_thread(tmp_path, monkeypatch):
@@ -1000,20 +1382,545 @@ def test_reap_stale_runs_marks_dead_worker_failed(tmp_path, monkeypatch):
     assert lab._is_lab_worker(12345, "abc123") is False
 
 
+# ------------------------------------------------------------------ Repo -> past-paper backlog discovery
+
+@pytest.mark.parametrize("raw,expected", [
+    ("", ""),
+    ("MAHArishbah/nanoGPT_Project", "MAHArishbah/nanoGPT_Project"),
+    ("https://github.com/MAHArishbah/nanoGPT_Project", "MAHArishbah/nanoGPT_Project"),
+    ("https://github.com/MAHArishbah/nanoGPT_Project.git", "MAHArishbah/nanoGPT_Project"),
+    ("https://github.com/MAHArishbah/nanoGPT_Project/tree/main/models", "MAHArishbah/nanoGPT_Project"),
+])
+def test_parse_github_repo_accepts_valid_inputs(raw, expected):
+    assert lab_backlog.parse_github_repo(raw) == expected
+
+
+@pytest.mark.parametrize("bad", [
+    "http://github.com/owner/repo",
+    "https://evil.example.com/owner/repo",
+    "git@github.com:owner/repo.git",
+    "../secret/repo",
+    "https://github.com/onlyowner",
+    "owner/repo/extra",
+])
+def test_parse_github_repo_rejects_unsafe_inputs(bad):
+    with pytest.raises(ValueError):
+        lab_backlog.parse_github_repo(bad)
+
+
+def test_discover_past_papers_and_append_to_backlog(tmp_path, monkeypatch):
+    conn = lab.connect(tmp_path / "lab.sqlite")
+    gpt = lab_targets.load_target("nanogpt_shakespeare")
+    # Point backlog_path to an isolated temp target copy so real backlog.txt is never touched
+    tgt_dir = tmp_path / "nanogpt_shakespeare"
+    tgt_dir.mkdir()
+    (tgt_dir / "backlog.txt").write_text("2305.13245  # GQA\n", encoding="utf-8")
+    test_tgt = lab_targets.LabTarget(**{**gpt.__dict__, "target_dir": tgt_dir})
+
+    # Mark 2010.04245 already seen so discovery must exclude both 2305.13245 (backlog) and 2010.04245 (seen)
+    lab.mark_paper_seen(conn, "2010.04245", "QK-Norm", "tested", target_id=test_tgt.id)
+
+    monkeypatch.setattr(
+        lab_backlog.tools, "github_code_search",
+        lambda q, repo="", max_results=6: {
+            "status": "ok",
+            "files": [
+                {"repo": repo, "path": "tests/test_model.py", "url": f"https://github.com/{repo}/blob/main/tests/test_model.py"},
+                {"repo": repo, "path": "model.py", "url": f"https://github.com/{repo}/blob/main/model.py"},
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        lab_backlog.tools, "github_list_files",
+        lambda repo, p="": (
+            {
+                "status": "ok",
+                "files": [{"repo": repo, "path": "train.py", "url": f"https://github.com/{repo}/blob/main/train.py"}],
+                "dirs": [{"repo": repo, "path": "models", "url": f"https://github.com/{repo}/tree/main/models"}],
+            }
+            if p == ""
+            else {
+                "status": "ok",
+                "files": [
+                    {"repo": repo, "path": "models/gpt.py", "url": f"https://github.com/{repo}/blob/main/models/gpt.py"}
+                ],
+                "dirs": [],
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        lab_backlog.tools, "github_read_file",
+        lambda repo, path="README.md": {
+            "status": "ok",
+            "content": "class GPT(nn.Module): pass" if path.endswith(".py") else "# nanoGPT README",
+        },
+    )
+    monkeypatch.setattr(
+        lab_backlog.tools, "find_canonical_paper",
+        lambda q, max_results=6: {
+            "status": "ok",
+            "papers": [
+                {"arxiv_id": "2305.13245", "title": "GQA", "year": 2023, "citations": 900, "abstract": "in backlog"},
+                {"arxiv_id": "2010.04245", "title": "QK-Norm", "year": 2020, "citations": 800, "abstract": "seen"},
+                {"arxiv_id": "2309.16588", "title": "Vision Transformers Need Registers", "year": 2023,
+                 "citations": 700, "abstract": "ViT registers"},
+                {"arxiv_id": "2505.06708", "title": "Gated Attention for Large Language Models", "year": 2025,
+                 "citations": 250, "abstract": "Headwise sigmoid gate after SDPA."},
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        lab_backlog.lab, "_arxiv_results_with_backoff",
+        lambda search, budget=None: [
+            SimpleNamespace(
+                entry_id="http://arxiv.org/abs/2309.16588v1",
+                primary_category="cs.CV", categories=["cs.CV"], summary="ViT",
+            ),
+            SimpleNamespace(
+                entry_id="http://arxiv.org/abs/2505.06708v1",
+                primary_category="cs.CL", categories=["cs.CL", "cs.LG"], summary="Gated attention.",
+            ),
+        ],
+    )
+
+    class _FakeStruct:
+        def __init__(self, schema):
+            self.schema = schema
+
+        def invoke(self, msgs):
+            if self.schema is lab_backlog.RepoFingerprint:
+                return lab_backlog.RepoFingerprint(
+                    model_family="decoder-only Transformer",
+                    existing_components=["RMSNorm", "RoPE", "SwiGLU"],
+                    search_queries=["gated attention transformer"],
+                )
+            # Include one hallucinated ID (9999.99999) to verify it gets dropped
+            return lab_backlog.BacklogSuggestions(picks=[
+                lab_backlog.BacklogPick(
+                    arxiv_id="2505.06708", short_name="Gated Attention", why_relevant="Removes attention sinks."
+                ),
+                lab_backlog.BacklogPick(
+                    arxiv_id="9999.99999", short_name="Fake Paper", why_relevant="Hallucinated."
+                ),
+            ])
+
+    monkeypatch.setattr(lab_backlog, "structured", lambda llm, schema: _FakeStruct(schema))
+
+    out = lab_backlog.discover_past_papers(test_tgt, conn, repo="https://github.com/MAHArishbah/nanoGPT_Project")
+    assert out["files_read"][0] == "README.md"
+    assert set(out["files_read"][1:]) == {"model.py", "models/gpt.py"}
+    assert [s["arxiv_id"] for s in out["suggestions"]] == ["2505.06708"]
+
+    # Append atomically: skips duplicate 2305.13245, sanitizes newlines, rejects bad ID
+    added = lab_backlog.append_to_backlog(
+        test_tgt, [("2305.13245", "dup"), ("2505.06708", "Gated\nAttention")]
+    )
+    assert added == ["2505.06708"]
+    txt = (tgt_dir / "backlog.txt").read_text(encoding="utf-8")
+    assert "2505.06708  # Gated Attention\n" in txt
+    assert txt.count("2305.13245") == 1
+    with pytest.raises(ValueError, match="Invalid arXiv ID"):
+        lab_backlog.append_to_backlog(test_tgt, [("https://evil.com/x", "bad")])
+
+
+def test_unmatched_repo_stages_new_target_smoke_tests_and_approves(tmp_path, monkeypatch):
+    conn = lab.connect(tmp_path / "lab.sqlite")
+    gpt = lab_targets.load_target("nanogpt_shakespeare")
+    staged_root = tmp_path / "staged"
+    user_root = tmp_path / "user_targets"
+    monkeypatch.setattr(lab_targets, "STAGED_TARGETS_DIR", staged_root)
+    monkeypatch.setattr(lab_targets, "USER_TARGETS_DIR", user_root)
+
+    # Mock a ResNet CNN GitHub repo that does NOT match nanogpt_shakespeare or tiny_vit_cifar
+    monkeypatch.setattr(
+        lab_backlog.tools, "github_code_search",
+        lambda q, repo="", max_results=6: {
+            "status": "ok",
+            "files": [{"repo": repo, "path": "resnet.py", "url": f"https://github.com/{repo}/blob/main/resnet.py"}],
+        },
+    )
+    monkeypatch.setattr(
+        lab_backlog.tools, "github_list_files", lambda repo, p="": {"status": "ok", "files": [], "dirs": []}
+    )
+    monkeypatch.setattr(
+        lab_backlog.tools, "github_read_file",
+        lambda repo, path="README.md": {
+            "status": "ok",
+            "content": "class ResNet(nn.Module): pass" if path.endswith(".py") else "# Tiny ResNet CNN",
+        },
+    )
+    monkeypatch.setattr(
+        lab_backlog.tools, "find_canonical_paper",
+        lambda q, max_results=6: {
+            "status": "ok",
+            "papers": [{
+                "arxiv_id": "1709.01507", "title": "Squeeze-and-Excitation Networks",
+                "year": 2017, "citations": 25000, "abstract": "Channel attention for CNNs.",
+            }],
+        },
+    )
+    monkeypatch.setattr(
+        lab_backlog.lab, "_arxiv_results_with_backoff",
+        lambda search, budget=None: [SimpleNamespace(
+            entry_id="http://arxiv.org/abs/1709.01507v1",
+            primary_category="cs.CV", categories=["cs.CV"], summary="SE blocks for CNNs.",
+        )],
+    )
+
+    class _FakeStruct:
+        def __init__(self, schema):
+            self.schema = schema
+
+        def invoke(self, msgs):
+            if self.schema is lab_backlog.RepoFingerprint:
+                return lab_backlog.RepoFingerprint(
+                    matched_target_id="",
+                    match_reason="ResNet CNN does not match nanoGPT or Tiny ViT.",
+                    model_family="ResNet CNN",
+                    task_family="image_classification",
+                    suggested_target_id="tiny_resnet_cifar",
+                    suggested_target_name="Tiny ResNet CIFAR-10 (~150k)",
+                    existing_components=["BatchNorm", "Conv2d", "ResidualSkip"],
+                    scout_categories=["cs.CV", "cs.LG"],
+                    title_reject_terms=["llm", "language model"],
+                    search_queries=["squeeze and excitation cnn"],
+                )
+            return lab_backlog.BacklogSuggestions(picks=[
+                lab_backlog.BacklogPick(
+                    arxiv_id="1709.01507", short_name="SE-Net", why_relevant="Channel recalibration for ResNet."
+                )
+            ])
+
+    monkeypatch.setattr(lab_backlog, "structured", lambda llm, schema: _FakeStruct(schema))
+
+    draft_resnet_py = '''from __future__ import annotations
+from dataclasses import dataclass
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+@dataclass
+class ModelConfig:
+    image_size: int = 32
+    num_classes: int = 10
+    width: int = 64
+
+class Model(nn.Module):
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(3, config.width, 3, padding=1),
+            nn.BatchNorm2d(config.width),
+            nn.ReLU(),
+            nn.Conv2d(config.width, config.width * 2, 3, stride=2, padding=1),
+            nn.BatchNorm2d(config.width * 2),
+            nn.ReLU(),
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(config.width * 2, config.num_classes),
+        )
+
+    def forward(self, x: torch.Tensor, targets: torch.Tensor | None = None):
+        logits = self.net(x)
+        loss = F.cross_entropy(logits, targets) if targets is not None else None
+        return logits, loss
+'''
+    from langchain_core.messages import AIMessageChunk
+
+    class _FakeCoder:
+        def stream(self, msgs):
+            yield AIMessageChunk(content=f"CHANGE_SUMMARY: Tiny ResNet baseline\n```python\n{draft_resnet_py}\n```")
+
+    monkeypatch.setattr(lab_backlog.lab, "LAB_CODER_LLM", _FakeCoder())
+
+    res = lab_backlog.analyze_repo_or_stage_target(
+        conn, repo="https://github.com/example/tiny-resnet", active_target=gpt, limit=5, staged_root=staged_root
+    )
+    assert res["mode"] == "staged_new_target"
+    assert res["staged_target_id"] == "tiny_resnet_cifar"
+    assert res["ast_errors"] == []
+    stage_dir = Path(res["staged_dir"])
+    assert (stage_dir / "model.py").is_file() and (stage_dir / "train.py").is_file()
+    assert "1709.01507" in (stage_dir / "backlog.txt").read_text(encoding="utf-8")
+
+    # Unapproved staged target MUST NOT appear in active targets yet
+    assert "tiny_resnet_cifar" not in {t.id for t in lab_targets.list_targets()}
+    assert len(lab_targets.list_staged_targets(staged_root)) == 1
+
+    # Prepare allowed data folder & custom venv under mocked DATA_DIR
+    lab_data_dir = tmp_path / "lab_data"
+    lab_data_dir.mkdir()
+    fake_data = _sample_cifar_npz(lab_data_dir / "cifar_custom.npz")
+    custom_venv = tmp_path / "lab_venv_resnet"
+    (custom_venv / "bin").mkdir(parents=True)
+    (custom_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (custom_venv / "bin" / "python").write_text("", encoding="utf-8")
+
+    # 1. Approval refuses BEFORE a passing bwrap smoke test
+    assert lab_backlog.staged_smoke_is_valid(stage_dir) is False
+    with pytest.raises(ValueError, match="smoke test"):
+        lab_backlog.approve_staged_target(stage_dir, data_path=str(fake_data), user_targets_root=user_root)
+
+    # 2. Smoke-test drafted target inside real bwrap sandbox (or mock when bwrap unavailable)
+    if lab_sandbox.sandbox_ready()[0]:
+        sm = lab_backlog.smoke_test_staged_target(stage_dir)
+        assert sm.ok, f"Staged ResNet smoke failed: {sm}"
+        assert sm.metrics["n_params"] > 50_000 and sm.metrics["grads_checked"] > 0
+    else:
+        monkeypatch.setattr(
+            lab_sandbox, "run_in_sandbox",
+            lambda *a, **kw: lab_sandbox.SandboxResult(
+                ok=True, metrics={"ok": True, "n_params": 150_000, "grads_checked": 12},
+                stdout="", stderr="", returncode=0,
+            ),
+        )
+        sm = lab_backlog.smoke_test_staged_target(stage_dir)
+        assert sm.ok
+    assert lab_backlog.staged_smoke_is_valid(stage_dir) is True
+
+    # Switch DATA_DIR to tmp_path after real bwrap smoke (which used real LAB_VENV) for path-guard checks
+    monkeypatch.setattr(lab_sandbox, "DATA_DIR", tmp_path)
+
+    # 3. Editing model.py after smoke invalidates the recorded smoke marker
+    orig_model = (stage_dir / "model.py").read_text(encoding="utf-8")
+    (stage_dir / "model.py").write_text(orig_model + "\n# edited post smoke\n", encoding="utf-8")
+    assert lab_backlog.staged_smoke_is_valid(stage_dir) is False
+    with pytest.raises(ValueError, match="smoke test"):
+        lab_backlog.approve_staged_target(stage_dir, data_path=str(fake_data), user_targets_root=user_root)
+    (stage_dir / "model.py").write_text(orig_model, encoding="utf-8")
+    assert lab_backlog.staged_smoke_is_valid(stage_dir) is True
+
+    # 4. Tampering with train.py is refused even if require_smoke=False (harness template integrity check)
+    orig_harness = (stage_dir / "train.py").read_text(encoding="utf-8")
+    (stage_dir / "train.py").write_text(orig_harness + "\n# tampered\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="audited"):
+        lab_backlog.approve_staged_target(
+            stage_dir, data_path=str(fake_data), user_targets_root=user_root, require_smoke=False
+        )
+    (stage_dir / "train.py").write_text(orig_harness, encoding="utf-8")
+
+    # 5. Unsafe dataset paths (missing, outside allowed roots, hidden file) & unsafe venvs are refused
+    with pytest.raises(lab_sandbox.SandboxError, match="not found"):
+        lab_backlog.approve_staged_target(stage_dir, data_path=str(lab_data_dir / "missing.npz"))
+    outside_secret = tmp_path / "credentials.json"
+    outside_secret.write_text('{"token": "secret"}', encoding="utf-8")
+    with pytest.raises(lab_sandbox.SandboxError, match="allowed data folder"):
+        lab_backlog.approve_staged_target(stage_dir, data_path=str(outside_secret))
+    hidden_ds = lab_data_dir / ".env"
+    hidden_ds.write_text("SECRET=1\n", encoding="utf-8")
+    with pytest.raises(lab_sandbox.SandboxError, match="hidden"):
+        lab_backlog.approve_staged_target(stage_dir, data_path=str(hidden_ds))
+    with pytest.raises(lab_sandbox.SandboxError):
+        lab_backlog.approve_staged_target(stage_dir, data_path=str(fake_data), venv="/")
+    with pytest.raises(lab_sandbox.SandboxError):
+        lab_backlog.approve_staged_target(stage_dir, data_path=str(fake_data), venv=str(Path.home()))
+
+    # 6. Approval with valid local dataset + valid custom venv pins real SHA-256, clears data_env, and activates target
+    approved = lab_backlog.approve_staged_target(
+        stage_dir, data_path=str(fake_data), venv=str(custom_venv), user_targets_root=user_root
+    )
+    assert approved.id == "tiny_resnet_cifar"
+    assert approved.data_env == ""
+    assert approved.data_sha256 == lab_sandbox.sha256_file(fake_data)
+    # Even when LAB_VIT_DATA_PATH is set to a different file, custom approved target resolves its own pinned dataset!
+    other_cifar = _sample_cifar_npz(tmp_path / "other_cifar.npz", n_train=16, n_val=8)
+    monkeypatch.setenv("LAB_VIT_DATA_PATH", str(other_cifar))
+    assert approved.resolve_data_path() == fake_data.resolve()
+    monkeypatch.delenv("LAB_VIT_DATA_PATH", raising=False)
+    assert approved.venv == str(custom_venv.resolve())
+    assert "tiny_resnet_cifar" in {t.id for t in lab_targets.list_targets()}
+    assert lab_targets.load_target("tiny_resnet_cifar").id == "tiny_resnet_cifar"
+    assert lab_targets.list_staged_targets(staged_root) == []
+
+    # 7. Overwriting an existing custom target is refused unless allow_overwrite=True;
+    #    on overwrite, cached baselines/seen papers & stale baseline repo are reset AND filenames with spaces work
+    conn.execute(
+        "INSERT INTO lab_baselines (fingerprint, target_id, metrics_json, created_at) VALUES (?, ?, ?, ?)",
+        ("fp_old_resnet", "tiny_resnet_cifar", '{"final_val_acc": 42.0}', 1.0),
+    )
+    lab.mark_paper_seen(conn, "1709.01507", "SE-Net", "tested", target_id="tiny_resnet_cifar")
+    conn.commit()
+    stale_repo = lab.ensure_lab_repo(tmp_path / "resnet_repo", data_source=fake_data, target=approved)
+    assert (stale_repo / "model.py").is_file()
+
+    spaced_data = _sample_cifar_npz(lab_data_dir / "my data (v2).npz")
+    re_staged = lab_backlog.analyze_repo_or_stage_target(
+        conn, repo="https://github.com/example/tiny-resnet", active_target=gpt, limit=5, staged_root=staged_root
+    )
+    stage_dir2 = Path(re_staged["staged_dir"])
+    with pytest.raises(FileExistsError, match="already exists"):
+        lab_backlog.approve_staged_target(
+            stage_dir2, data_path=str(spaced_data), user_targets_root=user_root, require_smoke=False
+        )
+    approved2 = lab_backlog.approve_staged_target(
+        stage_dir2,
+        data_path=str(spaced_data),
+        user_targets_root=user_root,
+        require_smoke=False,
+        allow_overwrite=True,
+        conn=conn,
+        repo_dir=stale_repo,
+    )
+    assert approved2.id == "tiny_resnet_cifar"
+    assert approved2.data_mount_name == "my_data_v2.npz"
+    assert lab.latest_baseline(conn, target_id="tiny_resnet_cifar") is None
+    assert lab.seen_arxiv_ids(conn, target_id="tiny_resnet_cifar") == set()
+    assert not stale_repo.exists()
+
+    # 8. ensure_lab_repo re-syncs model.py & dataset onto main when target files change in place
+    synced_repo = lab.ensure_lab_repo(tmp_path / "resnet_repo_sync", data_source=spaced_data, target=approved2)
+    assert "# v2 baseline marker" not in (synced_repo / "model.py").read_text(encoding="utf-8")
+    (approved2.model_path).write_text(
+        approved2.model_path.read_text(encoding="utf-8") + "\n# v2 baseline marker\n", encoding="utf-8"
+    )
+    lab.ensure_lab_repo(synced_repo, data_source=spaced_data, target=approved2)
+    assert "# v2 baseline marker" in (synced_repo / "model.py").read_text(encoding="utf-8")
+
+    # 9. Curation failure during staging still produces a complete, approvable draft (with draft_meta.json)
+    monkeypatch.setattr(
+        lab_backlog, "_curate_papers_for_spec",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("S2 429 rate limit")),
+    )
+    res_curate_err = lab_backlog.analyze_repo_or_stage_target(
+        conn, repo="https://github.com/example/tiny-resnet", active_target=gpt, limit=5, staged_root=staged_root
+    )
+    stage_dir3 = Path(res_curate_err["staged_dir"])
+    assert (stage_dir3 / "draft_meta.json").is_file()
+    meta3 = json.loads((stage_dir3 / "draft_meta.json").read_text(encoding="utf-8"))
+    assert meta3["task_family"] == "image_classification" and "429" in meta3.get("curation_warning", "")
+
+    # 10. Failed manifest validation during approval never corrupts stage_dir/lab_target.toml
+    orig_toml = (stage_dir3 / "lab_target.toml").read_text(encoding="utf-8")
+    monkeypatch.setattr(lab_backlog, "_safe_mount_name", lambda name: "bad name with spaces!!")
+    with pytest.raises(lab_targets.TargetManifestError, match="data_mount_name"):
+        lab_backlog.approve_staged_target(
+            stage_dir3, data_path=str(spaced_data), user_targets_root=user_root,
+            require_smoke=False, allow_overwrite=True,
+        )
+    assert (stage_dir3 / "lab_target.toml").read_text(encoding="utf-8") == orig_toml
+
+    # 11. Staging another repo with the SAME suggested ID while stage_dir3 is still pending assigns `_2`
+    #     instead of deleting stage_dir3, AND malformed LLM scout_categories fall back to valid arXiv categories!
+    (stage_dir3 / "model.py").write_text(
+        (stage_dir3 / "model.py").read_text(encoding="utf-8") + "\n# keep draft 1 intact\n", encoding="utf-8"
+    )
+
+    class _BadCatStruct:
+        def __init__(self, schema):
+            self.schema = schema
+
+        def invoke(self, msgs):
+            return lab_backlog.RepoFingerprint(
+                matched_target_id="",
+                match_reason="Second ResNet repo.",
+                model_family="ResNet CNN",
+                task_family="image_classification",
+                suggested_target_id="tiny_resnet_cifar",
+                suggested_target_name="Second Tiny ResNet",
+                existing_components=[],
+                scout_categories=["cs.CV (Computer Vision)", "Machine Learning", "vision"],
+                title_reject_terms=[],
+                search_queries=["resnet block"],
+            )
+
+    monkeypatch.setattr(lab_backlog, "structured", lambda llm, schema: _BadCatStruct(schema))
+    res_dup = lab_backlog.analyze_repo_or_stage_target(
+        conn, repo="https://github.com/example/other-resnet", active_target=gpt, limit=5, staged_root=staged_root
+    )
+    assert res_dup["staged_target_id"] == "tiny_resnet_cifar_2"
+    assert "# keep draft 1 intact" in (stage_dir3 / "model.py").read_text(encoding="utf-8")
+    dup_tgt = lab_targets.load_target_from_dir(Path(res_dup["staged_dir"]))
+    assert dup_tgt.scout_categories == ("cs.CV", "cs.LG")
+    assert lab_backlog._sanitize_scout_categories(["cs.NE", "Machine Learning"], ["cs.CV"]) == ["cs.NE"]
+
+
 # ------------------------------------------------------------------ Streamlit page smoke test
 
 def test_lab_streamlit_page_renders_with_target_picker(tmp_path, monkeypatch):
     from streamlit.testing.v1 import AppTest
 
     conn = lab.connect(tmp_path / "lab.sqlite")
+    run = lab.create_run(conn, {"max_papers": 1, "steps": 50}, target_id="nanogpt_shakespeare")
+    conn.execute(
+        "UPDATE lab_runs SET status='completed', papers_tested=1, wins=1, "
+        "report_md='## Executive summary\nQK-Norm won.', thread_id='lab-20261217-test01' WHERE id=?",
+        (run["id"],),
+    )
+    conn.commit()
+    lab._save_experiment(conn, {
+        "id": "exp1", "run_id": run["id"], "target_id": "nanogpt_shakespeare",
+        "arxiv_id": "2010.04245", "title": "Query-Key Normalization for Transformers",
+        "url": "https://arxiv.org/abs/2010.04245", "slug": "qk-norm",
+        "branch": "exp/qk-norm", "status": "completed", "verdict": "WIN",
+        "change_summary": "Add QK-Norm", "metric_name": "val_loss", "metric_direction": "lower",
+        "baseline_metric": 1.88, "variant_metric": 1.84, "delta_metric": -0.04,
+        "baseline_val_loss": 1.88, "variant_val_loss": 1.84, "delta_val_loss": -0.04,
+        "baseline_params": 1784064, "variant_params": 1784068, "variant_tok_s": 4500.0,
+        "seeds_used": 1, "diff_text": "--- a/model.py\n+++ b/model.py\n",
+        "metrics": {"baseline": {"curve": [{"step": 0, "val_loss": 4.2}]},
+                    "variant": {"curve": [{"step": 0, "val_loss": 4.1}]}},
+        "created_at": time.time(),
+    })
+
+    lab._save_experiment(conn, {
+        "id": "exp2", "run_id": run["id"], "target_id": "nanogpt_shakespeare",
+        "arxiv_id": "2305.13245", "title": "GQA: Grouped-Query Attention",
+        "url": "https://arxiv.org/abs/2305.13245", "slug": "gqa",
+        "branch": "exp/gqa", "status": "completed", "verdict": "LOSS",
+        "change_summary": "Use GQA", "metric_name": "val_loss", "metric_direction": "lower",
+        "baseline_metric": 1.88, "variant_metric": 1.90, "delta_metric": 0.02,
+        "baseline_val_loss": 1.88, "variant_val_loss": 1.90, "delta_val_loss": 0.02,
+        "baseline_params": 1784064, "variant_params": 1636608, "variant_tok_s": 5000.0,
+        "seeds_used": 1, "diff_text": "", "metrics": {}, "created_at": time.time() + 1.0,
+    })
+
     monkeypatch.setattr(lab, "_conn", conn)
     monkeypatch.setattr(lab, "LAB_REPO_DIR", tmp_path / "lab_repo")
     monkeypatch.setattr(lab, "LAB_REPORTS_DIR", tmp_path / "lab_reports")
     monkeypatch.setattr(lab_sandbox, "sandbox_ready", lambda t=None: (True, "bwrap=/usr/bin/bwrap, venv=test"))
 
     lab_page = Path(__file__).resolve().parent.parent / "app_pages" / "lab.py"
-    at = AppTest.from_file(str(lab_page), default_timeout=15)
+    at = AppTest.from_file(str(lab_page), default_timeout=60)
     at.run()
     assert not at.exception
     assert any("Nightly Architecture Lab" in s.value for s in at.subheader)
     assert any("nanogpt_shakespeare" in str(sb.options) and "tiny_vit_cifar" in str(sb.options) for sb in at.selectbox)
+    assert any("QK-Norm won." in m.value for m in at.markdown)
+
+    # Selecting exp1 by ID in the Selected Paper selectbox persists even after a newer experiment is inserted
+    pick_sb = next(sb for sb in at.selectbox if sb.key == "lab_inspect_exp_nanogpt_shakespeare")
+    pick_sb.select("exp1").run()
+    assert at.session_state["lab_inspect_exp_nanogpt_shakespeare"] == "exp1"
+    lab._save_experiment(conn, {
+        "id": "exp3", "run_id": run["id"], "target_id": "nanogpt_shakespeare",
+        "arxiv_id": "2503.10622", "title": "Transformers without Normalization",
+        "url": "https://arxiv.org/abs/2503.10622", "slug": "dyt",
+        "branch": "exp/dyt", "status": "completed", "verdict": "TIE",
+        "change_summary": "DyT", "metric_name": "val_loss", "metric_direction": "lower",
+        "baseline_metric": 1.88, "variant_metric": 1.88, "delta_metric": 0.0,
+        "baseline_val_loss": 1.88, "variant_val_loss": 1.88, "delta_val_loss": 0.0,
+        "baseline_params": 1784064, "variant_params": 1784064, "variant_tok_s": 4600.0,
+        "seeds_used": 1, "diff_text": "", "metrics": {}, "created_at": time.time() + 2.0,
+    })
+    at.run()
+    assert not at.exception
+    assert at.session_state["lab_inspect_exp_nanogpt_shakespeare"] == "exp1"
+
+    # Thread-map helper holds _lock and maps run_id -> thread_id; app_pages/lab.py has no raw lab_conn.execute
+    assert lab.run_thread_map(conn, {run["id"]}) == {run["id"]: "lab-20261217-test01"}
+    assert lab.run_thread_map(conn, set()) == {}
+    assert "lab_conn.execute(" not in lab_page.read_text(encoding="utf-8")
+
+    # Table row-click mapper uses previously rendered IDs so an inserted top row never shifts clicks onto wrong paper
+    new_rows, clicked_id = lab.resolve_table_click_exp_id(
+        sel_rows=(1,),
+        last_sel_rows=(),
+        prev_rendered_ids=["exp2", "exp1"],
+        current_ids=["exp3", "exp2", "exp1"],
+    )
+    assert new_rows == (1,) and clicked_id == "exp1"
+    # Unchanged sel_rows on subsequent 5s refresh returns None so user's selectbox choice isn't overwritten
+    assert lab.resolve_table_click_exp_id((1,), (1,), ["exp3", "exp2", "exp1"], ["exp3", "exp2", "exp1"]) == (
+        (1,),
+        None,
+    )

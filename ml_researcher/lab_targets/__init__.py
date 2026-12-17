@@ -1,11 +1,14 @@
 """Nightly Architecture Lab target registry, TOML manifest loader, backlog parser, and hard applicability filter.
 
-TODO: Supporting targets loaded from external/arbitrary git repositories is intentionally out of scope
-(requires a trust/review workflow, manifest signing, and isolated checkout without running repo hooks).
-Only trusted built-in targets under `ml_researcher/lab_targets/<id>/` are loaded here.
+Built-in trusted targets live under `ml_researcher/lab_targets/<id>/`.
+User-approved custom targets (drafted via the staged repo-import wizard and explicitly reviewed + hash-pinned
+by the user) live under `~/.ml_researcher/lab_targets/<id>/`. Unapproved drafts live under
+`~/.ml_researcher/lab_staged_targets/<id>/` and are NEVER executed by nightly runs until approved.
 """
 from __future__ import annotations
 
+import logging
+import math
 import os
 import re
 import tomllib
@@ -15,7 +18,13 @@ from pathlib import Path
 from .. import tools
 from ..config import DATA_DIR
 
+log = logging.getLogger(__name__)
+
 TARGETS_DIR = Path(__file__).resolve().parent
+USER_TARGETS_DIR = Path(os.path.expanduser(os.getenv("LAB_USER_TARGETS_DIR", str(DATA_DIR / "lab_targets"))))
+STAGED_TARGETS_DIR = Path(
+    os.path.expanduser(os.getenv("LAB_STAGED_TARGETS_DIR", str(DATA_DIR / "lab_staged_targets")))
+)
 DEFAULT_TARGET_ID = "nanogpt_shakespeare"
 
 _VALID_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -61,6 +70,7 @@ class LabTarget:
     shortlist_rules: str
     contract: str
     venv: str = ""
+    min_t_stat: float = 2.5
     harness_args: dict[str, int | float | str] = field(default_factory=dict)
 
     @property
@@ -135,7 +145,7 @@ def load_target_from_dir(target_dir: Path) -> LabTarget:
         raise TargetManifestError(f"missing manifest: {manifest}")
     try:
         raw = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as e:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError) as e:
         raise TargetManifestError(f"invalid TOML in {manifest}: {e}") from e
 
     tid = _require_str(raw, "id")
@@ -172,8 +182,22 @@ def load_target_from_dir(target_dir: Path) -> LabTarget:
         raise TargetManifestError(f"direction must be 'lower' or 'higher', got '{direction}'")
 
     win_threshold = raw.get("win_threshold")
-    if not isinstance(win_threshold, (int, float)) or isinstance(win_threshold, bool) or float(win_threshold) <= 0:
+    if (
+        not isinstance(win_threshold, (int, float))
+        or isinstance(win_threshold, bool)
+        or not math.isfinite(float(win_threshold))
+        or float(win_threshold) <= 0
+    ):
         raise TargetManifestError("win_threshold must be a positive number")
+
+    min_t_stat = raw.get("min_t_stat", 2.5)
+    if (
+        not isinstance(min_t_stat, (int, float))
+        or isinstance(min_t_stat, bool)
+        or not math.isfinite(float(min_t_stat))
+        or float(min_t_stat) <= 0
+    ):
+        raise TargetManifestError("min_t_stat must be a positive number")
 
     seeds = raw.get("seeds", 1)
     if not isinstance(seeds, int) or isinstance(seeds, bool) or seeds < 1 or seeds > 10:
@@ -195,11 +219,15 @@ def load_target_from_dir(target_dir: Path) -> LabTarget:
     ):
         raise TargetManifestError("harness_args must be a table of simple scalar values")
 
-    default_steps = int(raw.get("default_steps", 300))
-    default_eval_interval = int(raw.get("default_eval_interval", max(10, default_steps // 6)))
-    default_batch_size = int(raw.get("default_batch_size", 16))
-    if default_steps < 10 or default_eval_interval < 1 or default_batch_size < 1:
-        raise TargetManifestError("default_steps/eval_interval/batch_size must be positive")
+    def _req_pos_int(key: str, default: int, minimum: int = 1) -> int:
+        val = raw.get(key, default)
+        if not isinstance(val, int) or isinstance(val, bool) or val < minimum:
+            raise TargetManifestError(f"manifest field '{key}' must be an integer >= {minimum}")
+        return val
+
+    default_steps = _req_pos_int("default_steps", 300, minimum=10)
+    default_eval_interval = _req_pos_int("default_eval_interval", max(10, default_steps // 6), minimum=1)
+    default_batch_size = _req_pos_int("default_batch_size", 16, minimum=1)
 
     return LabTarget(
         id=tid,
@@ -220,6 +248,7 @@ def load_target_from_dir(target_dir: Path) -> LabTarget:
         throughput_label=_require_str(raw, "throughput_label") if "throughput_label" in raw else "tok/s",
         direction=direction,
         win_threshold=float(win_threshold),
+        min_t_stat=float(min_t_stat),
         seeds=seeds,
         default_steps=default_steps,
         default_eval_interval=default_eval_interval,
@@ -240,15 +269,35 @@ def load_target_from_dir(target_dir: Path) -> LabTarget:
     )
 
 
-def list_targets(targets_dir: Path | None = None) -> list[LabTarget]:
-    """Return all valid built-in targets sorted with `nanogpt_shakespeare` first."""
-    root = (targets_dir or TARGETS_DIR).resolve()
+def list_targets(targets_dir: Path | None = None, include_user: bool = True) -> list[LabTarget]:
+    """Return all valid built-in targets plus user-approved targets under `USER_TARGETS_DIR`,
+    sorted with `nanogpt_shakespeare` first. Built-in IDs always take precedence; broken user targets are
+    logged and skipped so they never break built-in targets or the Lab UI."""
+    builtin_root = (targets_dir or TARGETS_DIR).resolve()
+    roots: list[tuple[Path, bool]] = [(builtin_root, False)]
+    if targets_dir is None and include_user:
+        uroot = USER_TARGETS_DIR.resolve()
+        if uroot != builtin_root:
+            roots.append((uroot, True))
+
     found: list[LabTarget] = []
-    if not root.is_dir():
-        return found
-    for child in sorted(root.iterdir()):
-        if child.is_dir() and (child / "lab_target.toml").is_file():
-            found.append(load_target_from_dir(child))
+    seen_ids: set[str] = set()
+    for root, is_user_root in roots:
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            if child.name.startswith(".") or not child.is_dir() or not (child / "lab_target.toml").is_file():
+                continue
+            try:
+                tgt = load_target_from_dir(child)
+            except Exception as e:
+                if is_user_root:
+                    log.warning("Skipping broken user target '%s': %s", child.name, e)
+                    continue
+                raise
+            if tgt.id not in seen_ids:
+                seen_ids.add(tgt.id)
+                found.append(tgt)
     found.sort(key=lambda t: (0 if t.id == DEFAULT_TARGET_ID else 1, t.id))
     return found
 
@@ -257,12 +306,30 @@ def load_target(target_id: str = DEFAULT_TARGET_ID, targets_dir: Path | None = N
     tid = (target_id or DEFAULT_TARGET_ID).strip()
     if not _VALID_ID.match(tid):
         raise TargetManifestError(f"invalid target id '{tid}'")
-    root = (targets_dir or TARGETS_DIR).resolve()
-    tdir = root / tid
-    if not tdir.is_dir():
-        avail = [t.id for t in list_targets(root)]
-        raise TargetManifestError(f"unknown target '{tid}' (available: {', '.join(avail) or 'none'})")
-    return load_target_from_dir(tdir)
+    roots = [(targets_dir or TARGETS_DIR).resolve()]
+    if targets_dir is None:
+        roots.append(USER_TARGETS_DIR.resolve())
+    for root in roots:
+        tdir = root / tid
+        if tdir.is_dir() and (tdir / "lab_target.toml").is_file():
+            return load_target_from_dir(tdir)
+    avail = [t.id for t in list_targets(targets_dir)]
+    raise TargetManifestError(f"unknown target '{tid}' (available: {', '.join(avail) or 'none'})")
+
+
+def list_staged_targets(staged_dir: Path | None = None) -> list[Path]:
+    """Return directories of complete, pending (unapproved) staged target drafts."""
+    root = (staged_dir or STAGED_TARGETS_DIR).resolve()
+    if not root.is_dir():
+        return []
+    return [
+        child for child in sorted(root.iterdir())
+        if not child.name.startswith(".")
+        and child.is_dir()
+        and (child / "lab_target.toml").is_file()
+        and (child / "model.py").is_file()
+        and (child / "draft_meta.json").is_file()
+    ]
 
 
 def load_backlog(target: LabTarget) -> list[str]:

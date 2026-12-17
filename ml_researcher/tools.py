@@ -233,7 +233,7 @@ def find_canonical_paper(query: str, max_results: int = 8) -> dict:
     if not q:
         return {"status": "error", "message": "Empty paper query."}
     cap = min(max(int(max_results), 1), 10)
-    headers = {"User-Agent": "ml-researcher/1.0"}
+    headers = {"User-Agent": "residual/1.0"}
     papers: list[dict] = []
     source = ""
 
@@ -443,10 +443,13 @@ def github_list_files(repo: str, path: str = "") -> dict:
     except Exception as e:
         return {"status": "error", "message": f"Could not list files in {clean_repo}: {e}"}
     if not isinstance(payload, list):
-        return {"status": "ok", "files": []}
-    files = []
+        return {"status": "ok", "files": [], "dirs": []}
+    files, dirs = [], []
     for it in payload:
-        if not isinstance(it, dict) or it.get("type") != "file":
+        if not isinstance(it, dict):
+            continue
+        itype = it.get("type")
+        if itype not in ("file", "dir"):
             continue
         fpath = str(it.get("path") or "")
         html_url = str(it.get("html_url") or "")
@@ -454,8 +457,12 @@ def github_list_files(repo: str, path: str = "") -> dict:
             continue
         if not html_url.startswith("https://github.com/"):
             continue
-        files.append({"repo": clean_repo, "path": fpath, "url": html_url})
-    return {"status": "ok", "files": files}
+        entry = {"repo": clean_repo, "path": fpath, "url": html_url}
+        if itype == "file":
+            files.append(entry)
+        else:
+            dirs.append(entry)
+    return {"status": "ok", "files": files, "dirs": dirs}
 
 
 def github_read_file(repo: str, path: str = "README.md") -> dict:

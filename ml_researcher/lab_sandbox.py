@@ -38,6 +38,159 @@ MAX_OUT_BYTES = 1_048_576            # 1 MB cap when reading /out/*.json on the 
 TMPFS_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB cap on /tmp inside bwrap
 TASKS_MAX = 64                       # cgroup task cap when user systemd scope is available
 
+
+_FORBIDDEN_VENV_DIRS = frozenset({
+    Path("/"),
+    Path("/bin"),
+    Path("/etc"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/opt"),
+    Path("/sbin"),
+    Path("/tmp"),
+    Path("/usr"),
+    Path("/var"),
+})
+
+
+def allowed_data_roots(target: lab_targets.LabTarget | None = None) -> tuple[Path, ...]:
+    """Directories permitted to hold Nightly Lab datasets mounted read-only into bwrap.
+
+    Defaults strictly to `~/.ml_researcher/{lab_data,lab_repo/data,lab_repos}` plus `LAB_REPO_DIR`-derived
+    repo data dirs (and `target.default_repo_dir / 'data'` when `target` is given). Users can opt in extra
+    directories via `LAB_ALLOWED_DATA_DIRS` (pathsep-separated)."""
+    roots = [
+        (DATA_DIR / "lab_data").resolve(),
+        (DATA_DIR / "lab_repo" / "data").resolve(),
+        (DATA_DIR / "lab_repos").resolve(),
+    ]
+    env_repo = os.getenv("LAB_REPO_DIR", "").strip()
+    if env_repo:
+        base_repo = Path(os.path.expanduser(env_repo)).resolve()
+        roots.append((base_repo / "data").resolve())
+        roots.append((base_repo.parent / "lab_repos").resolve())
+    if target is not None:
+        roots.append((target.default_repo_dir / "data").resolve())
+    extra = os.getenv("LAB_ALLOWED_DATA_DIRS", "").strip()
+    for raw in extra.split(os.pathsep):
+        if raw.strip():
+            roots.append(Path(os.path.expanduser(raw.strip())).resolve())
+    return tuple(dict.fromkeys(roots))
+
+
+def validate_venv_path(venv_path: Path | str) -> Path:
+    """Ensure a sandbox venv can never mount `/`, `/usr`, `$HOME`, or `~/.ml_researcher` into `/venv`.
+
+    - Default `LAB_VENV` requires `bin/python` (supports `venv`, `uv`, and `conda create -p` without `pyvenv.cfg`).
+    - Custom per-target venvs must live strictly inside `~/.ml_researcher/` (`DATA_DIR`) and carry either
+      `pyvenv.cfg` (`venv`/`virtualenv`/`uv`) or `conda-meta/` (`conda create -p`), plus `bin/python`."""
+    if not str(venv_path).strip():
+        raise SandboxError("Venv path cannot be empty.")
+    venv = Path(os.path.expanduser(str(venv_path))).resolve()
+    home = Path.home().resolve()
+    data_root = DATA_DIR.resolve()
+    default_venv = LAB_VENV.resolve()
+
+    if (
+        venv in _FORBIDDEN_VENV_DIRS
+        or Path("/usr").is_relative_to(venv)
+        or home == venv
+        or home.is_relative_to(venv)
+        or data_root == venv
+        or data_root.is_relative_to(venv)
+    ):
+        raise SandboxError(f"Refused unsafe venv path '{venv}': cannot mount root, system dirs, home, or DATA_DIR.")
+
+    in_data_dir = venv.is_relative_to(data_root) and venv != data_root
+    is_default = venv == default_venv
+    if not (in_data_dir or is_default):
+        raise SandboxError(
+            f"Refused venv path '{venv}': custom venvs must live inside '{data_root}' "
+            "(e.g. ~/.ml_researcher/lab_venv_*)."
+        )
+
+    if not is_default and not ((venv / "pyvenv.cfg").is_file() or (venv / "conda-meta").is_dir()):
+        raise SandboxError(
+            f"Refused venv path '{venv}': missing pyvenv.cfg or conda-meta/ (not a Python virtual/conda environment)."
+        )
+    if not (venv / "bin" / "python").is_file():
+        raise SandboxError(f"minimal PyTorch venv missing python at {venv / 'bin' / 'python'}")
+    return venv
+
+
+def _target_configured_data_files(target: lab_targets.LabTarget | None) -> tuple[Path, ...]:
+    """Resolved dataset files explicitly configured by a built-in/approved target's manifest or `data_env`."""
+    if target is None:
+        return ()
+    files: list[Path] = []
+    if target.data.strip():
+        files.append(Path(os.path.expanduser(target.data.strip())).resolve())
+    if target.data_env.strip():
+        env_val = os.getenv(target.data_env.strip(), "").strip()
+        if env_val:
+            files.append(Path(os.path.expanduser(env_val)).resolve())
+    return tuple(dict.fromkeys(files))
+
+
+def _has_hidden_component(path: Path) -> bool:
+    """True if any path component is hidden (excluding `.ml_researcher` inside `$HOME` / `DATA_DIR`)."""
+    data_root = DATA_DIR.resolve()
+    if path.is_relative_to(data_root):
+        return any(part.startswith(".") for part in path.relative_to(data_root).parts)
+    return any(part.startswith(".") for part in path.parts)
+
+
+def validate_dataset_path(
+    data_path: Path | str,
+    roots: tuple[Path, ...] | None = None,
+    target: lab_targets.LabTarget | None = None,
+) -> Path:
+    """Ensure a dataset file lives under an allowed data directory (or matches an already-approved target's
+    configured `data` / `data_env` file) with no hidden files or hidden folder components
+    (blocks `.ssh`, `.config`, `.env`, credentials, etc.)."""
+    if not str(data_path).strip():
+        raise SandboxError("Dataset path cannot be empty.")
+    raw = Path(os.path.expanduser(str(data_path)))
+    resolved = raw.resolve()
+    if not resolved.is_file():
+        raise SandboxError(f"Dataset file not found: {resolved}")
+
+    perm_roots = roots if roots is not None else allowed_data_roots(target=target)
+    matched_root: Path | None = None
+    for r in perm_roots:
+        if resolved.is_relative_to(r):
+            matched_root = r
+            break
+
+    # For an already-approved/built-in target, also permit its exact configured manifest `data` or `data_env` file
+    # (including symlinks from lab_data -> external storage), as long as the resolved path has no hidden components.
+    if matched_root is None and target is not None:
+        configured = _target_configured_data_files(target)
+        if resolved in configured:
+            if raw.name.startswith(".") or _has_hidden_component(resolved):
+                raise SandboxError(
+                    f"Refused hidden dataset path '{resolved}': hidden files and folders are not allowed."
+                )
+            return resolved
+
+    if matched_root is None:
+        shown = ", ".join(str(r) for r in perm_roots[:3])
+        raise SandboxError(
+            f"Refused dataset path '{resolved}': must be inside an allowed data folder ({shown}) "
+            "or listed in LAB_ALLOWED_DATA_DIRS."
+        )
+
+    # Reject any hidden file or hidden directory below the allowed root (e.g. .env, .ssh, .config, .git)
+    rel_parts = resolved.relative_to(matched_root).parts
+    raw_rel_parts: tuple[str, ...] = ()
+    for r in perm_roots:
+        if raw.is_relative_to(r):
+            raw_rel_parts = raw.relative_to(r).parts
+            break
+    if any(part.startswith(".") for part in (*rel_parts, *raw_rel_parts)) or raw.name.startswith("."):
+        raise SandboxError(f"Refused hidden dataset path '{resolved}': hidden files and folders are not allowed.")
+    return resolved
+
 ALLOWED_IMPORTS = frozenset({
     "__future__",
     "collections",
@@ -228,16 +381,17 @@ def _systemd_scope_available() -> bool:
 
 
 def sandbox_ready(target: lab_targets.LabTarget | None = None) -> tuple[bool, str]:
-    """Check whether bubblewrap and the target's minimal PyTorch venv are available."""
+    """Check whether bubblewrap and the target's minimal PyTorch venv are available and valid."""
     bw = bwrap_path()
     if not bw:
         return False, "bubblewrap (bwrap) is not installed (sudo apt install bubblewrap)"
     venv = target.resolve_venv(LAB_VENV) if target is not None else LAB_VENV
-    py = venv / "bin" / "python"
-    if not py.is_file():
-        return False, f"minimal PyTorch venv missing at {venv}"
+    try:
+        valid_venv = validate_venv_path(venv)
+    except SandboxError as e:
+        return False, str(e)
     tasks = f", TasksMax={TASKS_MAX}" if _systemd_scope_available() else ""
-    return True, f"bwrap={bw}, venv={venv}{tasks}"
+    return True, f"bwrap={bw}, venv={valid_venv}{tasks}"
 
 
 def _build_bwrap_cmd(
@@ -251,9 +405,7 @@ def _build_bwrap_cmd(
     bw = bwrap_path()
     if not bw:
         raise SandboxError("bubblewrap (bwrap) is required to run AI-generated code safely (fail-closed).")
-    venv = (venv_dir or LAB_VENV).resolve()
-    if not (venv / "bin" / "python").is_file():
-        raise SandboxError(f"minimal PyTorch venv not found at {venv}")
+    venv = validate_venv_path(venv_dir or LAB_VENV)
 
     prefix: list[str] = []
     if use_systemd_scope and _systemd_scope_available():
@@ -457,6 +609,8 @@ def run_in_sandbox(
     check_data = mode == "train" and verify_data_hash
     if mode == "train" and (data_path is None or not Path(data_path).is_file()):
         raise SandboxError(f"dataset not found: {data_path}")
+    if check_data and data_path is not None:
+        validate_dataset_path(data_path, target=tgt)
     train_src = verify_target_hashes(tgt, data_path=data_path, check_data=check_data)
 
     eff_steps = steps if steps is not None else tgt.default_steps

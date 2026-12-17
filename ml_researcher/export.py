@@ -103,7 +103,7 @@ def _render_pdf(markdown: str, title: str) -> tuple[bytes, bool]:
                      "the app log has the error (event pdf_export_error)."), False
 
 
-def to_pdf(markdown: str, title: str = "ML Researcher") -> bytes:
+def to_pdf(markdown: str, title: str = "Residual") -> bytes:
     """PDF bytes for one reply. Never raises. Successful renders are cached (last PDF_CACHE_SIZE); a failure note
     is NOT, so a transient problem (e.g. a first-run XeLaTeX font-cache timeout) is retried on the next click."""
     key = (markdown, title)
@@ -120,7 +120,7 @@ def to_pdf(markdown: str, title: str = "ML Researcher") -> bytes:
     return data
 
 
-def _uncached_pdf(markdown: str, title: str = "ML Researcher") -> bytes:
+def _uncached_pdf(markdown: str, title: str = "Residual") -> bytes:
     return _render_pdf(markdown, title)[0]
 
 

@@ -15,3 +15,10 @@
 2101.03961  # Switch Transformers
 2401.06066  # DeepSeekMoE
 2405.04434  # DeepSeek-V2 (Multi-head Latent Attention)
+2503.10622  # Transformers without Normalization (DyT)
+2505.06708  # Gated Attention for LLMs
+2503.02130  # Forgetting Transformer (FoX)
+2504.00927  # Multi-Token Attention (MTA)
+2110.09456  # NormFormer
+2109.08668  # Primer (DConv + Squared ReLU)
+2404.02258  # Mixture-of-Depths (MoD)

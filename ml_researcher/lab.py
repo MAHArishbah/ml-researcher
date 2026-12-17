@@ -32,6 +32,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import arxiv
+import requests
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from pydantic import BaseModel, Field
@@ -134,6 +135,13 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             "variant_metric = COALESCE(variant_metric, variant_val_loss), "
             "delta_metric = COALESCE(delta_metric, delta_val_loss)"
         )
+    for col, spec in (
+        ("t_stat", "REAL"),
+        ("delta_se", "REAL"),
+        ("confirmed", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in exp_cols:
+            conn.execute(f"ALTER TABLE lab_experiments ADD COLUMN {col} {spec}")
 
     if "target_id" not in _table_cols(conn, "lab_baselines"):
         conn.execute(
@@ -221,7 +229,10 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
                     baseline_metric REAL,
                     variant_metric REAL,
                     delta_metric REAL,
-                    seeds_used INTEGER NOT NULL DEFAULT 1
+                    seeds_used INTEGER NOT NULL DEFAULT 1,
+                    t_stat REAL,
+                    delta_se REAL,
+                    confirmed INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS lab_baselines (
                     fingerprint TEXT PRIMARY KEY,
@@ -247,8 +258,7 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
         return _conn
 
 
-def _row_to_run(conn: sqlite3.Connection, row) -> dict:
-    cols = [c[1] for c in conn.execute("PRAGMA table_info(lab_runs)").fetchall()]
+def _row_to_run(cols: list[str], row) -> dict:
     raw = dict(zip(cols, row, strict=True))
     cfg = json.loads(raw["config_json"] or "{}")
     tid = raw.get("target_id") or cfg.get("target_id") or DEFAULT_TARGET_ID
@@ -271,8 +281,7 @@ def _row_to_run(conn: sqlite3.Connection, row) -> dict:
     }
 
 
-def _row_to_exp(conn: sqlite3.Connection, row) -> dict:
-    cols = [c[1] for c in conn.execute("PRAGMA table_info(lab_experiments)").fetchall()]
+def _row_to_exp(cols: list[str], row) -> dict:
     raw = dict(zip(cols, row, strict=True))
     raw["metrics"] = json.loads(raw.pop("metrics_json") or "{}")
     raw["target_id"] = raw.get("target_id") or DEFAULT_TARGET_ID
@@ -285,24 +294,29 @@ def _row_to_exp(conn: sqlite3.Connection, row) -> dict:
     if raw.get("delta_metric") is None:
         raw["delta_metric"] = raw.get("delta_val_loss")
     raw["seeds_used"] = raw.get("seeds_used") or 1
+    raw["confirmed"] = bool(raw.get("confirmed"))
     return raw
 
 
 def list_runs(conn: sqlite3.Connection, limit: int = 20, target_id: str | None = None) -> list[dict]:
     with _lock:
         if target_id:
-            rows = conn.execute(
+            cur = conn.execute(
                 "SELECT * FROM lab_runs WHERE target_id = ? ORDER BY created_at DESC LIMIT ?", (target_id, limit)
-            ).fetchall()
+            )
         else:
-            rows = conn.execute("SELECT * FROM lab_runs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
-        return [_row_to_run(conn, r) for r in rows]
+            cur = conn.execute("SELECT * FROM lab_runs ORDER BY created_at DESC LIMIT ?", (limit,))
+        cols = [d[0] for d in cur.description]
+        return [_row_to_run(cols, r) for r in cur.fetchall()]
 
 
 def get_run(conn: sqlite3.Connection, run_id: str) -> dict | None:
     with _lock:
-        row = conn.execute("SELECT * FROM lab_runs WHERE id = ?", (run_id,)).fetchone()
-        return _row_to_run(conn, row) if row else None
+        cur = conn.execute("SELECT * FROM lab_runs WHERE id = ?", (run_id,))
+        row = cur.fetchone()
+        if not row:
+            return None
+        return _row_to_run([d[0] for d in cur.description], row)
 
 
 def list_experiments(
@@ -313,20 +327,21 @@ def list_experiments(
 ) -> list[dict]:
     with _lock:
         if run_id:
-            rows = conn.execute(
+            cur = conn.execute(
                 "SELECT * FROM lab_experiments WHERE run_id = ? ORDER BY created_at DESC LIMIT ?",
                 (run_id, limit),
-            ).fetchall()
+            )
         elif target_id:
-            rows = conn.execute(
+            cur = conn.execute(
                 "SELECT * FROM lab_experiments WHERE target_id = ? ORDER BY created_at DESC LIMIT ?",
                 (target_id, limit),
-            ).fetchall()
+            )
         else:
-            rows = conn.execute(
+            cur = conn.execute(
                 "SELECT * FROM lab_experiments ORDER BY created_at DESC LIMIT ?", (limit,)
-            ).fetchall()
-        return [_row_to_exp(conn, r) for r in rows]
+            )
+        cols = [d[0] for d in cur.description]
+        return [_row_to_exp(cols, r) for r in cur.fetchall()]
 
 
 def seen_arxiv_ids(conn: sqlite3.Connection, target_id: str = DEFAULT_TARGET_ID) -> set[str]:
@@ -411,6 +426,44 @@ def delete_run(conn: sqlite3.Connection, run_id: str) -> bool:
         cur = conn.execute("DELETE FROM lab_runs WHERE id = ?", (run_id,))
         conn.commit()
         return cur.rowcount > 0
+
+
+def clear_target_state(conn: sqlite3.Connection, target_id: str) -> None:
+    """Clear cached baselines and seen-paper history for `target_id` (e.g. when overwriting a custom target)."""
+    with _lock:
+        conn.execute("DELETE FROM lab_baselines WHERE target_id = ?", (target_id,))
+        conn.execute("DELETE FROM lab_seen_papers WHERE target_id = ?", (target_id,))
+        conn.commit()
+
+
+def run_thread_map(conn: sqlite3.Connection, run_ids: set[str] | list[str]) -> dict[str, str]:
+    """Thread-safe lookup of `run_id -> thread_id` under `_lock` for leaderboard links."""
+    ids = [rid for rid in run_ids if rid]
+    if not ids:
+        return {}
+    q_marks = ",".join("?" for _ in ids)
+    with _lock:
+        rows = conn.execute(
+            f"SELECT id, thread_id FROM lab_runs WHERE id IN ({q_marks})", tuple(ids)
+        ).fetchall()
+    return {rid: tid for rid, tid in rows if tid}
+
+
+def resolve_table_click_exp_id(
+    sel_rows: tuple[int, ...],
+    last_sel_rows: tuple[int, ...] | None,
+    prev_rendered_ids: list[str] | None,
+    current_ids: list[str],
+) -> tuple[tuple[int, ...], str | None]:
+    """Map a Streamlit dataframe row-selection event to the experiment ID that was actually rendered at that row,
+    preventing newly inserted top rows from shifting a user's click onto the wrong paper."""
+    if sel_rows == last_sel_rows or not sel_rows:
+        return sel_rows, None
+    idx = sel_rows[0]
+    id_map = prev_rendered_ids if prev_rendered_ids is not None else current_ids
+    if 0 <= idx < len(id_map):
+        return sel_rows, id_map[idx]
+    return sel_rows, None
 
 
 def latest_baseline(conn: sqlite3.Connection, target_id: str = DEFAULT_TARGET_ID) -> dict | None:
@@ -504,9 +557,9 @@ def spawn_run_worker(run_id: str, db_path: Path | None = None) -> int:
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     env = {
         **os.environ,
-        "GIT_AUTHOR_NAME": "ML Researcher Lab",
+        "GIT_AUTHOR_NAME": "Residual Lab",
         "GIT_AUTHOR_EMAIL": "lab@localhost",
-        "GIT_COMMITTER_NAME": "ML Researcher Lab",
+        "GIT_COMMITTER_NAME": "Residual Lab",
         "GIT_COMMITTER_EMAIL": "lab@localhost",
     }
     return subprocess.run(
@@ -518,12 +571,60 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     )
 
 
+def _current_git_branch(repo: Path) -> str:
+    res = _git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False)
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def _git_show_bytes(repo: Path, rev_path: str) -> bytes | None:
+    res = subprocess.run(
+        ["git", "-C", str(repo), "show", rev_path],
+        capture_output=True,
+        check=False,
+    )
+    return res.stdout if res.returncode == 0 else None
+
+
+def _read_baseline_model_bytes(repo: Path) -> bytes:
+    """Read baseline `model.py` from `main` even if the user left an `exp/...` branch checked out."""
+    if (repo / ".git").exists() and _current_git_branch(repo) != "main":
+        blob = _git_show_bytes(repo, "main:model.py")
+        if blob is not None:
+            return blob
+    return (repo / "model.py").read_bytes()
+
+
+def _sync_baseline_tree(tree_dir: Path, tgt: lab_targets.LabTarget, src_data: Path | None) -> list[str]:
+    """Copy changed baseline files into `tree_dir` (which MUST be checked out on `main`) and return changed relpaths."""
+    changed: list[str] = []
+    for src_p, rel_name in (
+        (tgt.model_path, "model.py"),
+        (tgt.harness_path, "train.py"),
+        (tgt.target_dir / "lab_target.toml", "lab_target.toml"),
+    ):
+        dst_p = tree_dir / rel_name
+        src_bytes = src_p.read_bytes()
+        if not dst_p.is_file() or dst_p.read_bytes() != src_bytes:
+            dst_p.write_bytes(src_bytes)
+            changed.append(rel_name)
+    if src_data is not None:
+        (tree_dir / "data").mkdir(exist_ok=True)
+        dst_data = tree_dir / "data" / tgt.data_mount_name
+        if src_data.resolve() != dst_data.resolve() and (
+            not dst_data.is_file() or lab_sandbox.sha256_file(src_data) != lab_sandbox.sha256_file(dst_data)
+        ):
+            shutil.copyfile(src_data, dst_data)
+            changed.append(f"data/{tgt.data_mount_name}")
+    return changed
+
+
 def ensure_lab_repo(
     repo_dir: Path | None = None,
     data_source: Path | None = None,
     target: lab_targets.LabTarget | None = None,
 ) -> Path:
-    """Create or sync the isolated baseline git repo on branch `main` for `target`."""
+    """Create or sync the isolated baseline git repo on branch `main` for `target` without ever clobbering a
+    checked-out experiment branch (`exp/...`)."""
     tgt = target or lab_targets.load_target()
     repo = (repo_dir or tgt.default_repo_dir).resolve()
     private_dir(repo.parent)
@@ -552,9 +653,56 @@ def ensure_lab_repo(
         )
         _git(repo, "add", *to_add)
         _git(repo, "commit", "-m", f"Initialize {tgt.id} baseline")
-    elif copy_data_into_repo and not (repo / "data" / tgt.data_mount_name).is_file():
-        src_data = tgt.resolve_data_path(explicit=data_source, repo_dir=repo)
-        shutil.copyfile(src_data, repo / "data" / tgt.data_mount_name)
+        return repo
+
+    src_data: Path | None = None
+    if copy_data_into_repo:
+        dst_data = repo / "data" / tgt.data_mount_name
+        try:
+            src_data = tgt.resolve_data_path(explicit=data_source, repo_dir=None)
+        except FileNotFoundError:
+            if dst_data.is_file():
+                src_data = dst_data
+            else:
+                raise
+
+    branch = _current_git_branch(repo)
+    if branch == "main":
+        changed = _sync_baseline_tree(repo, tgt, src_data)
+        if changed:
+            _git(repo, "add", *changed)
+            if _git(repo, "diff", "--cached", "--quiet", check=False).returncode != 0:
+                _git(repo, "commit", "-m", f"Sync {tgt.id} baseline from target manifest")
+    else:
+        # User checked out an experiment branch (or detached HEAD): check whether `main` needs syncing first,
+        # and if so sync via an isolated temporary worktree on `main` so the user's checked-out branch is untouched.
+        needs_sync = any(
+            _git_show_bytes(repo, f"main:{rel}") != src_p.read_bytes()
+            for src_p, rel in (
+                (tgt.model_path, "model.py"),
+                (tgt.harness_path, "train.py"),
+                (tgt.target_dir / "lab_target.toml", "lab_target.toml"),
+            )
+        )
+        if not needs_sync and src_data is not None:
+            main_data_blob = _git_show_bytes(repo, f"main:data/{tgt.data_mount_name}")
+            if main_data_blob is None or lab_sandbox.sha256_bytes(main_data_blob) != lab_sandbox.sha256_file(src_data):
+                needs_sync = True
+        if needs_sync:
+            with tempfile.TemporaryDirectory(prefix="mlr-lab-sync-") as wt_tmp:
+                wt_path = Path(wt_tmp) / "main_wt"
+                try:
+                    _git(repo, "worktree", "add", str(wt_path), "main")
+                    changed = _sync_baseline_tree(wt_path, tgt, src_data)
+                    if changed:
+                        _git(wt_path, "add", *changed)
+                        if _git(wt_path, "diff", "--cached", "--quiet", check=False).returncode != 0:
+                            _git(wt_path, "commit", "-m", f"Sync {tgt.id} baseline from target manifest")
+                finally:
+                    _git(repo, "worktree", "remove", "--force", str(wt_path), check=False)
+                    _git(repo, "worktree", "prune", check=False)
+        if src_data is not None and not (repo / "data" / tgt.data_mount_name).is_file():
+            shutil.copyfile(src_data, repo / "data" / tgt.data_mount_name)
     return repo
 
 
@@ -788,12 +936,16 @@ def _baseline_fingerprint(
     seeds: int,
 ) -> str:
     data_hash = lab_sandbox.sha256_file(data_path)
+    eff_hargs = dict(target.harness_args)
+    if block_size is not None and "block_size" in eff_hargs:
+        eff_hargs["block_size"] = block_size
+    hargs_json = json.dumps(eff_hargs, sort_keys=True)
     h = lab_sandbox.sha256_bytes(
         target.id.encode()
         + b"|"
-        + (repo_dir / "model.py").read_bytes()
+        + _read_baseline_model_bytes(repo_dir)
         + target.harness_path.read_bytes()
-        + f"|{data_hash}|{steps}|{batch_size}|{block_size}|{seed}|{seeds}".encode()
+        + f"|{data_hash}|{steps}|{batch_size}|{block_size}|{seed}|{seeds}|{hargs_json}".encode()
     )
     return h[:24]
 
@@ -835,7 +987,7 @@ def get_or_run_baseline(
         budget.check()
         seed_note = f", {eff_seeds} seeds" if eff_seeds > 1 else ""
         budget.step(f"Training {tgt.id} baseline ({eff_steps} steps{seed_note} in bwrap sandbox)")
-    model_src = (repo_dir / "model.py").read_text(encoding="utf-8")
+    model_src = _read_baseline_model_bytes(repo_dir).decode("utf-8")
     ok, metrics, err = _train_multi_seed(
         model_src, eff_data, tgt, eff_steps, eff_eval, eff_batch, block_size, seed, eff_seeds,
         budget=budget, verify_data_hash=verify_data_hash,
@@ -854,9 +1006,45 @@ def get_or_run_baseline(
 
 # ------------------------------------------------------------------ Scouting, pre-filter & classic backlog
 
-def _fetch_arxiv_paper(aid: str) -> dict | None:
-    tools._pace("arxiv_api", tools.ARXIV_API_GAP_S)
-    results = list(arxiv.Client().results(arxiv.Search(id_list=[aid])))
+ARXIV_RETRY_WAITS_S = (15.0, 45.0, 90.0)  # backoff when export.arxiv.org returns transient HTTP 429 / 503
+
+
+def _is_transient_arxiv_error(exc: Exception) -> tuple[bool, str]:
+    """True only for transient arXiv API failures (HTTP 429/5xx, UnexpectedEmptyPageError, connection/timeout errors).
+    Never retries deterministic client errors like HTTP 400/404 even when the request URL contains '503'."""
+    if isinstance(exc, arxiv.HTTPError):
+        status = getattr(exc, "status", None)
+        return status in (429, 500, 502, 503, 504), f"HTTP {status}"
+    if isinstance(exc, arxiv.UnexpectedEmptyPageError):
+        return True, "empty page"
+    if isinstance(exc, (requests.exceptions.RequestException, TimeoutError, ConnectionError, OSError)):
+        return True, type(exc).__name__
+    return False, type(exc).__name__
+
+
+def _arxiv_results_with_backoff(search: arxiv.Search, budget: LabBudget | None = None) -> list:
+    """Fetch arXiv API results with pacing and backoff on transient HTTP 429/5xx, empty-page, and network errors."""
+    client = arxiv.Client(delay_seconds=3.5, num_retries=0)
+    for attempt in range(len(ARXIV_RETRY_WAITS_S) + 1):
+        if budget:
+            budget.check()
+        tools._pace("arxiv_api", tools.ARXIV_API_GAP_S)
+        try:
+            return list(client.results(search))
+        except Exception as e:
+            is_transient, reason = _is_transient_arxiv_error(e)
+            if not is_transient or attempt >= len(ARXIV_RETRY_WAITS_S):
+                raise
+            wait_s = ARXIV_RETRY_WAITS_S[attempt]
+            log.warning("arXiv API transient %s (%s); backing off %.0fs", reason, str(e)[:120], wait_s)
+            if budget:
+                budget.step(f"arXiv API transient {reason}; retrying in {int(wait_s)}s", status="error")
+            time.sleep(wait_s)
+    return []
+
+
+def _fetch_arxiv_paper(aid: str, budget: LabBudget | None = None) -> dict | None:
+    results = _arxiv_results_with_backoff(arxiv.Search(id_list=[aid]), budget=budget)
     if not results:
         return None
     p = results[0]
@@ -940,7 +1128,7 @@ def scout_architecture_papers(
             raise ValueError(f"Invalid arXiv ID '{explicit_arxiv_id}' (arbitrary URLs are blocked).")
         aid = parsed[1]
         budget.step(f"Fetching paper metadata for arXiv:{aid}")
-        cand = _fetch_arxiv_paper(aid)
+        cand = _fetch_arxiv_paper(aid, budget=budget)
         if not cand:
             raise ValueError(f"arXiv paper '{aid}' not found.")
 
@@ -972,9 +1160,8 @@ def scout_architecture_papers(
     for q in tgt.scout_queries:
         budget.check()
         try:
-            tools._pace("arxiv_api", tools.ARXIV_API_GAP_S)
             search = arxiv.Search(query=q, max_results=10, sort_by=arxiv.SortCriterion.SubmittedDate)
-            for r in arxiv.Client().results(search):
+            for r in _arxiv_results_with_backoff(search, budget=budget):
                 parsed = tools._parse_arxiv_id(r.entry_id)
                 if not parsed:
                     continue
@@ -1036,7 +1223,7 @@ def scout_architecture_papers(
         budget.check()
         probed += 1
         try:
-            cand = _fetch_arxiv_paper(aid)
+            cand = _fetch_arxiv_paper(aid, budget=budget)
         except Exception as e:
             log.warning("backlog fetch failed for %s: %s", aid, e)
             continue
@@ -1168,27 +1355,101 @@ def implement_and_smoke_test(
     return None, change_summary, {}, max_repairs, f"Exhausted {max_repairs} repair retries: {last_error[:300]}"
 
 
+def _clean_seed_values(values: list | tuple | None) -> list[float]:
+    out: list[float] = []
+    for x in values or ():
+        if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x)):
+            out.append(float(x))
+    return out
+
+
+def evaluate_verdict(
+    baseline_val: float | None,
+    variant_val: float | None,
+    ok: bool,
+    direction: str = "lower",
+    threshold: float = WIN_DELTA,
+    baseline_seeds: list[float] | None = None,
+    variant_seeds: list[float] | None = None,
+    min_t_stat: float = 2.5,
+) -> dict:
+    """Classify WIN/TIE/LOSS/FAILED with Welch's two-sample t-statistic across per-seed metrics.
+
+    - `improvement` is signed so positive always means the variant improved over baseline.
+    - When both baseline and variant have >= 2 seeds and `se > 0`:
+        * `WIN`  requires `improvement >= threshold` AND `t >= min_t_stat`
+        * `LOSS` requires `improvement <= -threshold` AND `t <= -min_t_stat`
+        * otherwise `TIE` (`confirmed = True`).
+    - When either side has < 2 seeds or `se == 0`: uses the threshold-only rule and sets `confirmed = False`
+      (keeping verdict strings strictly in `WIN`/`TIE`/`LOSS`/`FAILED`)."""
+    if not ok:
+        return {"verdict": "FAILED", "t_stat": None, "delta_se": None, "confirmed": False}
+
+    b_seeds = _clean_seed_values(baseline_seeds)
+    v_seeds = _clean_seed_values(variant_seeds)
+    b_mean = (sum(b_seeds) / len(b_seeds)) if b_seeds else baseline_val
+    v_mean = (sum(v_seeds) / len(v_seeds)) if v_seeds else variant_val
+    if b_mean is None or v_mean is None:
+        return {"verdict": "FAILED", "t_stat": None, "delta_se": None, "confirmed": False}
+
+    raw_delta = float(v_mean) - float(b_mean)
+    improvement = raw_delta if direction == "higher" else -raw_delta
+
+    se: float | None = None
+    if len(b_seeds) >= 2 and len(v_seeds) >= 2:
+        var_b = sum((x - b_mean) ** 2 for x in b_seeds) / (len(b_seeds) - 1)
+        var_v = sum((x - v_mean) ** 2 for x in v_seeds) / (len(v_seeds) - 1)
+        se = math.sqrt(var_b / len(b_seeds) + var_v / len(v_seeds))
+
+    if se is None or se == 0.0:
+        if improvement >= threshold:
+            verdict = "WIN"
+        elif improvement <= -threshold:
+            verdict = "LOSS"
+        else:
+            verdict = "TIE"
+        return {
+            "verdict": verdict,
+            "t_stat": None,
+            "delta_se": 0.0 if se == 0.0 else None,
+            "confirmed": False,
+        }
+
+    t_val = improvement / se
+    if improvement >= threshold and t_val >= min_t_stat:
+        verdict = "WIN"
+    elif improvement <= -threshold and t_val <= -min_t_stat:
+        verdict = "LOSS"
+    else:
+        verdict = "TIE"
+    return {
+        "verdict": verdict,
+        "t_stat": round(t_val, 4),
+        "delta_se": round(se, 5),
+        "confirmed": True,
+    }
+
+
 def classify_verdict(
     baseline_val: float | None,
     variant_val: float | None,
     ok: bool,
     direction: str = "lower",
     threshold: float = WIN_DELTA,
+    baseline_seeds: list[float] | None = None,
+    variant_seeds: list[float] | None = None,
+    min_t_stat: float = 2.5,
 ) -> str:
-    if not ok or baseline_val is None or variant_val is None:
-        return "FAILED"
-    delta = variant_val - baseline_val
-    if direction == "higher":
-        if delta >= threshold:
-            return "WIN"
-        if delta <= -threshold:
-            return "LOSS"
-        return "TIE"
-    if delta <= -threshold:
-        return "WIN"
-    if delta >= threshold:
-        return "LOSS"
-    return "TIE"
+    return evaluate_verdict(
+        baseline_val,
+        variant_val,
+        ok,
+        direction=direction,
+        threshold=threshold,
+        baseline_seeds=baseline_seeds,
+        variant_seeds=variant_seeds,
+        min_t_stat=min_t_stat,
+    )["verdict"]
 
 
 def _unified_diff(baseline_src: str, variant_src: str) -> str:
@@ -1212,8 +1473,12 @@ def _save_experiment(conn: sqlite3.Connection, exp: dict) -> None:
                 baseline_bpb, variant_bpb, baseline_tok_s, variant_tok_s,
                 baseline_params, variant_params, wall_s, repairs_used,
                 diff_text, metrics_json, error, created_at,
-                metric_name, metric_direction, baseline_metric, variant_metric, delta_metric, seeds_used
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                metric_name, metric_direction, baseline_metric, variant_metric, delta_metric, seeds_used,
+                t_stat, delta_se, confirmed
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?
+            )
             """,
             (
                 exp["id"], exp["run_id"], exp["target_id"], exp["arxiv_id"], exp["title"], exp["url"], exp["slug"],
@@ -1228,9 +1493,107 @@ def _save_experiment(conn: sqlite3.Connection, exp: dict) -> None:
                 exp.get("metric_name", "val_loss"), exp.get("metric_direction", "lower"),
                 exp.get("baseline_metric"), exp.get("variant_metric"), exp.get("delta_metric"),
                 exp.get("seeds_used", 1),
+                exp.get("t_stat"), exp.get("delta_se"), 1 if exp.get("confirmed") else 0,
             ),
         )
         conn.commit()
+
+
+def rejudge_experiments(
+    conn: sqlite3.Connection,
+    target_id: str | None = None,
+    apply: bool = False,
+) -> list[dict]:
+    """Recompute `verdict`, `t_stat`, `delta_se`, and `confirmed` for stored experiments from their saved per-seed
+    values without re-running training. When `apply=True`, persists updated columns and syncs `lab_runs.wins`."""
+    exps = list_experiments(conn, limit=10_000, target_id=target_id or None)
+    target_cache: dict[str, tuple[str, float, float]] = {}
+
+    def _rules_for(exp: dict) -> tuple[str, float, float]:
+        tid = exp["target_id"]
+        if tid not in target_cache:
+            try:
+                t = lab_targets.load_target(tid)
+                target_cache[tid] = (t.direction, t.win_threshold, t.min_t_stat)
+            except Exception:
+                fallback_thr = 1.5 if exp.get("metric_name") == "val_acc" else WIN_DELTA
+                target_cache[tid] = (exp.get("metric_direction") or "lower", fallback_thr, 2.5)
+        return target_cache[tid]
+
+    results: list[dict] = []
+    affected_runs: set[str] = set()
+    updates: list[tuple] = []
+
+    for exp in exps:
+        direction, thr, min_t = _rules_for(exp)
+        m = exp.get("metrics") or {}
+        b_seeds = _clean_seed_values((m.get("baseline") or {}).get("seed_values"))
+        v_seeds = _clean_seed_values((m.get("variant") or {}).get("seed_values"))
+        ok = exp["status"] == "completed" and exp["verdict"] != "FAILED" and (
+            exp.get("variant_metric") is not None or bool(v_seeds)
+        )
+        ev = evaluate_verdict(
+            exp.get("baseline_metric"),
+            exp.get("variant_metric"),
+            ok,
+            direction=direction,
+            threshold=thr,
+            baseline_seeds=b_seeds,
+            variant_seeds=v_seeds,
+            min_t_stat=min_t,
+        )
+        b_mean = round(sum(b_seeds) / len(b_seeds), 5) if b_seeds else exp.get("baseline_metric")
+        v_mean = round(sum(v_seeds) / len(v_seeds), 5) if v_seeds else exp.get("variant_metric")
+        delta = (
+            round(v_mean - b_mean, 5)
+            if (b_mean is not None and v_mean is not None and ok)
+            else exp.get("delta_metric")
+        )
+        old_verdict = exp["verdict"]
+        new_verdict = ev["verdict"]
+        changed = (
+            old_verdict != new_verdict
+            or bool(exp.get("confirmed")) != ev["confirmed"]
+            or exp.get("t_stat") != ev["t_stat"]
+            or exp.get("delta_se") != ev["delta_se"]
+        )
+        results.append({
+            "id": exp["id"],
+            "run_id": exp["run_id"],
+            "target_id": exp["target_id"],
+            "arxiv_id": exp["arxiv_id"],
+            "title": exp["title"],
+            "old_verdict": old_verdict,
+            "new_verdict": new_verdict,
+            "verdict_changed": old_verdict != new_verdict,
+            "changed": changed,
+            "delta_metric": delta,
+            "delta_se": ev["delta_se"],
+            "t_stat": ev["t_stat"],
+            "confirmed": ev["confirmed"],
+            "seeds_used": max(len(v_seeds), len(b_seeds), exp.get("seeds_used") or 1),
+        })
+        if apply and changed:
+            affected_runs.add(exp["run_id"])
+            updates.append((
+                new_verdict, b_mean, v_mean, delta, ev["t_stat"], ev["delta_se"],
+                1 if ev["confirmed"] else 0, exp["id"],
+            ))
+
+    if apply and updates:
+        with _lock:
+            conn.executemany(
+                "UPDATE lab_experiments SET verdict = ?, baseline_metric = ?, variant_metric = ?, "
+                "delta_metric = ?, t_stat = ?, delta_se = ?, confirmed = ? WHERE id = ?",
+                updates,
+            )
+            for rid in affected_runs:
+                win_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM lab_experiments WHERE run_id = ? AND verdict = 'WIN'", (rid,)
+                ).fetchone()[0]
+                conn.execute("UPDATE lab_runs SET wins = ? WHERE id = ?", (win_cnt, rid))
+            conn.commit()
+    return results
 
 
 def _fallback_report(
@@ -1254,17 +1617,32 @@ def _fallback_report(
         f"Tested **{len(experiments)}** variant(s); repo branches saved in `{repo_dir}`.",
         "",
         "## Results table",
-        f"| Paper | Branch | Verdict | {target.metric_label} (Δ) | Params | {target.throughput_label} | Wall |",
+        f"| Paper | Branch | Verdict | {target.metric_label} (Δ ± SE, t) | Params | {target.throughput_label} | Wall |",
         "|---|---|---|---|---|---|---|",
     ]
     for e in experiments:
         v_m = e.get("variant_metric")
         d_m = e.get("delta_metric")
-        m_cell = f"{v_m:.4f} ({d_m:+.4f})" if v_m is not None and d_m is not None else "—"
+        se_m = e.get("delta_se")
+        t_m = e.get("t_stat")
+        if v_m is not None and d_m is not None:
+            se_part = f" ± {se_m:.4f}" if se_m is not None else ""
+            t_part = f", t={t_m:+.2f}" if t_m is not None else ""
+            m_cell = f"{v_m:.4f} ({d_m:+.4f}{se_part}{t_part})"
+        else:
+            m_cell = "—"
         params = f"{e['variant_params']:,}" if e.get("variant_params") else "—"
         tps = f"{e['variant_tok_s']:.0f}" if e.get("variant_tok_s") else "—"
         wall = f"{e['wall_s']:.1f}s" if e.get("wall_s") else "—"
-        verdict_lbl = "WIN (needs diff review)" if e["verdict"] == "WIN" else e["verdict"]
+        unconf = " (unconfirmed, 1 seed)" if e["verdict"] != "FAILED" and not e.get("confirmed") else ""
+        if e["verdict"] == "WIN":
+            verdict_lbl = (
+                "WIN (needs diff review)"
+                if e.get("confirmed")
+                else "WIN (unconfirmed, 1 seed — needs diff review)"
+            )
+        else:
+            verdict_lbl = f"{e['verdict']}{unconf}"
         lines.append(
             f"| [{e['title'][:55]}]({e['url']}) | `{e['branch'] or '—'}` | **{verdict_lbl}** "
             f"| {m_cell} | {params} | {tps} | {wall} |"
@@ -1306,6 +1684,7 @@ def _write_morning_report(
         "metric_label": target.metric_label,
         "metric_direction": target.direction,
         "win_threshold": target.win_threshold,
+        "min_t_stat": target.min_t_stat,
         "seeds": target.seeds,
         "repo_dir": str(repo_dir),
         "baseline": {
@@ -1319,14 +1698,17 @@ def _write_morning_report(
         },
         "experiments": [
             {
-                k: e.get(k)
-                for k in (
-                    "arxiv_id", "title", "url", "branch", "verdict", "change_summary",
-                    "metric_name", "baseline_metric", "variant_metric", "delta_metric",
-                    "baseline_val_loss", "variant_val_loss", "delta_val_loss",
-                    "baseline_bpb", "variant_bpb", "baseline_tok_s", "variant_tok_s",
-                    "baseline_params", "variant_params", "wall_s", "seeds_used", "repairs_used", "error",
-                )
+                **{
+                    k: e.get(k)
+                    for k in (
+                        "arxiv_id", "title", "url", "branch", "verdict", "confirmed", "change_summary",
+                        "metric_name", "baseline_metric", "variant_metric", "delta_metric", "delta_se", "t_stat",
+                        "baseline_val_loss", "variant_val_loss", "delta_val_loss",
+                        "baseline_bpb", "variant_bpb", "baseline_tok_s", "variant_tok_s",
+                        "baseline_params", "variant_params", "wall_s", "seeds_used", "repairs_used", "error",
+                    )
+                },
+                "variant_seed_values": ((e.get("metrics") or {}).get("variant") or {}).get("seed_values"),
             }
             for e in experiments
         ],
@@ -1459,7 +1841,7 @@ def execute_run(
 
         repo = ensure_lab_repo(repo_dir, data_source=data_path, target=tgt)
         eff_data = data_path or tgt.resolve_data_path(repo_dir=repo)
-        baseline_model_src = (repo / "model.py").read_text(encoding="utf-8")
+        baseline_model_src = _read_baseline_model_bytes(repo).decode("utf-8")
 
         baseline = get_or_run_baseline(
             conn, repo, steps=steps, eval_interval=eval_interval,
@@ -1508,6 +1890,7 @@ def execute_run(
                     "baseline_tok_s": baseline.get(tgt.throughput_key),
                     "baseline_params": baseline.get("n_params"),
                     "seeds_used": seeds, "repairs_used": repairs,
+                    "t_stat": None, "delta_se": None, "confirmed": False,
                     "error": impl_err, "metrics": {"baseline": baseline}, "created_at": time.time(),
                 }
                 _save_experiment(conn, exp)
@@ -1523,9 +1906,17 @@ def execute_run(
             )
             v_metric = v_metrics.get(tgt.metric_key) if tr_ok else None
             delta_m = round(v_metric - b_metric, 5) if (v_metric is not None and b_metric is not None) else None
-            verdict = classify_verdict(
-                b_metric, v_metric, tr_ok, direction=tgt.direction, threshold=tgt.win_threshold
+            ev = evaluate_verdict(
+                b_metric,
+                v_metric,
+                tr_ok,
+                direction=tgt.direction,
+                threshold=tgt.win_threshold,
+                baseline_seeds=baseline.get("seed_values"),
+                variant_seeds=v_metrics.get("seed_values") if tr_ok else None,
+                min_t_stat=tgt.min_t_stat,
             )
+            verdict = ev["verdict"]
             if verdict == "WIN":
                 wins += 1
 
@@ -1535,7 +1926,8 @@ def execute_run(
 
             exp_meta = {
                 "target_id": tgt.id, "arxiv_id": aid, "title": paper["title"], "url": paper["url"],
-                "slug": slug, "verdict": verdict, "change_summary": change_summary,
+                "slug": slug, "verdict": verdict, "confirmed": ev["confirmed"],
+                "t_stat": ev["t_stat"], "delta_se": ev["delta_se"], "change_summary": change_summary,
                 "metric_name": tgt.metric, "metric_direction": tgt.direction,
                 "baseline_metric": b_metric, "variant_metric": v_metric, "delta_metric": delta_m,
                 "baseline_val_loss": b_vloss, "variant_val_loss": v_vloss, "delta_val_loss": d_vloss,
@@ -1558,10 +1950,11 @@ def execute_run(
             }
             _save_experiment(conn, exp)
             experiments.append(exp)
+            t_note = f", SE={ev['delta_se']}, t={ev['t_stat']}" if ev["t_stat"] is not None else " (unconfirmed)"
             budget.step(
                 f"Finished arXiv:{aid} -> {verdict}",
                 status="ok" if tr_ok else "error",
-                detail=f"branch={branch}, {tgt.metric}={v_metric} (Δ={delta_m})",
+                detail=f"branch={branch}, {tgt.metric}={v_metric} (Δ={delta_m}{t_note})",
             )
 
         report_md, report_path = _write_morning_report(run_id, tgt, baseline, experiments, repo, budget)
@@ -1625,6 +2018,24 @@ def main() -> int:
     p_wrk.add_argument("run_id")
     p_wrk.add_argument("--db", default="")
 
+    p_disc = sub.add_parser(
+        "discover-backlog",
+        help="Inspect a GitHub repo and suggest past papers for a target backlog",
+    )
+    p_disc.add_argument("--target", default=DEFAULT_TARGET_ID, help="Target ID (default: nanogpt_shakespeare)")
+    p_disc.add_argument(
+        "--repo", default="", help="GitHub repo URL or owner/repo (optional; defaults to target baseline)"
+    )
+    p_disc.add_argument("--limit", type=int, default=8, help="Max suggestions (1-12)")
+    p_disc.add_argument("--add", action="store_true", help="Append discovered papers directly to target's backlog.txt")
+
+    p_rej = sub.add_parser(
+        "rejudge",
+        help="Recompute WIN/TIE/LOSS verdicts, SE, and t-stats for stored experiments from saved seed values",
+    )
+    p_rej.add_argument("--target", default="", help="Optional target ID filter (default: all targets)")
+    p_rej.add_argument("--apply", action="store_true", help="Persist updated verdicts/stats (default is dry-run)")
+
     args = ap.parse_args()
     if args.cmd == "init":
         tgt = lab_targets.load_target(args.target)
@@ -1671,6 +2082,49 @@ def main() -> int:
         conn = connect(Path(args.db)) if args.db else connect()
         out = execute_run(args.run_id, conn=conn)
         return 0 if out and out["status"] == "completed" else 1
+
+    if args.cmd == "discover-backlog":
+        from . import lab_backlog
+
+        ratelimit.batch_mode()
+        tgt = lab_targets.load_target(args.target)
+        conn = connect()
+        res = lab_backlog.analyze_repo_or_stage_target(conn, repo=args.repo, active_target=tgt, limit=args.limit)
+        print(f"Mode: {res['mode']} | Source: {res['source_label']} ({', '.join(res['files_read'])})")
+        print(f"Model family: {res['model_family']}")
+        print(f"Already present: {', '.join(res['existing_components']) or 'none'}")
+        if res["mode"] == "staged_new_target":
+            print(f"Staged new target: {res['staged_target_id']} -> {res['staged_dir']}")
+            print("Review, smoke-test, and approve it on the Nightly Lab UI before running.")
+        for s in res["suggestions"]:
+            meta = f"{s.get('year') or '?'}, {s['citations']} cites"
+            print(f"  {s['arxiv_id']}  # {s['short_name']} ({meta}) — {s['why_relevant']}")
+        if args.add and res["mode"] == "matched" and res["suggestions"]:
+            matched = lab_targets.load_target(res["matched_target_id"])
+            added = lab_backlog.append_to_backlog(
+                matched, [(s["arxiv_id"], s["short_name"]) for s in res["suggestions"]]
+            )
+            print(f"Added {len(added)} paper(s) to {matched.backlog_path}")
+        return 0
+
+    if args.cmd == "rejudge":
+        conn = connect()
+        rows = rejudge_experiments(conn, target_id=args.target.strip() or None, apply=args.apply)
+        mode_lbl = "APPLIED" if args.apply else "DRY-RUN (pass --apply to write)"
+        v_changed = sum(1 for r in rows if r["verdict_changed"])
+        print(f"Rejudge [{mode_lbl}]: {len(rows)} experiment(s), {v_changed} verdict change(s)")
+        for r in rows:
+            d_str = f"{r['delta_metric']:+.4f}" if r["delta_metric"] is not None else "—"
+            se_str = f" ± {r['delta_se']:.4f}" if r["delta_se"] is not None else ""
+            t_str = f"t={r['t_stat']:+.2f}" if r["t_stat"] is not None else "t=—"
+            conf_str = "confirmed" if r["confirmed"] else f"unconfirmed ({r['seeds_used']} seed)"
+            arrow = f"{r['old_verdict']} -> {r['new_verdict']}"
+            flag = " *" if r["verdict_changed"] else ""
+            print(
+                f"  [{r['target_id']}] arXiv:{r['arxiv_id']} ({r['title'][:42]}): "
+                f"{arrow}{flag} | Δ={d_str}{se_str} | {t_str} | {conf_str}"
+            )
+        return 0
     return 0
 
 

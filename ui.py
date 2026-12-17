@@ -7,7 +7,7 @@ import streamlit as st
 
 from app_pages.shared import theme_toggle
 
-st.set_page_config(page_title="ML Researcher", page_icon="🔬", layout="wide")
+st.set_page_config(page_title="Residual", page_icon="🔬", layout="wide")
 
 # The sidebar's own collapse button («) normally shows only while the mouse is over the sidebar header;
 # keep it visible. Once collapsed, Streamlit's expand button (») at the top left opens it again.

@@ -4,3 +4,10 @@
 2104.05704  # Compact Convolutional Transformers (SeqPool + Conv Tokenizer)
 2302.05442  # ViT-22B (QK-Norm & Parallel Attention/MLP Blocks)
 2309.16588  # Vision Transformers Need Registers
+2112.13492  # Vision Transformer for Small-Size Datasets (SPT + LSA)
+2403.13298  # RoPE-ViT (2D Rotary Position Embeddings)
+2503.10622  # Transformers without Normalization (DyT)
+2103.10697  # ConViT (Gated Positional Self-Attention)
+2103.15808  # CvT (Convolutional Vision Transformer)
+2106.04803  # CoAtNet (MBConv + Relative Attention)
+2210.13452  # MetaFormer Baselines (CAFormer + StarReLU)

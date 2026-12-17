@@ -17,7 +17,8 @@ metric_label = "Val Acc (%)"
 throughput_key = "samples_per_sec"
 throughput_label = "img/s"
 direction = "higher"
-win_threshold = 0.5
+win_threshold = 1.5
+min_t_stat = 2.5
 seeds = 3
 
 default_steps = 200
@@ -78,4 +79,4 @@ contract = """- Keep the public contract intact: `ViTConfig(image_size=32, patch
 image_size = 32
 num_classes = 10
 train_samples = 4000
-val_samples = 1000
+val_samples = 5000

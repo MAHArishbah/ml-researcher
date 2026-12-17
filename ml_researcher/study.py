@@ -166,9 +166,9 @@ def _anki_math(text: str) -> str:
     return s.replace("\t", "    ").replace("\r\n", "\n").replace("\n", "<br>").strip()
 
 
-def to_anki_tsv(flashcards: list[dict], tag: str = "ml-researcher") -> str:
+def to_anki_tsv(flashcards: list[dict], tag: str = "residual") -> str:
     """Export flashcards as an Anki-importable TSV (Front<TAB>Back<TAB>Tags) with MathJax delimiters."""
-    safe_tag = re.sub(r"[^\w-]+", "_", (tag or "ml-researcher").strip()).strip("_") or "ml-researcher"
+    safe_tag = re.sub(r"[^\w-]+", "_", (tag or "residual").strip()).strip("_") or "residual"
     lines = []
     for c in flashcards or []:
         if not isinstance(c, dict):

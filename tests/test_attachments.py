@@ -557,3 +557,119 @@ def test_dashboard_and_review_pages_render_cleanly_with_read_file_events(tmp_pat
         shared.backend.clear()
         monkeypatch.setattr(study, "_conn", None)
 
+
+def test_long_book_summary_intent_stratified_sample_followup_and_page_noise(doc_env):
+    """Part B regression test on a synthetic >240k-char multi-section book:
+      1. Broad summary prompts ('\"Summarize this book\".', 'summarise the book',
+         'Give me the main points of this paper') take whole-document stratified condensing rather than
+         question-targeted passage matching.
+      2. Stratified sample stays <= MAX_RAW_DOC_CHARS, is in document order, and covers first, middle,
+         and last sections.
+      3. Summary-intent follow-up returns no extra passages from `search_attached_files`.
+      4. 'what is on page 67' returns pp. 66-68 passages and excludes index pages that merely contain '67'.
+      5. 'What is the MU-puzzle?' term query still returns matched verbatim passages."""
+    chapters = []
+    # 10 chapters * ~25,000 chars each -> ~250,000 chars (> MAX_RAW_DOC_CHARS = 200,000)
+    for ch in range(1, 11):
+        base_page = (ch - 1) * 80 + 1
+        if ch == 1:
+            sec = "Chapter 1: The MU-puzzle and Formal Systems"
+            special = (
+                f"[Page {base_page}]\nCH1_START_MARKER: The MU-puzzle asks whether MI can derive MU using "
+                "Hofstadter's four string-rewriting rules in the MIU formal system.\n\n"
+            )
+        elif ch == 2:
+            sec = "Chapter 2: Meaning and Form in Mathematics"
+            special = (
+                "[Page 66]\nPAGE66_NEIGHBOR_BEFORE: Euclid prime construction warm-up.\n\n"
+                "[Page 67]\nPAGE67_TORTOISE_DIALOGUE: Achilles and the Tortoise debate modus ponens.\n\n"
+                "[Page 68]\nPAGE68_NEIGHBOR_AFTER: Isomorphism between pq-strings and addition.\n\n"
+            )
+        elif ch == 5:
+            sec = "Chapter 5: Recursive Structures and Processes"
+            special = f"[Page {base_page}]\nCH5_MIDDLE_MARKER: Gplot and recursive transition networks.\n\n"
+        elif ch == 10:
+            sec = "Chapter 10: Notes, Bibliography and Index"
+            special = (
+                "[Page 788]\nBibliography notes: summarize this book edition history and paper reprints.\n\n"
+                "[Page 806]\nINDEX_NOISE_PAGE: Modus ponens 67, 142, 305; Tortoise 67; summarize 67.\n\n"
+                "[Page 820]\nCH10_LAST_MARKER: Tangled hierarchies and strange loops concluding synthesis.\n\n"
+            )
+        else:
+            sec = f"Chapter {ch}: Formal Systems Elaboration {ch}"
+            special = ""
+
+        filler_paras = "\n\n".join(
+            f"[Page {base_page + p}]\nChapter {ch} paragraph {p}: formal symbols, typogenetics, and "
+            + ("isomorphic mappings across levels of description. " * 28)
+            for p in range(1, 17)
+        )
+        chapters.append(f"[Section: {sec}]\n{special}{filler_paras}")
+
+    raw_book = "\n\n".join(chapters)
+    assert len(raw_book) > doc_env.MAX_RAW_DOC_CHARS
+
+    # Seed an uploaded PDF whose SHA maps to our 250k-char synthetic book extract in DOC_CACHE
+    book_meta = doc_env.save_doc_upload(_make_pdf(["synthetic book placeholder"]), "geb_book.pdf")
+    doc_env._cache[book_meta["sha"]] = raw_book
+
+    # 1. Broad summary queries normalize quotes/punctuation and avoid question-targeted retrieval
+    seen_condense_inputs: list[str] = []
+
+    def fake_condense(txt: str) -> tuple[str, int]:
+        seen_condense_inputs.append(txt)
+        return "- Whole-book condensed summary.", 6
+
+    for q in (
+        '"Summarize this book".',
+        "summarise the book",
+        "Give me the main points of this paper",
+        "What are the key ideas in this PDF?",
+        "What is this book about?",
+        "TL;DR of the attached document.",
+    ):
+        assert doc_env.is_summary_query(q), f"Expected summary intent for: {q!r}"
+        seen_condense_inputs.clear()
+        _block, meta = doc_env.prepare_document_block(book_meta, 1, condense_fn=fake_condense, query=q)
+        assert "matched to your question" not in meta["coverage"], f"Unexpected targeted match for {q!r}: {meta}"
+        assert "condensed from a sample across 10 sections" in meta["coverage"]
+        assert len(seen_condense_inputs) == 1
+        sampled = seen_condense_inputs[0]
+        assert len(sampled) <= doc_env.MAX_RAW_DOC_CHARS
+        assert sampled.startswith("[Document outline]")
+        # Sample covers first, middle, and last chapters in strict document order
+        i_first = sampled.find("CH1_START_MARKER")
+        i_mid = sampled.find("CH5_MIDDLE_MARKER")
+        i_last = sampled.find("[Section: Chapter 10: Notes, Bibliography and Index]")
+        assert 0 < i_first < i_mid < i_last
+
+    # Specific queries with summary verbs are NOT broad summaries
+    for non_broad in ("Summarize the MU-puzzle", "Summarize page 67", "What is on page 67?", "What is the MU-puzzle?"):
+        assert not doc_env.is_summary_query(non_broad), f"Should NOT be broad summary: {non_broad!r}"
+
+    # 2. Follow-up summary request adds NO passages in search_attached_files
+    assert doc_env.search_attached_files([book_meta], "summarise the book") == ""
+    assert doc_env.search_attached_files([book_meta], '"Summarize this book".') == ""
+
+    # 3. 'what is on page 67' returns pp. 66-68 passages and NONE from the index page containing '67'
+    p67_block, p67_meta = doc_env.prepare_document_block(
+        book_meta, 1, condense_fn=fake_condense, query="what is on page 67"
+    )
+    assert "matched to your question" in p67_meta["coverage"]
+    assert "PAGE67_TORTOISE_DIALOGUE" in p67_block
+    assert "PAGE66_NEIGHBOR_BEFORE" in p67_block and "PAGE68_NEIGHBOR_AFTER" in p67_block
+    assert "INDEX_NOISE_PAGE" not in p67_block
+
+    # Follow-up page query works identically without index-page noise
+    p67_followup = doc_env.search_attached_files([book_meta], "what is on page 67")
+    assert "PAGE67_TORTOISE_DIALOGUE" in p67_followup
+    assert "INDEX_NOISE_PAGE" not in p67_followup
+
+    # 4. 'What is the MU-puzzle?' term question still returns matched verbatim passages
+    mu_block, mu_meta = doc_env.prepare_document_block(
+        book_meta, 1, condense_fn=fake_condense, query="What is the MU-puzzle?"
+    )
+    assert "matched to your question" in mu_meta["coverage"]
+    assert "CH1_START_MARKER" in mu_block and "MIU formal system" in mu_block
+
+
