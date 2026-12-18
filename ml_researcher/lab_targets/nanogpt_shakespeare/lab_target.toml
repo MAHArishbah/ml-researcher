@@ -18,7 +18,7 @@ throughput_key = "tokens_per_sec"
 throughput_label = "tok/s"
 direction = "lower"
 win_threshold = 0.01
-seeds = 1
+seeds = 3
 
 default_steps = 300
 default_eval_interval = 50

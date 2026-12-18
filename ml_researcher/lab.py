@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import difflib
+import errno
 import json
 import logging
 import math
@@ -32,10 +33,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import arxiv
+import google.auth.exceptions as google_auth_exc
+import httpx
 import requests
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from . import conversations, guards, jobs, lab_sandbox, lab_targets, ratelimit, sources, tools
 from . import graph as g
@@ -81,6 +84,10 @@ class LabCancelled(Exception):
 
 class LabBudgetExceeded(RuntimeError):
     """Raised when LLM-call or wall-clock budget is exhausted."""
+
+
+class LabRefused(ValueError):
+    """Raised when an explicit paper fails target applicability checks (not a runtime failure)."""
 
 
 class ShortlistPick(BaseModel):
@@ -164,6 +171,14 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             DROP TABLE lab_seen_papers;
             ALTER TABLE lab_seen_papers_new RENAME TO lab_seen_papers;
         """)
+
+    # One-time idempotent migration: convert historical applicability refusals from 'failed' to 'refused'
+    conn.execute(
+        "UPDATE lab_runs "
+        "SET status = 'refused', error = substr(error, ?) "
+        "WHERE status = 'failed' AND error LIKE 'ValueError: Refused arXiv:%'",
+        (len("ValueError: ") + 1,),
+    )
 
     conn.execute("CREATE INDEX IF NOT EXISTS lab_exp_target ON lab_experiments (target_id, created_at DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS lab_runs_target ON lab_runs (target_id, created_at DESC)")
@@ -779,6 +794,122 @@ class LabBudget:
         append_step(self.conn, self.run_id, label, status=status, detail=detail)
 
 
+NETWORK_RETRY_WAITS_S = (30.0, 90.0)
+NETWORK_RETRY_SLICE_S = 2.0
+
+_TRANSIENT_NETWORK_TYPES = (
+    google_auth_exc.TransportError,
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.ReadTimeout,
+    httpx.RemoteProtocolError,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+)
+
+_NON_TRANSIENT_TYPES = (
+    google_auth_exc.RefreshError,
+    LabRefused,
+    LabBudgetExceeded,
+    LabCancelled,
+    ValueError,
+    TypeError,
+    json.JSONDecodeError,
+    ValidationError,
+)
+
+_TRANSIENT_ERRNOS = frozenset({
+    errno.ENETUNREACH,
+    errno.EHOSTUNREACH,
+    errno.ECONNRESET,
+    errno.ECONNREFUSED,
+    errno.ETIMEDOUT,
+})
+
+
+def _http_status_code(exc: BaseException) -> int | None:
+    for attr in ("status_code", "code", "status"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        val = getattr(resp, "status_code", None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _classify_single_error(exc: BaseException) -> str:
+    if isinstance(exc, _NON_TRANSIENT_TYPES):
+        return "non_transient"
+    code = _http_status_code(exc)
+    if code is not None and 400 <= code < 500 and code != 429:
+        return "non_transient"
+    if isinstance(exc, _TRANSIENT_NETWORK_TYPES):
+        return "transient"
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in _TRANSIENT_ERRNOS:
+        return "transient"
+    return "unknown"
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """Return True if `exc` (or its __cause__/__context__ one level deep) is a retryable network drop."""
+    first = _classify_single_error(exc)
+    if first == "non_transient":
+        return False
+    if first == "transient":
+        return True
+    for inner in (getattr(exc, "__cause__", None), getattr(exc, "__context__", None)):
+        if inner is None or inner is exc:
+            continue
+        cls = _classify_single_error(inner)
+        if cls == "non_transient":
+            return False
+        if cls == "transient":
+            return True
+    return False
+
+
+def _short_err_msg(exc: BaseException, limit: int = 160) -> str:
+    first_line = str(exc).splitlines()[0] if str(exc) else ""
+    return " ".join(first_line.split())[:limit]
+
+
+def _sleep_with_cancel(budget: LabBudget, total_s: float, slice_s: float = NETWORK_RETRY_SLICE_S) -> None:
+    """Sleep `total_s` seconds in short slices (<=2 s), checking cooperative cancel and wall-clock limits."""
+    remaining = max(0.0, float(total_s))
+    step = max(0.1, min(float(slice_s), NETWORK_RETRY_SLICE_S))
+    while remaining > 0:
+        budget.check()
+        chunk = min(step, remaining)
+        time.sleep(chunk)
+        remaining -= chunk
+    budget.check()
+
+
+def _network_retry(budget: LabBudget, step: str, call):
+    """Lab-only retry around transient network/transport errors (max 2 retries: 30 s, then 90 s)."""
+    for attempt in range(len(NETWORK_RETRY_WAITS_S) + 1):
+        try:
+            return call()
+        except Exception as e:
+            if attempt >= len(NETWORK_RETRY_WAITS_S) or not _is_transient_network_error(e):
+                raise
+            wait_s = NETWORK_RETRY_WAITS_S[attempt]
+            budget.check()
+            if budget.llm_calls >= budget.max_llm_calls:
+                budget.consume_llm()
+            err_type = type(e).__name__
+            log.warning(
+                "lab %s transient network error (%s): %s; retrying in %ds",
+                step, err_type, _short_err_msg(e), int(wait_s),
+            )
+            budget.step(f"Network error ({err_type}); retrying in {int(wait_s)}s", status="error")
+            _sleep_with_cancel(budget, wait_s)
+            budget.consume_llm()
+
+
 def _llm_invoke(budget: LabBudget, runnable, messages: list):
     budget.consume_llm()
 
@@ -786,7 +917,7 @@ def _llm_invoke(budget: LabBudget, runnable, messages: list):
         budget.check()
         return runnable.invoke(messages)
 
-    return g._busy_retry("lab", call)
+    return g._busy_retry("lab", lambda: _network_retry(budget, "invoke", call))
 
 
 def _chunk_text(chunk) -> str:
@@ -823,7 +954,7 @@ def _llm_stream_text(budget: LabBudget, runnable, messages: list) -> str:
                 parts.append(piece)
         return "".join(parts)
 
-    return g._busy_retry("lab", call)
+    return g._busy_retry("lab", lambda: _network_retry(budget, "stream", call))
 
 
 # ------------------------------------------------------------------ Multi-seed training & baseline cache
@@ -1142,14 +1273,14 @@ def scout_architecture_papers(
 
         ok_pre, pre_reason = lab_targets.pre_filter_candidate(cand, tgt)
         if not ok_pre:
-            raise ValueError(
+            raise LabRefused(
                 f"Refused arXiv:{aid} for target '{tgt.id}': {pre_reason}. Pass --force to override."
             )
         budget.step(f"Checking applicability of arXiv:{aid} for {tgt.id}")
         chosen, llm_reason = _shortlist_candidates([cand], tgt, budget, cap=1)
         if not chosen:
             why = llm_reason or "shortlist judge determined paper is not a clean model.py architecture change"
-            raise ValueError(
+            raise LabRefused(
                 f"Refused arXiv:{aid} for target '{tgt.id}': {why}. Pass --force to override."
             )
         return chosen
@@ -1979,6 +2110,17 @@ def execute_run(
                 (time.time(), run_id),
             )
             conn.commit()
+    except LabRefused as e:
+        reason = str(e).strip()[:400]
+        append_step(conn, run_id, "Refused: not applicable", status="refused", detail=reason)
+        with _lock:
+            conn.execute(
+                "UPDATE lab_runs SET status = 'refused', error = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'running'",
+                (reason, time.time(), run_id),
+            )
+            conn.commit()
+        log.info("nightly lab refused %s: %s", run_id, reason)
     except Exception as e:
         err = f"{type(e).__name__}: {str(e)[:400]}"
         append_step(conn, run_id, "Failed", status="error", detail=err)
@@ -1991,6 +2133,14 @@ def execute_run(
             conn.commit()
         log.error("nightly lab failed %s: %s", run_id, err)
     return get_run(conn, run_id)
+
+
+def _format_refused_cli(reason: str) -> str:
+    """Format a refusal reason as a clean single CLI line ending with the --force hint."""
+    cleaned = " ".join((reason or "").split())
+    cleaned = re.sub(r"^Refused:?\s+", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s*(?:Pass|Use)\s+--force\s+to\s+override\.?$", "", cleaned, flags=re.I).rstrip(". ")
+    return f"Refused: {cleaned or 'not applicable'}. Use --force to override."
 
 
 def main() -> int:
@@ -2067,6 +2217,9 @@ def main() -> int:
             "retrain_baseline": args.retrain_baseline,
         }, target_id=tgt.id)
         out = execute_run(run["id"], conn=conn, target=tgt)
+        if out["status"] == "refused":
+            print(_format_refused_cli(out["error"]))
+            return 3
         print(f"Run {out['id']} [{tgt.id}]: {out['status']} | tested={out['papers_tested']} | wins={out['wins']}")
         if out["report_path"]:
             print(f"Report: {out['report_path']}")

@@ -12,7 +12,8 @@ from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from app_pages.shared import backend, list_threads
-from ml_researcher import attachments, audit, conversations, export, memory, readers, sources, study, vectordb
+from ml_researcher import attachments, audit, conversations, export, memory, readers, sources, stt, study, vectordb
+from ml_researcher import config as app_config
 from ml_researcher.attachments import ALLOWED_TYPES_LABEL, MAX_DOC_BYTES, save_any_upload
 from ml_researcher.guards import find_urls
 from ml_researcher.llm import text_of
@@ -679,7 +680,6 @@ elif "thread" not in st.session_state:
 
 # ---------- sidebar: conversations + run details ----------
 with st.sidebar:
-    st.title("🔬 Residual")
     with st.form("new_thread", clear_on_submit=True, border=False):
         name = st.text_input("New conversation", placeholder="e.g. ggn-fisher")
         if st.form_submit_button("Start") and name.strip():
@@ -750,7 +750,7 @@ with st.sidebar:
     memory_panel()
 
 # ---------- chat ----------
-st.subheader(f"Conversation: {st.session_state.thread}")
+st.markdown(f"##### Conversation · `{st.session_state.thread}`")
 messages = values.get("messages", [])
 focus = st.session_state.pop("focus", None)                     # (thread, position) of a clicked search hit
 replies = 0                                                     # numbers the replies: reply 1, 2, ... (PDF names)
@@ -968,19 +968,10 @@ if photo or st.session_state.pending_images or st.session_state.pending_files:
     right.button("✕", key="drop_images", type="tertiary", help="Don't send these attachments",
                  on_click=discard_attachments)
 
-# submit_mode="disable": no new message while a turn runs (Streamlit's default lets one start alongside it);
-# ⏹ Stop is how a running turn is interrupted.
-sent = st.chat_input("Ask about an ML topic, or follow up on a brief",
-                     key="chat_box", accept_file="multiple", file_type=None, submit_mode="disable")
-st.html(FOUND_SOURCES_CSS)
-st.html(PLUS_PICKER_HTML, unsafe_allow_javascript=True)
-if st.session_state.pop("focus_chat", False):
-    st.html(FOCUS_CHAT_JS, unsafe_allow_javascript=True)
-
-if sent or send_pending_now:
-    prompt = ((sent.text or "") if sent else (st.session_state.get("chat_box") or "")).strip()
+def _save_submitted_files(uploaded_files, photo) -> tuple[list, list, list]:
+    """Save files uploaded via chat_input and/or camera into pending lists. Returns (images, files, errors)."""
     new_images, new_files, errors = [], [], []
-    for f in (sent.files if sent else ()):
+    for f in (uploaded_files or ()):
         try:
             kind, saved = save_any_upload(f.getvalue(), f.name)
             (new_files if kind == "file" else new_images).append(saved)
@@ -994,6 +985,13 @@ if sent or send_pending_now:
     images = list(st.session_state.pending_images) + [p for p in new_images if p not in st.session_state.pending_images]
     seen_paths = {f["path"] for f in st.session_state.pending_files}
     files = list(st.session_state.pending_files) + [f for f in new_files if f["path"] not in seen_paths]
+    return images, files, errors
+
+
+def _submit_prompt(prompt: str, uploaded_files=(), photo=None) -> None:
+    """Single submit path used by typed prompts, pending-attachment Send, and reviewed voice-transcript Send."""
+    prompt = (prompt or "").strip()
+    images, files, errors = _save_submitted_files(uploaded_files, photo)
     if errors:
         st.session_state.pending_images = images
         st.session_state.pending_files = files
@@ -1031,3 +1029,78 @@ if sent or send_pending_now:
     finally:                                 # the worker frees the conversation when the turn ends; if it never
         if not st.session_state.get("turn_started"):    # started, free it here
             release(thread, token)
+
+
+if voice_err := st.session_state.pop("voice_error", None):
+    st.warning(voice_err)
+
+voice_send_now = False
+voice_draft_text = ""
+if "voice_draft" in st.session_state:
+    with st.container(border=True):
+        draft_n = int(st.session_state.get("voice_draft_n", 0))
+        voice_draft_text = st.text_area(
+            "Voice transcript: edit, then Send",
+            value=str(st.session_state.get("voice_draft") or ""),
+            key=f"voice_editor_{draft_n}",
+            height=90,
+            disabled=busy_here,
+        )
+        st.session_state["voice_draft"] = voice_draft_text
+        v_send, v_disc, _ = st.columns([1.2, 1.4, 7.4])
+        voice_send_now = v_send.button("Send", key="voice_send", type="primary", disabled=busy_here)
+        if v_disc.button("Discard", key="voice_discard", type="secondary", disabled=busy_here):
+            st.session_state.pop("voice_draft", None)
+            st.session_state["voice_draft_n"] = draft_n + 1
+            st.rerun()
+
+voice_on = app_config.STT_ENABLED and stt.available()
+
+# submit_mode="disable": no new message while a turn runs (Streamlit's default lets one start alongside it);
+# ⏹ Stop is how a running turn is interrupted.
+sent = st.chat_input(
+    "Ask about an ML topic, or follow up on a brief",
+    key="chat_box",
+    accept_file="multiple",
+    file_type=None,
+    accept_audio=voice_on,
+    audio_sample_rate=stt.TARGET_SAMPLE_RATE,
+    submit_mode="disable",
+)
+if voice_on and stt.is_lab_run_active():
+    st.caption("Lab run in progress, transcription may be slower.")
+elif app_config.STT_ENABLED and not voice_on:
+    st.caption(
+        f"Voice input unavailable: install `faster-whisper` and run "
+        f"`python -m ml_researcher.stt download --model {app_config.STT_MODEL}`."
+    )
+st.html(FOUND_SOURCES_CSS)
+st.html(PLUS_PICKER_HTML, unsafe_allow_javascript=True)
+if st.session_state.pop("focus_chat", False):
+    st.html(FOCUS_CHAT_JS, unsafe_allow_javascript=True)
+
+if sent and getattr(sent, "audio", None) is not None:
+    # Save any files attached alongside the voice clip into pending_images / pending_files
+    if sent.files or photo:
+        imgs_v, files_v, errs_v = _save_submitted_files(sent.files, photo)
+        st.session_state.pending_images = imgs_v
+        st.session_state.pending_files = files_v
+        if photo and not errs_v:
+            st.session_state.cam_n += 1
+        if errs_v:
+            st.session_state.image_error = " | ".join(errs_v)
+    audio_bytes = sent.audio.getvalue()
+    typed_with_audio = sent.text or ""
+    del sent
+    with st.spinner("Transcribing audio locally…"):
+        stt.handle_voice_input(audio_bytes, typed_with_audio, st.session_state)
+    del audio_bytes
+    st.rerun()
+elif voice_send_now:
+    prompt_to_send = voice_draft_text.strip()
+    st.session_state.pop("voice_draft", None)
+    st.session_state["voice_draft_n"] = int(st.session_state.get("voice_draft_n", 0)) + 1
+    _submit_prompt(prompt_to_send, photo=photo)
+elif sent or send_pending_now:
+    prompt = ((sent.text or "") if sent else (st.session_state.get("chat_box") or "")).strip()
+    _submit_prompt(prompt, uploaded_files=(sent.files if sent else ()), photo=photo)

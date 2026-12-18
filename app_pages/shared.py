@@ -116,3 +116,8 @@ def theme_toggle() -> str:
             st.session_state._theme_synced = next_mode
             st.rerun()
     return mode
+
+
+def page_tab_title(page_title: str) -> str:
+    """Browser tab title: 'Residual' on Researcher, 'Residual · <Page>' on other pages."""
+    return "Residual" if page_title == "Researcher" else f"Residual · {page_title}"

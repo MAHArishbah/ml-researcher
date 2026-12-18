@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" role="img" aria-label="Residual">
+  <rect x="2" y="2" width="32" height="32" rx="8" fill="#4F46E5"/>
+  <path d="M9 22 H21" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" fill="none"/>
+  <path d="M11 22 C11 11, 25 11, 25 17" stroke="#C7D2FE" stroke-width="2" stroke-linecap="round" fill="none"/>
+  <circle cx="25" cy="22" r="4" stroke="#FFFFFF" stroke-width="2" fill="none"/>
+  <path d="M23.2 22 H26.8 M25 20.2 V23.8" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round"/>
+</svg>

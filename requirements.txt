@@ -33,5 +33,8 @@ python-dotenv==1.2.4
 google-auth==2.62.0
 google-cloud-logging==3.17.0
 
+# Optional: local push-to-talk voice input (STT_ENABLED=true; download a pinned model via `python -m ml_researcher.stt download`)
+faster-whisper==1.2.1
+
 # Only for VECTOR_BACKEND=rag_engine:
 # google-cloud-aiplatform

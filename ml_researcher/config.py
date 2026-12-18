@@ -99,6 +99,13 @@ YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "")
 
 DATA_DIR = Path(os.path.expanduser("~/.ml_researcher"))
 
+# Local push-to-talk voice input (faster-whisper on CPU; opt-in, zero cloud STT, no implicit downloads)
+STT_ENABLED = os.getenv("STT_ENABLED", "false").lower() == "true"
+STT_MODEL = os.getenv("STT_MODEL", "base.en").strip() or "base.en"
+STT_THREADS = max(1, int(os.getenv("STT_THREADS", "4")))
+STT_MAX_SECONDS = float(os.getenv("STT_MAX_SECONDS", "120"))
+STT_MODEL_DIR = Path(os.path.expanduser(os.getenv("STT_MODEL_DIR", "~/.ml_researcher/models/whisper")))
+
 
 def private_dir(path: Path) -> Path:
     """Create `path` (and parents). Folders in the app's own DATA_DIR are made owner-only: conversations and logs

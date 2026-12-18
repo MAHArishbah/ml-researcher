@@ -1,6 +1,8 @@
 """Offline unit, security, multi-target, migration, backlog, anti-loop, git-branch, and UI tests
 for Nightly Architecture Lab (zero network, zero real ~/.ml_researcher writes)."""
+import dataclasses
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -47,7 +49,7 @@ def test_builtin_targets_load_and_nanogpt_preserves_defaults():
     assert gpt.metric == "val_loss" and gpt.direction == "lower"
     assert gpt.win_threshold == pytest.approx(0.01)
     assert gpt.min_t_stat == pytest.approx(2.5)
-    assert gpt.seeds == 1
+    assert gpt.seeds == 3 and gpt.seeds >= 1
     assert "causality" in gpt.smoke_checks
     assert len(gpt.scout_queries) == 2
     assert "cs.LG" in gpt.scout_categories and "cs.CL" in gpt.scout_categories
@@ -410,9 +412,13 @@ def test_list_targets_skips_broken_user_target(tmp_path, monkeypatch):
     bad_steps.mkdir(parents=True)
     (bad_steps / "model.py").write_text("class M: pass\n", encoding="utf-8")
     (bad_steps / "train.py").write_text("# h\n", encoding="utf-8")
-    bad_toml = (gpt.target_dir / "lab_target.toml").read_text(encoding="utf-8").replace(
-        'id = "nanogpt_shakespeare"', 'id = "bad_steps"'
-    ).replace("default_steps = 300", 'default_steps = "abc"')
+    bad_toml = re.sub(
+        r"default_steps\s*=\s*\d+",
+        'default_steps = "abc"',
+        (gpt.target_dir / "lab_target.toml").read_text(encoding="utf-8").replace(
+            'id = "nanogpt_shakespeare"', 'id = "bad_steps"'
+        ),
+    )
     (bad_steps / "lab_target.toml").write_text(bad_toml, encoding="utf-8")
 
     monkeypatch.setattr(lab_targets, "USER_TARGETS_DIR", user_root)
@@ -1065,8 +1071,21 @@ def test_classify_verdict_lower_and_higher():
     assert lab.classify_verdict(50.0, None, True, direction="higher", threshold=0.5) == "FAILED"
 
 
-def test_statistical_verdict_rule_and_rejudge_on_nine_real_vit_runs(tmp_path):
+def test_statistical_verdict_rule_and_rejudge_on_nine_real_vit_runs(tmp_path, monkeypatch):
     """Verify Welch's t-stat + threshold rule and `lab rejudge` (dry-run vs --apply) on all 9 real Tiny ViT runs."""
+    orig_load = lab_targets.load_target
+    pinned_thresholds = {
+        "tiny_vit_cifar": {"win_threshold": 1.5, "min_t_stat": 2.5},
+        "nanogpt_shakespeare": {"win_threshold": 0.01, "min_t_stat": 2.5},
+    }
+
+    def _pinned_load(tid=lab_targets.DEFAULT_TARGET_ID, *a, **kw):
+        tgt = orig_load(tid, *a, **kw)
+        if tid in pinned_thresholds:
+            return dataclasses.replace(tgt, **pinned_thresholds[tid])
+        return tgt
+
+    monkeypatch.setattr(lab_targets, "load_target", _pinned_load)
     base_200 = [29.8, 28.4, 28.8]
     cait_base_80 = [21.2, 25.6, 24.8]
     cases = [
@@ -1168,7 +1187,9 @@ def test_baseline_fingerprint_changes_when_harness_args_change(tmp_path):
 
 def test_multiseed_vit_execute_run_uses_mean_over_three_seeds(tmp_path, monkeypatch):
     conn = lab.connect(tmp_path / "lab.sqlite")
-    vit = lab_targets.load_target("tiny_vit_cifar")
+    vit = dataclasses.replace(
+        lab_targets.load_target("tiny_vit_cifar"), seeds=3, win_threshold=1.5, min_t_stat=2.5
+    )
     repo_dir = tmp_path / "vit_repo"
     reports_dir = tmp_path / "lab_reports"
     ckpt_db = tmp_path / "checkpoints.sqlite"
@@ -1250,7 +1271,9 @@ def test_multiseed_vit_execute_run_uses_mean_over_three_seeds(tmp_path, monkeypa
 
 def test_execute_run_end_to_end_caching_report_and_thread(tmp_path, monkeypatch):
     conn = lab.connect(tmp_path / "lab.sqlite")
-    gpt = lab_targets.load_target("nanogpt_shakespeare")
+    gpt = dataclasses.replace(
+        lab_targets.load_target("nanogpt_shakespeare"), seeds=1, win_threshold=0.01, min_t_stat=2.5
+    )
     repo_dir = tmp_path / "lab_repo"
     reports_dir = tmp_path / "lab_reports"
     ckpt_db = tmp_path / "checkpoints.sqlite"
@@ -1924,3 +1947,425 @@ def test_lab_streamlit_page_renders_with_target_picker(tmp_path, monkeypatch):
         (1,),
         None,
     )
+
+
+# ------------------------------------------------------------------ Lab refusals (grey 'refused' status)
+
+def test_refusal_sites_raise_lab_refused(tmp_path, monkeypatch):
+    conn = lab.connect(tmp_path / "lab.sqlite")
+    run = lab.create_run(conn, {"max_papers": 1, "steps": 20}, target_id="nanogpt_shakespeare")
+    budget = lab.LabBudget(conn, run["id"])
+    gpt = lab_targets.load_target("nanogpt_shakespeare")
+
+    # Site 1: pre_filter_candidate rejects a vision paper for nanoGPT
+    monkeypatch.setattr(
+        lab,
+        "_fetch_arxiv_paper",
+        lambda aid, budget=None: {
+            "arxiv_id": aid,
+            "title": "Vision Transformer Diffusion for Images",
+            "url": f"https://arxiv.org/abs/{aid}",
+            "year": 2025,
+            "primary_category": "cs.CV",
+            "categories": ["cs.CV"],
+            "abstract": "Vision diffusion model.",
+        },
+    )
+    with pytest.raises(lab.LabRefused) as exc_pre:
+        lab.scout_architecture_papers(conn, budget, explicit_arxiv_id="2501.00001", target=gpt, force=False)
+    assert isinstance(exc_pre.value, ValueError)
+    assert "Refused arXiv:2501.00001" in str(exc_pre.value)
+
+    # Site 2: shortlist judge returns no picks for an otherwise category-matching paper
+    monkeypatch.setattr(
+        lab,
+        "_fetch_arxiv_paper",
+        lambda aid, budget=None: {
+            "arxiv_id": aid,
+            "title": "Dataset Scaling Laws for Pretraining",
+            "url": f"https://arxiv.org/abs/{aid}",
+            "year": 2025,
+            "primary_category": "cs.LG",
+            "categories": ["cs.LG"],
+            "abstract": "Data curation study, no model.py change.",
+        },
+    )
+    monkeypatch.setattr(
+        lab, "_shortlist_candidates", lambda cands, tgt, budget, cap=1: ([], "no model.py architecture change")
+    )
+    with pytest.raises(lab.LabRefused) as exc_llm:
+        lab.scout_architecture_papers(conn, budget, explicit_arxiv_id="2501.00002", target=gpt, force=False)
+    assert isinstance(exc_llm.value, ValueError)
+    assert "no model.py architecture change" in str(exc_llm.value)
+
+
+def test_execute_run_stores_refused_status_and_reap_ignores_it(tmp_path, monkeypatch):
+    conn = lab.connect(tmp_path / "lab.sqlite")
+    gpt = lab_targets.load_target("nanogpt_shakespeare")
+    run = lab.create_run(
+        conn, {"max_papers": 1, "steps": 20, "arxiv_id": "2302.05442"}, target_id=gpt.id
+    )
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "model.py").write_text("# baseline\n", encoding="utf-8")
+    monkeypatch.setattr(lab_sandbox, "sandbox_ready", lambda *a, **kw: (True, "ok"))
+    monkeypatch.setattr(lab, "ensure_lab_repo", lambda *a, **kw: repo_dir)
+    monkeypatch.setattr(
+        lab, "get_or_run_baseline", lambda *a, **kw: {"ok": True, "final_val_loss": 1.88, "seed_values": [1.88]}
+    )
+    monkeypatch.setattr(
+        lab,
+        "scout_architecture_papers",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            lab.LabRefused(
+                "Refused arXiv:2302.05442 for target 'nanogpt_shakespeare': "
+                "blocked term 'vit'. Pass --force to override."
+            )
+        ),
+    )
+
+    out = lab.execute_run(run["id"], conn=conn, target=gpt)
+    assert out["status"] == "refused"
+    assert out["papers_tested"] == 0
+    assert out["wins"] == 0
+    assert out["error"].startswith("Refused arXiv:2302.05442")
+    assert not out["error"].startswith("ValueError:")
+
+    # reap_stale_runs must leave 'refused' rows untouched (even with a dead PID)
+    conn.execute("UPDATE lab_runs SET pid = 999999 WHERE id = ?", (run["id"],))
+    conn.commit()
+    assert lab.reap_stale_runs(conn) == 0
+    assert lab.get_run(conn, run["id"])["status"] == "refused"
+
+
+def test_migrate_refused_runs_idempotent(tmp_path):
+    db_path = tmp_path / "lab_mig.sqlite"
+    conn = lab.connect(db_path)
+    now = time.time()
+    expected_ref = (
+        "Refused arXiv:2101.03961 for target 'nanogpt_shakespeare': "
+        "too complex. Pass --force to override."
+    )
+    rows = [
+        ("r_old_ref", "nanogpt_shakespeare", "failed", f"ValueError: {expected_ref}"),
+        ("r_real_fail", "nanogpt_shakespeare", "failed", "RuntimeError: sandbox crashed"),
+        ("r_other_ve", "nanogpt_shakespeare", "failed", "ValueError: Invalid arXiv ID 'bad'"),
+        ("r_done", "nanogpt_shakespeare", "completed", ""),
+    ]
+    for rid, tid, st, err in rows:
+        conn.execute(
+            "INSERT INTO lab_runs (id, target_id, status, config_json, steps_json, error, created_at, updated_at) "
+            "VALUES (?, ?, ?, '{}', '[]', ?, ?, ?)",
+            (rid, tid, st, err, now, now),
+        )
+    conn.commit()
+
+    lab._migrate_schema(conn)
+    ref_row = lab.get_run(conn, "r_old_ref")
+    assert ref_row["status"] == "refused"
+    assert ref_row["error"] == expected_ref
+    assert lab.get_run(conn, "r_real_fail")["status"] == "failed"
+    assert lab.get_run(conn, "r_other_ve")["status"] == "failed"
+    assert lab.get_run(conn, "r_done")["status"] == "completed"
+
+    # Running migration a second time changes nothing
+    snap_before = conn.execute("SELECT id, status, error FROM lab_runs ORDER BY id").fetchall()
+    lab._migrate_schema(conn)
+    snap_after = conn.execute("SELECT id, status, error FROM lab_runs ORDER BY id").fetchall()
+    assert snap_before == snap_after
+
+
+def test_cli_refused_run_exits_3_no_traceback(tmp_path, monkeypatch, capsys):
+    conn = lab.connect(tmp_path / "lab_cli.sqlite")
+    monkeypatch.setattr(lab, "connect", lambda path=None: conn)
+    monkeypatch.setattr(lab, "setup_logging", lambda **kw: None)
+    monkeypatch.setattr(
+        lab,
+        "execute_run",
+        lambda run_id, conn=None, target=None: {
+            "id": run_id,
+            "target_id": "nanogpt_shakespeare",
+            "status": "refused",
+            "papers_tested": 0,
+            "wins": 0,
+            "report_path": "",
+            "thread_id": "",
+            "error": (
+                "Refused arXiv:2302.05442 for target 'nanogpt_shakespeare': "
+                "blocked term 'vit'. Pass --force to override."
+            ),
+        },
+    )
+    monkeypatch.setattr("sys.argv", ["lab", "run", "--target", "nanogpt_shakespeare", "--arxiv-id", "2302.05442"])
+    rc = lab.main()
+    cap = capsys.readouterr()
+    assert rc == 3
+    assert "Traceback" not in cap.out and "Traceback" not in cap.err
+    assert cap.err == ""
+    lines = [ln for ln in cap.out.splitlines() if ln.strip() and not ln.startswith("batch mode:")]
+    assert len(lines) == 1
+    assert lines[0].startswith("Refused:")
+    assert "Use --force to override." in lines[0]
+
+    # Non-refused failure keeps exit code 1
+    monkeypatch.setattr(
+        lab,
+        "execute_run",
+        lambda run_id, conn=None, target=None: {
+            "id": run_id,
+            "target_id": "nanogpt_shakespeare",
+            "status": "failed",
+            "papers_tested": 0,
+            "wins": 0,
+            "report_path": "",
+            "thread_id": "",
+            "error": "RuntimeError: boom",
+        },
+    )
+    assert lab.main() == 1
+
+
+def test_lab_page_renders_refused_run_grey_no_error(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    conn = lab.connect(tmp_path / "lab_ui_ref.sqlite")
+    run = lab.create_run(
+        conn, {"max_papers": 1, "steps": 50, "arxiv_id": "2302.05442"}, target_id="nanogpt_shakespeare"
+    )
+    ref_err = (
+        "Refused arXiv:2302.05442 for target 'nanogpt_shakespeare': "
+        "blocked term 'vit'. Pass --force to override."
+    )
+    conn.execute("UPDATE lab_runs SET status='refused', error=? WHERE id=?", (ref_err, run["id"]))
+    conn.commit()
+
+    monkeypatch.setattr(lab, "_conn", conn)
+    monkeypatch.setattr(lab, "LAB_REPO_DIR", tmp_path / "lab_repo")
+    monkeypatch.setattr(lab, "LAB_REPORTS_DIR", tmp_path / "lab_reports")
+    monkeypatch.setattr(lab_sandbox, "sandbox_ready", lambda t=None: (True, "bwrap=/usr/bin/bwrap, venv=test"))
+
+    lab_page = Path(__file__).resolve().parent.parent / "app_pages" / "lab.py"
+    at = AppTest.from_file(str(lab_page), default_timeout=60).run()
+    assert not at.exception
+    assert len(at.error) == 0, f"Refused run must not render st.error, got: {[e.value for e in at.error]}"
+    caps = [c.value for c in at.caption]
+    assert any("⛔ Refused: not applicable" in c for c in caps)
+    override_cmd = "python -m ml_researcher.lab run --target nanogpt_shakespeare --arxiv-id 2302.05442 --force"
+    assert any(override_cmd in c for c in caps)
+
+
+# ------------------------------------------------------------------ Lab transient network retries
+
+def test_network_retry_recovers_after_transport_error(tmp_path, monkeypatch, caplog):
+    import google.auth.exceptions as google_auth_exc
+
+    conn = lab.connect(tmp_path / "lab_retry1.sqlite")
+    run = lab.create_run(conn, {"max_papers": 1, "steps": 20}, target_id="nanogpt_shakespeare")
+    budget = lab.LabBudget(conn, run["id"], max_llm_calls=5)
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(lab.time, "sleep", lambda s: sleeps.append(s))
+
+    class _FakeRunnable:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke(self, msgs):
+            self.calls += 1
+            if self.calls == 1:
+                raise google_auth_exc.TransportError("Network is unreachable")
+            return SimpleNamespace(content="ok-response-secret")
+
+    fake = _FakeRunnable()
+    with caplog.at_level("WARNING", logger="ml_researcher.lab"):
+        res = lab._llm_invoke(budget, fake, ["secret-prompt-text"])
+
+    assert res.content == "ok-response-secret"
+    assert fake.calls == 2
+    assert budget.llm_calls == 2  # 1 initial + 1 retry
+    assert sum(sleeps) == pytest.approx(30.0)
+    assert all(s <= 2.0 for s in sleeps)
+    steps = lab.get_run(conn, run["id"])["steps"]
+    assert len(steps) == 1
+    assert "retrying in 30s" in steps[0]["step"]
+    assert "TransportError" in steps[0]["step"]
+    assert steps[0]["status"] == "error"
+    # Warning log must never include prompt or response text
+    joined_logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "TransportError" in joined_logs
+    assert "secret-prompt-text" not in joined_logs
+    assert "ok-response-secret" not in joined_logs
+
+
+def test_network_retry_gives_up_after_two_retries(tmp_path, monkeypatch):
+    import httpx
+
+    conn = lab.connect(tmp_path / "lab_retry2.sqlite")
+    run = lab.create_run(conn, {"max_papers": 1, "steps": 20}, target_id="nanogpt_shakespeare")
+    budget = lab.LabBudget(conn, run["id"], max_llm_calls=10)
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(lab.time, "sleep", lambda s: sleeps.append(s))
+
+    class _AlwaysTimeout:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke(self, msgs):
+            self.calls += 1
+            raise httpx.ReadTimeout("timed out")
+
+    fake = _AlwaysTimeout()
+    with pytest.raises(httpx.ReadTimeout):
+        lab._llm_invoke(budget, fake, ["hi"])
+
+    assert fake.calls == 3  # 1 initial + 2 retries
+    assert budget.llm_calls == 3
+    assert sum(sleeps) == pytest.approx(120.0)  # 30s + 90s
+    steps = lab.get_run(conn, run["id"])["steps"]
+    assert len(steps) == 2
+    assert "30s" in steps[0]["step"] and "90s" in steps[1]["step"]
+
+
+def test_network_retry_does_not_retry_non_transient(tmp_path, monkeypatch):
+    import google.auth.exceptions as google_auth_exc
+    import httpx
+
+    conn = lab.connect(tmp_path / "lab_retry3.sqlite")
+    run = lab.create_run(conn, {"max_papers": 1, "steps": 20}, target_id="nanogpt_shakespeare")
+    monkeypatch.setattr(lab.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("should not sleep")))
+
+    req = httpx.Request("POST", "https://example.invalid/v1")
+    resp_400 = httpx.Response(400, request=req)
+    non_transient = [
+        google_auth_exc.RefreshError("token expired"),
+        httpx.HTTPStatusError("bad request", request=req, response=resp_400),
+        ValueError("bad schema"),
+    ]
+    for err in non_transient:
+        budget = lab.LabBudget(conn, run["id"], max_llm_calls=5)
+        calls = 0
+
+        def _fail(e=err):
+            nonlocal calls
+            calls += 1
+            raise e
+
+        with pytest.raises(type(err)):
+            lab._network_retry(budget, "invoke", _fail)
+        assert calls == 1
+
+
+def test_network_retry_stops_on_cancel_during_wait(tmp_path, monkeypatch):
+    import google.auth.exceptions as google_auth_exc
+
+    conn = lab.connect(tmp_path / "lab_retry_cancel.sqlite")
+    run = lab.create_run(conn, {"max_papers": 1, "steps": 20}, target_id="nanogpt_shakespeare")
+    conn.execute("UPDATE lab_runs SET status='running' WHERE id=?", (run["id"],))
+    conn.commit()
+    budget = lab.LabBudget(conn, run["id"], max_llm_calls=5)
+
+    sleep_ticks = 0
+
+    def _sleep_and_cancel(s):
+        nonlocal sleep_ticks
+        sleep_ticks += 1
+        if sleep_ticks == 2:
+            lab.request_cancel(conn, run["id"])
+
+    monkeypatch.setattr(lab.time, "sleep", _sleep_and_cancel)
+    calls = 0
+
+    def _fail():
+        nonlocal calls
+        calls += 1
+        raise google_auth_exc.TransportError("Network is unreachable")
+
+    with pytest.raises(lab.LabCancelled):
+        lab._network_retry(budget, "invoke", _fail)
+    assert calls == 1
+    assert sleep_ticks == 2
+
+
+def test_network_retry_stream_discards_partial_chunks(tmp_path, monkeypatch):
+    import httpx
+
+    conn = lab.connect(tmp_path / "lab_retry_stream.sqlite")
+    run = lab.create_run(conn, {"max_papers": 1, "steps": 20}, target_id="nanogpt_shakespeare")
+    budget = lab.LabBudget(conn, run["id"], max_llm_calls=5)
+    monkeypatch.setattr(lab.time, "sleep", lambda s: None)
+
+    class _FlakyStream:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, msgs):
+            self.calls += 1
+            if self.calls == 1:
+                yield SimpleNamespace(content="PARTIAL_GARBAGE_")
+                raise httpx.ConnectError("connection dropped")
+            yield SimpleNamespace(content="clean ")
+            yield SimpleNamespace(content="model.py")
+
+    fake = _FlakyStream()
+    text = lab._llm_stream_text(budget, fake, ["write model"])
+    assert text == "clean model.py"
+    assert "PARTIAL_GARBAGE" not in text
+    assert fake.calls == 2
+    assert budget.llm_calls == 2
+
+
+def test_network_retry_detects_wrapped_cause_and_oserror(tmp_path, monkeypatch):
+    import errno as _errno
+
+    import google.auth.exceptions as google_auth_exc
+
+    conn = lab.connect(tmp_path / "lab_retry_wrap.sqlite")
+    run = lab.create_run(conn, {"max_papers": 1, "steps": 20}, target_id="nanogpt_shakespeare")
+    monkeypatch.setattr(lab.time, "sleep", lambda s: None)
+
+    # Wrapped TransportError via __cause__ is retried
+    budget = lab.LabBudget(conn, run["id"], max_llm_calls=5)
+    attempts = 0
+
+    def _wrapped_transport():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            try:
+                raise google_auth_exc.TransportError("Network is unreachable")
+            except Exception as inner:
+                raise RuntimeError("SDK wrapper") from inner
+        return "recovered"
+
+    assert lab._network_retry(budget, "invoke", _wrapped_transport) == "recovered"
+    assert attempts == 2
+
+    # OSError with ENETUNREACH is retried
+    attempts2 = 0
+
+    def _os_net_err():
+        nonlocal attempts2
+        attempts2 += 1
+        if attempts2 == 1:
+            raise OSError(_errno.ENETUNREACH, "Network is unreachable")
+        return "ok-os"
+
+    assert lab._network_retry(budget, "invoke", _os_net_err) == "ok-os"
+    assert attempts2 == 2
+
+    # Wrapped RefreshError via __cause__ is NOT retried
+    attempts3 = 0
+
+    def _wrapped_refresh():
+        nonlocal attempts3
+        attempts3 += 1
+        try:
+            raise google_auth_exc.RefreshError("expired")
+        except Exception as inner:
+            raise RuntimeError("SDK wrapper") from inner
+
+    with pytest.raises(RuntimeError):
+        lab._network_retry(budget, "invoke", _wrapped_refresh)
+    assert attempts3 == 1

@@ -1,6 +1,7 @@
 """Nightly Architecture Lab page (registered in ui.py): pick a target (Shakespeare nanoGPT, Tiny ViT CIFAR-10),
 launch sandboxed CPU A/B paper experiments, inspect live runs, compare learning curves & diffs, and download reports."""
 import json
+import re
 import time
 import tomllib
 from datetime import datetime
@@ -20,6 +21,7 @@ STATUS_BADGE = {
     "queued": "⏳ Queued",
     "running": "🟡 Running",
     "completed": "✅ Completed",
+    "refused": "⛔ Refused: not applicable",
     "failed": "❌ Failed",
     "cancelled": "⏹ Cancelled",
 }
@@ -494,7 +496,20 @@ def lab_live_panel(active_target_id: str):
                             lab.delete_run(lab_conn, run["id"])
                             st.rerun()
 
-                if run["error"]:
+                if run["status"] == "refused":
+                    if run["error"]:
+                        st.caption(run["error"])
+                    refused_aid = str(cfg.get("arxiv_id") or "").strip()
+                    if not refused_aid and run["error"] and (
+                        m_aid := re.search(r"arXiv:([A-Za-z0-9._/-]+)", run["error"])
+                    ):
+                        refused_aid = m_aid.group(1).rstrip(".,;:")
+                    aid_arg = refused_aid or "<arxiv_id>"
+                    st.caption(
+                        f"Override: `python -m ml_researcher.lab run --target {run['target_id']} "
+                        f"--arxiv-id {aid_arg} --force`"
+                    )
+                elif run["error"]:
                     st.error(run["error"])
 
                 if run["report_path"]:
@@ -507,7 +522,7 @@ def lab_live_panel(active_target_id: str):
                 if steps_list := run.get("steps"):
                     with st.expander(f"Steps ({len(steps_list)})", expanded=run["status"] == "running"):
                         for s in steps_list:
-                            mark = "✓" if s.get("status") == "ok" else "✗"
+                            mark = {"ok": "✓", "refused": "⛔"}.get(s.get("status"), "✗")
                             det = f" — `{s['detail']}`" if s.get("detail") else ""
                             st.write(f"{mark} {s.get('step', '')}{det}")
 
