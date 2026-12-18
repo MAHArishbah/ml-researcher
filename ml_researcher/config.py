@@ -99,6 +99,9 @@ YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "")
 
 DATA_DIR = Path(os.path.expanduser("~/.ml_researcher"))
 
+# named when the assistant is asked who made Residual
+RESIDUAL_DEVELOPER = os.getenv("RESIDUAL_DEVELOPER", "Rishabh").strip() or "Rishabh"
+
 # Local push-to-talk voice input (faster-whisper on CPU; opt-in, zero cloud STT, no implicit downloads)
 STT_ENABLED = os.getenv("STT_ENABLED", "false").lower() == "true"
 STT_MODEL = os.getenv("STT_MODEL", "base.en").strip() or "base.en"

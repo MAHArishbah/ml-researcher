@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
 from . import attachments, cache, memory, urlreader, websearch
-from .config import MAIN_MODEL, MATH_CHECK, MATH_CHECK_MAX, SUMMARY_TRIGGER_TOKENS
+from .config import MAIN_MODEL, MATH_CHECK, MATH_CHECK_MAX, RESIDUAL_DEVELOPER, SUMMARY_TRIGGER_TOKENS
 from .guards import action_key, call_key, digest, filter_urls, find_urls, is_empty, outcome, source_urls, suspicious
 from .llm import FAST_LLM, MAIN_LLM, RESEARCH_LLM, LazyChatModel, provider_of, structured, text_of
 from .prompts import prompt
@@ -852,6 +852,18 @@ def _only_known_links(text: str, allowed: list, node: str) -> str:
 
 
 ANSWER_PROMPT = prompt("ANSWER")
+_ABOUT: str | None = None
+
+
+def about_residual() -> str:
+    """Who the assistant is and what Residual offers, with the agent list read from agents.AGENTS so it never
+    drifts from the Agents page. Built on first use: agents imports this module, so it can't be imported above."""
+    global _ABOUT
+    if _ABOUT is None:
+        from .agents import AGENTS
+        lines = "\n".join(f"  - {a.icon} {a.name}: {a.description}" for a in AGENTS.values())
+        _ABOUT = prompt("ABOUT", developer=RESIDUAL_DEVELOPER, agents=lines)
+    return _ABOUT
 
 
 SUMMARY_PROMPT = prompt("SUMMARY")
@@ -887,9 +899,9 @@ def answer(state: ResearchState) -> dict:
     (kept in the state and only extended when more turns age out), while the latest brief and the last
     KEEP_TURNS turns stay word for word. The part up to the latest brief is cached for the next follow-ups."""
     messages, brief = state["messages"], state.get("brief")
-    system, update = ANSWER_PROMPT, {}
+    system, update = f"{ANSWER_PROMPT}\n\n{about_residual()}", {}
     if state.get("memory_context"):                  # only on /memory turns
-        system = f"{ANSWER_PROMPT}\n\n{state['memory_context']}"
+        system = f"{system}\n\n{state['memory_context']}"
     start = _keep_from(messages, brief)
     if start > 0 and _tokens(messages) > SUMMARY_TRIGGER_TOKENS:
         summary, upto = state.get("history_summary"), state.get("summary_upto", 0)
