@@ -30,7 +30,7 @@ After the first pass, a **reviewer** looks for gaps. For example, a video might 
 
 **What each turn sees.** Every turn adds your message and the reply to the saved conversation, but only answer turns read it back:
 - **Research turns** don't send the history to the model. The router reads the last 4 messages to pick the route and write a one-sentence topic (so "now check my code for this" works); the planner, researchers, reviewer and brief writer see only that topic, your latest message and this turn's findings. A second research turn therefore doesn't see the first brief, and may repeat it.
-- **Answer turns** read the whole conversation, every brief included. Past `SUMMARY_TRIGGER_TOKENS` (30k), everything except the latest brief and the last 3 turns is replaced by a running summary. The summary is internal: it is never shown, and it is logged as `history_summary`.
+- **Answer turns** read the whole conversation, every brief included. Past `SUMMARY_TRIGGER_TOKENS` (30k), everything except the latest brief and the last 3 turns is replaced by a running summary. The summary is internal: it is never shown, and it is logged as `history_summary`. If the summary call fails, the turn still answers: it uses the previous summary plus shortened excerpts of the older messages (`history_summary_failed`), saves neither, and the next turn tries the summary again.
 
 **When Google is slow or busy:**
 - **The router fails soft.** If the routing call gets no answer, the route is decided in code: `/web`, `/read` or a mention of your notes or code → research; an earlier brief in the conversation → answer; otherwise → research. This is logged as `router_fallback`, and the UI says so.

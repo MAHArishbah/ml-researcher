@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
 from . import attachments, cache, memory, urlreader, websearch
-from .budget import fit_parts
+from .budget import fit_parts, fit_sections
 from .config import MAIN_MODEL, MATH_CHECK, MATH_CHECK_MAX, RESIDUAL_DEVELOPER, SUMMARY_TRIGGER_TOKENS
 from .guards import action_key, call_key, digest, filter_urls, find_urls, is_empty, outcome, source_urls, suspicious
 from .llm import FAST_LLM, MAIN_LLM, RESEARCH_LLM, LazyChatModel, provider_of, structured, text_of
@@ -79,6 +79,8 @@ RESEARCH_CACHE_TTL = 600         # s: findings cache, deleted after the synthesi
 CHAT_CACHE_TTL = 3600            # s: conversation-up-to-the-brief cache for follow-up answers
 ROUTER_HISTORY = 4               # messages the router sees (about the last 2 turns)
 KEEP_TURNS = 3                   # answer: the last completed turns kept word for word (plus the latest brief)
+SUMMARY_FALLBACK_CHARS = 16000   # older turns sent as trimmed excerpts when their summary call fails
+SUMMARY_FALLBACK_MESSAGES = 30   # ... of at most this many messages, so each one's share stays readable
 ARTICLE_TOKENS = 5000            # /read: most article text a turn may carry (the user's budget)
 ARTICLE_CHARS = ARTICLE_TOKENS * 4   # ~4 characters per token; shorter articles go in verbatim
 ARTICLE_PART_CHARS = 15000       # longer ones: claims extracted per part of this size, then merged
@@ -902,12 +904,26 @@ def _keep_from(messages: list, brief: str | None) -> int:
     return start
 
 
+def _spoken(m) -> str:
+    return f"{'USER' if isinstance(m, HumanMessage) else 'ASSISTANT'}: {text_of(m)}"
+
+
 def _summarise(previous: str | None, messages: list) -> str:
-    convo = "\n\n".join(f"{'USER' if isinstance(m, HumanMessage) else 'ASSISTANT'}: {text_of(m)}" for m in messages)
+    convo = "\n\n".join(_spoken(m) for m in messages)
     head = f"PREVIOUS SUMMARY:\n{previous}\n\nNEW MESSAGES:\n" if previous else ""
     # runs inside the answer node, whose tokens the UI streams as the reply: "nostream" keeps it out of the stream
     return text_of(LONG_LLM.invoke([SystemMessage(SUMMARY_PROMPT), HumanMessage(head + convo)],
                                    config={"tags": ["nostream"]}))
+
+
+def _summary_fallback(previous: str | None, messages: list) -> str:
+    """Stand-in for a summary that failed, without a model call: the previous summary and the aged-out messages,
+    each cut to a fair share of SUMMARY_FALLBACK_CHARS. Raw text, unlike a summary, so the prompt marks it as data."""
+    left_out = len(messages) - SUMMARY_FALLBACK_MESSAGES
+    parts = [f"PREVIOUS SUMMARY:\n{previous}" if previous else "",
+             f"({left_out} older messages left out)" if left_out > 0 else "",
+             *(_spoken(m) for m in messages[-SUMMARY_FALLBACK_MESSAGES:])]
+    return prompt("SUMMARY_FALLBACK", excerpts=fit_sections(parts, SUMMARY_FALLBACK_CHARS))
 
 
 def answer(state: ResearchState) -> dict:
@@ -923,11 +939,18 @@ def answer(state: ResearchState) -> dict:
     if start > 0 and _tokens(messages) > SUMMARY_TRIGGER_TOKENS:
         summary, upto = state.get("history_summary"), state.get("summary_upto", 0)
         if upto < start:                                     # more turns aged out since the last summary
-            summary = _summarise(summary, messages[upto:start])
-            update = {"history_summary": summary, "summary_upto": start}
-            log.info("history summarised", extra={"json_fields": {
-                "event": "history_summary", "messages_summarised": start, "tokens_before": _tokens(messages),
-                "tokens_after": _tokens(messages[start:]) + len(summary) // 4}})
+            try:
+                summary = _summarise(summary, messages[upto:start])
+                update = {"history_summary": summary, "summary_upto": start}
+                log.info("history summarised", extra={"json_fields": {
+                    "event": "history_summary", "messages_summarised": start, "tokens_before": _tokens(messages),
+                    "tokens_after": _tokens(messages[start:]) + len(summary) // 4}})
+            except Exception as e:      # not saved to the state, so the next turn tries the real summary again
+                log.warning("history summary failed: %s", e, extra={"json_fields": {
+                    "event": "history_summary_failed", "messages": start - upto,
+                    "error": f"{type(e).__name__}: {str(e)[:200]}"}})
+                _notice("Summarising the older turns failed; continuing with excerpts")
+                summary = _summary_fallback(summary, messages[upto:start])
         system = f"{system}\n\nSUMMARY OF THE EARLIER CONVERSATION:\n{summary}"
         messages = messages[start:]
     cut = max((i for i, m in enumerate(messages) if brief and isinstance(m, AIMessage) and text_of(m) == brief),
