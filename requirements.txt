@@ -1,6 +1,7 @@
 # Agent + LLMs
 langgraph==1.2.18
 langgraph-checkpoint-sqlite==3.1.2
+langchain==1.4.7                    # init_chat_model; 1.6+ needs a newer langgraph
 langchain-core==1.7.1
 langchain-google-genai==4.4.2
 langchain-anthropic==1.7.7         # optional: Claude models (MAIN_MODEL=anthropic:...)
