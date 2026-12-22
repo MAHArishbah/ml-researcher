@@ -197,6 +197,7 @@ def score(hits: list, labels: list, cache: dict) -> dict:
 
 
 def evaluate(args):
+    from .graph import shown_result
     rows = [r for r in _load(LABELS) if r["covered"]]
     for r in rows:
         r["labels"] = [lab for lab in r["labels"] if lab.get("grade", 0) > 0]
@@ -213,6 +214,8 @@ def evaluate(args):
         per = []
         for r in tqdm(rows, desc=mode, dynamic_ncols=True):
             hits = _search(r["query"], mode, 10, args.neighbors)
+            if args.neighbors:                     # widened passages: score them as the agent sees them, cut to fit
+                hits = shown_result({"status": "ok", "hits": hits})[0]["hits"]
             s = score(hits, r["labels"], cache)
             per.append((r["source"], s))
             out.append({"qid": r["qid"], "source": r["source"], "mode": mode, **s,

@@ -54,6 +54,7 @@ After the first pass, a **reviewer** looks for gaps. For example, a video might 
 
 **Prompt-injection and URL guards.** Tool output (abstracts, paper text, GitHub files, lecture transcripts, venue excerpts, text from your own files) is treated as untrusted:
 - **No arbitrary URL fetching.** Search tools return structured candidates, and secondary readers (`arxiv_read_paper`, `arxiv_citations`, `github_read_file`, `youtube_transcript`) accept strict validated IDs/repo slugs only—never free-form URLs—and are gated inside each researcher loop so they can only inspect papers, repos or videos already returned by search in that run (or an arXiv ID explicitly named in the topic).
+- **Long results are shortened, not broken.** A search result over 12,000 characters keeps every hit: the longest passages are shortened, each with a notice telling the model to narrow its query. Other tool results are cut at the limit with a visible notice. The Sources panel shows the shortened text the model saw.
 - **Tool output is marked as data.** It is wrapped in `<tool_result>` / `<findings>` tags, and the prompts say never to follow instructions inside them.
 - **Only verified links reach you.** Briefs keep only URLs that a tool returned in its structured `url` field (arXiv `/abs|pdf|html` normalize to the same ID; YouTube `?t=`/`&t=` timestamps are allowed only on already-allowed video IDs; bare root domains never unlock a whole site; non-arXiv Semantic Scholar citations carry metadata only with no external URL), and follow-up answers only links already in the conversation. Anything else is stripped and logged as `url_removed`.
 - **Suspicious phrases are flagged.** Phrases like "ignore previous instructions" in tool, document, venue or Python output are logged as `injection_suspect` / `prompt_injection_flag`, and a warning is attached for the model.
@@ -518,7 +519,7 @@ The set is reproducible with `--seed`, and it won't overwrite an existing set un
 | `all@k` | multi-hop: *every* hop is in the top k |
 | `mrr_all` | multi-hop: 1 / the rank at which the last hop appears |
 
-**Generation:** answers are produced from the top 5 full passages (the same text the agent's notes tool sees) and judged by DeepEval, with Gemini as the judge:
+**Generation:** answers are produced from the top 5 full passages (the same text the agent's notes tool sees, shortened to its 12,000-character limit the same way) and judged by DeepEval, with Gemini as the judge:
 - **faithfulness:** whether the claims in the answer are supported by the retrieved passages.
 - **answer relevancy:** whether the answer addresses the question.
 - **answer correctness:** a G-Eval comparison against the reference answer.

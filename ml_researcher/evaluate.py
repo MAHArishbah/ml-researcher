@@ -359,8 +359,9 @@ NEIGHBORS = {"n": config.NEIGHBOR_HITS}   # --neighbors: the best n hits come wi
 
 
 def _answer(item: dict, top_k: int) -> dict:
-    from .graph import _busy_retry
+    from .graph import _busy_retry, shown_result
     hits = store_chroma.search(item["question"], top_k=top_k, neighbors=NEIGHBORS["n"])
+    hits = shown_result({"status": "ok", "hits": hits})[0]["hits"]      # long passages are shortened to fit
     contexts = [h["text"] for h in hits]                  # exactly what the agent's notes tool sees
     notes = "\n\n".join(f"[{n}] ({h['name']})\n{h['text']}" for n, h in enumerate(hits, 1))
     reply = _busy_retry("eval_answer", lambda: _answerer().invoke(

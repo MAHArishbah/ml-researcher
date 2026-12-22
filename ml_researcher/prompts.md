@@ -68,6 +68,14 @@ Report 3-5 videos: title, channel, URL, and what each explains. For the top tech
 === RESEARCHER_REPORT_CODE ===
 Report the most relevant code: file path, symbol and line, and 1-2 lines on what it does and how it relates to the topic. Quote at most a few lines, only from the results. Describe only what the returned code itself shows: docstrings, READMEs, comments and argument help say what code is meant to do, not how it does it. If a function the topic depends on is mentioned but its body is not in the results, search for it by name (e.g. "evaluate build"); if it still doesn't come back, list it as "not retrieved" instead of explaining it. If the query names a project and nothing from it came back, say so. If nothing relevant is found, say so.
 
+=== TOOL_HIT_CUT ===
+> graph.shown_result: added to each hit whose text was shortened to fit the size limit.
+Text shortened to fit. Search with a narrower query to read the rest.
+
+=== TOOL_RESULT_CUT ===
+> graph.shown_result: ends any other tool result that was cut at the size limit.
+[… result cut at the size limit, the rest is missing: ask for something narrower to see it]
+
 === RESEARCHER_ATTEMPTS ===
 > graph._attempt_history: appended to a researcher's prompt after each tool call. {count}, {limit}, {calls}.
 Calls already made in this run ({count}/{limit}); don't repeat them, a new call must differ in substance:
