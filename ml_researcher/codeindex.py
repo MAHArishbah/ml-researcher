@@ -240,5 +240,9 @@ def upsert_file(p: Path, mtime: float) -> int:
     return CODE.upsert_file(p, mtime)
 
 
+def mark_ingested() -> None:
+    CODE.mark_ingested()
+
+
 def search(query: str, top_k: int = 5, file_type: str = "") -> list:
     return CODE.search(query, top_k, file_type)

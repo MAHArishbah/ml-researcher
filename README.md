@@ -703,7 +703,7 @@ Run: `evals/runs/20261206-163801-realistic/`.
 
 - **Section-aware chunking:** heading breadcrumbs in every chunk's embedding, equations and code blocks kept whole, `ingest --force` (see [Index your notes](#1-index-your-notes)). Only files indexed or re-indexed from now on get it.
 - **Batched embeddings** (`EMBED_BATCH`) with automatic fallback to one chunk per request: `gemini-embedding-2` returns a single vector for a list of texts, so it runs unbatched.
-- **Keyword index** cached per process and rebuilt only on a chunk-count change or this process's own writes (see [Performance](#performance)); BM25-only hits are fetched from Chroma instead of keeping every chunk's text in memory.
+- **Keyword index** cached per process and rebuilt only on a chunk-count change, this process's own writes, or (since December 2026) a finished ingest run (see [Performance](#performance)); BM25-only hits are fetched from Chroma instead of keeping every chunk's text in memory.
 - **Wider passages on by default** (`NEIGHBOR_HITS=2`).
 - **Lazy start-up:** models, the sandbox and the Google client are created on first use.
 - **Safer files:** caches, the memory profile and document summaries are written atomically (temp file + rename) and an unreadable JSON file is treated as empty instead of crashing start-up; memory reads and deletes share its lock.
@@ -747,7 +747,7 @@ The researchers run in parallel (four at the time of measuring; the code and web
 
 Files are processed smallest first, so the files left at the end take longest. Daily incremental runs only touch changed files and usually finish in about a minute.
 
-**Keyword index (BM25):** built in memory from every stored chunk, about 13 s for the 44k-chunk notes index, then reused. A process rebuilds it only when the chunk count changes or it wrote to that index itself; writes to other collections in the same Chroma database (long-term memory updates on every turn) don't trigger a rebuild. An edit made by another process that leaves the count unchanged (a re-indexed file with the same number of chunks) is picked up when the app restarts.
+**Keyword index (BM25):** built in memory from every stored chunk, about 13 s for the 44k-chunk notes index, then reused. A process rebuilds it only when the chunk count changes, it wrote to that index itself, or an ingest run (`ingest`, also one stopped with Ctrl-C) has ended since; writes to other collections in the same Chroma database (long-term memory updates on every turn) don't trigger a rebuild. Each run updates a small marker file per collection (`<collection>.ingested.json` in `CHROMA_DIR`) once, at its end, so a running app picks up edits that leave the chunk count unchanged without rebuilding for every file. The first search after a run is therefore about 13 s slower. A run that is killed outright leaves no mark; the next run does.
 
 ## Linting
 

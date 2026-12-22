@@ -8,6 +8,7 @@ Each index has its own BM25 keyword index, so code and notes never compete for t
 import contextlib
 import hashlib
 import threading
+import time
 from pathlib import Path
 
 import chromadb
@@ -22,6 +23,8 @@ from .config import (
     HYBRID,
     RERANK,
     RERANK_CANDIDATES,
+    read_json,
+    write_json,
 )
 from .context import doc_summary, embed_text
 from .embeddings import embed, embed_batch
@@ -113,13 +116,22 @@ class ChromaIndex:
             self._kw = None
         return len(pieces)
 
+    def _marker(self) -> Path:
+        return CHROMA_DIR / f"{self.name}.ingested.json"
+
+    def mark_ingested(self) -> None:
+        """Tell other processes that an ingest run changed this collection: their next search rebuilds BM25.
+        Call it once per run, not per file: a rebuild takes ~13 s, so a long ingest would slow every search."""
+        write_json(self._marker(), {"finished_ns": time.time_ns()})
+
     def keyword_index(self):
-        """BM25 over all stored chunks + {id: ext}; rebuilt when the chunk count changes or this process wrote to
-        the collection. Not keyed on the database file: long-term memory writes to the same Chroma database on
-        every turn, which would force a ~13 s rebuild of the 44k-chunk index on the next search."""
+        """BM25 over all stored chunks + {id: ext}; rebuilt when the chunk count changes, this process wrote to the
+        collection, or an ingest run finished anywhere (an edited file can keep the same count). Not keyed on the
+        database file: long-term memory writes to the same Chroma database on every turn, which would force a
+        ~13 s rebuild of the 44k-chunk index on the next search."""
         col = self.collection()
         with self._kw_lock:
-            stamp = (col.count(), self._gen)
+            stamp = (read_json(self._marker()).get("finished_ns"), col.count(), self._gen)   # before reading the chunks
             if self._kw is None or self._kw[0] != stamp:
                 data = self.get_all(["documents", "metadatas"])
                 exts = {i: m.get("ext", "") for i, m in zip(data["ids"], data["metadatas"], strict=True)}
@@ -279,6 +291,10 @@ def delete_paths(paths) -> None:
 
 def upsert_file(p: Path, mtime: float) -> int:
     return NOTES.upsert_file(p, mtime)
+
+
+def mark_ingested() -> None:
+    NOTES.mark_ingested()
 
 
 def _keyword_index():
