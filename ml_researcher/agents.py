@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from . import attachments, guards, study, tools, urlreader, websearch
 from . import graph as g
+from .budget import fit_sections as _fit_sections
 from .llm import MAIN_LLM, structured, text_of
 from .prompts import prompt
 
@@ -108,41 +109,12 @@ def _scrub(text: str, allowed_urls: list[str]) -> str:
     return cleaned
 
 
-_TRUNC_NOTE = "\n[… truncated to fit the model's input budget]"
 _KW_STOP = frozenset((  # noqa: SIM905 - a word list reads better
     "a an the of for with via and on in to from towards toward using is are by at as its we our into through "
     "beyond what how why do does can be language python survey review overview tutorial novel improved approach"
 ).split())
 _SURVEY_WORDS = frozenset({"survey", "review", "overview", "tutorial"})
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9\-]*|\d+")
-
-
-def _fit_sections(sections: list[str], budget: int) -> str:
-    """Join sections within `budget` chars giving each a fair share (share a short section doesn't use flows to
-    the longer ones), so a long first section can never push later papers, notes or code out entirely."""
-    parts = [s for s in sections if s]
-    if not parts:
-        return ""
-    avail = max(0, budget - 2 * (len(parts) - 1))
-    lens = [len(p) for p in parts]
-    if sum(lens) <= avail:
-        return "\n\n".join(parts)
-    alloc, remaining, left = [0] * len(parts), list(range(len(parts))), avail
-    while remaining:
-        share = left // len(remaining)
-        fits = [i for i in remaining if lens[i] <= share]
-        if not fits:
-            for i in remaining:
-                alloc[i] = share
-            break
-        for i in fits:
-            alloc[i] = lens[i]
-            left -= lens[i]
-        remaining = [i for i in remaining if i not in fits]
-    out = []
-    for part, cap in zip(parts, alloc, strict=True):
-        out.append(part if len(part) <= cap else part[:max(0, cap - len(_TRUNC_NOTE))].rstrip() + _TRUNC_NOTE)
-    return "\n\n".join(out)
 
 
 def _keywords(text: str, n: int = 4) -> str:

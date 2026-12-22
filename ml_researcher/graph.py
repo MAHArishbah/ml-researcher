@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
 from . import attachments, cache, memory, urlreader, websearch
+from .budget import fit_parts
 from .config import MAIN_MODEL, MATH_CHECK, MATH_CHECK_MAX, RESIDUAL_DEVELOPER, SUMMARY_TRIGGER_TOKENS
 from .guards import action_key, call_key, digest, filter_urls, find_urls, is_empty, outcome, source_urls, suspicious
 from .llm import FAST_LLM, MAIN_LLM, RESEARCH_LLM, LazyChatModel, provider_of, structured, text_of
@@ -731,6 +732,22 @@ def _findings(state: ResearchState) -> str:
     return "\n\n".join(p for p in (_first_pass(state), _followups_text(state)) if p)
 
 
+def _python_context(state: ResearchState) -> str:
+    """The findings for a Python check, within MAX_PYTHON_CONTEXT: topic, follow-ups (newest first), then each
+    report. A check usually tests what the last follow-up found, and _findings puts that at the end, where a plain
+    cut loses it first. Only the texts are cut, never the <findings> tags that mark them as data."""
+    blocks = [(f"FOLLOW-UP [{e['source']}] {e['query']}", e["text"]) for e in reversed(state.get("followups") or [])]
+    blocks += [(label, state.get(key)) for label, key in
+               (("PAPERS", "arxiv_findings"), ("MY NOTES", "local_findings"), ("MY CODE", "code_findings"),
+                ("GITHUB REPOS", "github_findings"), ("VIDEOS", "youtube_findings"),
+                ("SHARED ARTICLE", "page_findings"), ("NEW ON THE WEB (arXiv-verified)", "web_findings"))]
+    blocks = [(label, text) for label, text in blocks if text]
+    wrap = lambda texts: "\n\n".join([f"TOPIC: {state['topic']}", *(
+        f"{label}:\n<findings>\n{text}\n</findings>" for (label, _), text in zip(blocks, texts, strict=True))])
+    room = MAX_PYTHON_CONTEXT - len(wrap([""] * len(blocks)))
+    return wrap(fit_parts([text for _, text in blocks], room))
+
+
 # reviewer + synthesizer share this system prompt and the first-pass findings (one explicit cache per turn);
 # their own instructions and the follow-ups go after the cached prefix
 BRIEF_SYSTEM = prompt("BRIEF_SYSTEM")
@@ -778,7 +795,7 @@ def reviewer(state: ResearchState) -> dict:
 def after_review(state: ResearchState):
     if not state.get("pending"):
         return "synthesizer"
-    context = _findings(state)
+    context = _python_context(state)                 # only Python checks read it; searches use topic + query
     return [Send("followup", {**f, "topic": state["topic"], "context": context}) for f in state["pending"]]
 
 

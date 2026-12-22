@@ -50,7 +50,7 @@ After the first pass, a **reviewer** looks for gaps. For example, a video might 
   - each (source, query) is hashed with word order ignored, so a reworded repeat is blocked;
   - a round that brings no new raw results ends the cycle.
 
-**Python checks run in the model provider's hosted sandbox** (Gemini or Claude code execution, see `sandbox.py`): no network, none of your files. Code a model writes is never run on your machine; only the task and the findings text are sent. Expect up to about 60 s per check. With `CODE_SANDBOX=none`, Python checks are switched off.
+**Python checks run in the model provider's hosted sandbox** (Gemini or Claude code execution, see `sandbox.py`): no network, none of your files. Code a model writes is never run on your machine; only the task and the findings text are sent: up to 12,000 characters, shared fairly between the follow-ups (newest first) and every report, so a long report can't push out the follow-up a check is about. Expect up to about 60 s per check. With `CODE_SANDBOX=none`, Python checks are switched off.
 
 **Prompt-injection and URL guards.** Tool output (abstracts, paper text, GitHub files, lecture transcripts, venue excerpts, text from your own files) is treated as untrusted:
 - **No arbitrary URL fetching.** Search tools return structured candidates, and secondary readers (`arxiv_read_paper`, `arxiv_citations`, `github_read_file`, `youtube_transcript`) accept strict validated IDs/repo slugs only—never free-form URLs—and are gated inside each researcher loop so they can only inspect papers, repos or videos already returned by search in that run (or an arXiv ID explicitly named in the topic).
@@ -782,6 +782,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `ml_researcher/graph.py` | the agent graph: router, planner, guarded researchers, reviewer and follow-ups, Python checks, synthesizer, answer |
 | `ml_researcher/agents.py`, `jobs.py` | launchable background agents (9 agents) and SQLite detached job runner |
 | `ml_researcher/lab.py`, `lab_sandbox.py`, `lab_backlog.py`, `lab_targets/` | Nightly Architecture Lab: multi-target manifests (`nanogpt_shakespeare`, `tiny_vit_cifar`), read-only GitHub repo → past-paper backlog discovery, classic-paper backlogs, hard applicability pre-filter, AST + zero-network `bwrap` sandbox with SHA-256 hash verification, multi-seed A/B training, git worktree branching, morning reports |
+| `ml_researcher/budget.py` | fits several texts into one character budget, each with a fair share (Python checks, background agents, history fallback) |
 | `ml_researcher/prompts.md` | **every prompt the agent sends to a model**, in one file: edit here, restart the app |
 | `ml_researcher/prompts.py` | loads `prompts.md`; `prompt("NAME", **values)` fills `{placeholders}` |
 | `ml_researcher/guards.py` | hashes for tool calls, results and follow-ups (repeat and progress detection); link filter; injection check |
