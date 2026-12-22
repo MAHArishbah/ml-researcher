@@ -80,6 +80,7 @@ RESEARCH_CACHE_TTL = 600         # s: findings cache, deleted after the synthesi
 CHAT_CACHE_TTL = 3600            # s: conversation-up-to-the-brief cache for follow-up answers
 ROUTER_HISTORY = 4               # messages the router sees (about the last 2 turns)
 KEEP_TURNS = 3                   # answer: the last completed turns kept word for word (plus the latest brief)
+COVERED_CHARS = 1500             # the whole "already covered" block a new research turn gets (its instructions too)
 SUMMARY_FALLBACK_CHARS = 16000   # older turns sent as trimmed excerpts when their summary call fails
 SUMMARY_FALLBACK_MESSAGES = 30   # ... of at most this many messages, so each one's share stays readable
 ARTICLE_TOKENS = 5000            # /read: most article text a turn may carry (the user's budget)
@@ -391,13 +392,44 @@ def _read_page(url: str) -> dict:
             "page_findings": f"Title: {page['title']}\nURL: {page['url']}\nCoverage: {coverage}\n\n{context}"}
 
 
+_FENCED = re.compile(r"```.*?(?:```|\Z)", re.S)
+_HEADING = re.compile(r"^#{2,6}[ \t]+(.+?)[ \t#]*$", re.M)
+_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>\"'()\[\]]+)")
+
+
+def _already_covered(state: ResearchState) -> str:
+    """The previous brief's headings and links, so a new research turn builds on it instead of repeating it; "" when
+    there is none. Never its text: that would be read as a source. Items are kept whole or left out."""
+    text = _FENCED.sub("", state.get("brief") or "")
+    headings = [f"- {h}" for h in dict.fromkeys(_HEADING.findall(text))]
+    links = {}
+    for label, url, bare in _LINK.findall(text):
+        bare = bare.rstrip(".,;:!?")
+        links.setdefault(url or bare, f"- {label[:100]}: {url}" if url else f"- {bare}")
+
+    def fit(items: list, room: int) -> list:
+        out = []
+        for item in items:
+            if len(item) + 1 <= room:
+                out.append(item)
+                room -= len(item) + 1
+        return out
+    room = COVERED_CHARS - len(prompt("ALREADY_COVERED", headings="", links=""))
+    kept = fit(headings, room // 2)
+    kept_links = fit(list(links.values()), room - sum(len(h) + 1 for h in kept))
+    if not kept and not kept_links:
+        return ""
+    return prompt("ALREADY_COVERED", headings="\n".join(kept) or "(none)", links="\n".join(kept_links) or "(none)")
+
+
 def planner(state: ResearchState) -> dict:
     empty_page = {"page_url": "", "page_findings": "", "ideas": ""}
     page = _read_page(state["read_url"]) if state.get("read_url") else empty_page
     about = "\n" + prompt("PLANNER_ARTICLE", ideas=page["ideas"]) if page["ideas"] else ""
+    covered = f"\n\n{block}" if (block := _already_covered(state)) else ""
     plan = structured(FAST_LLM, SearchPlan).invoke(
         [SystemMessage(prompt("PLANNER")),
-         HumanMessage(f"Topic: {state['topic']}{about}\nUser's request:\n{_request(state)}")])
+         HumanMessage(f"Topic: {state['topic']}{about}\nUser's request:\n{_request(state)}{covered}")])
     return {"search_plan": plan.model_dump(), "page_url": page["page_url"], "page_findings": page["page_findings"],
             # also reset the per-turn loop state
             "result_keys": None, "allowed_urls": None, "tool_calls": None, "followups": None, "pending": [],
@@ -745,6 +777,8 @@ def _first_pass(state: ResearchState) -> str:
     parts = [f"TOPIC: {state['topic']}", f"USER'S REQUEST (answer every part of it):\n{_request(state)}"]
     if state.get("memory_context"):                  # only on /memory turns
         parts.append(state["memory_context"])
+    if covered := _already_covered(state):           # only after an earlier brief in this conversation
+        parts.append(covered)
     parts += [f"{label}:\n<findings>\n{(state.get(key) or '')[:FINDINGS_LIMIT]}\n</findings>" for label, key in
               (("PAPERS", "arxiv_findings"), ("MY NOTES", "local_findings"), ("MY CODE", "code_findings"),
                ("GITHUB REPOS", "github_findings"), ("VIDEOS", "youtube_findings"))]
@@ -888,6 +922,7 @@ def synthesizer(state: ResearchState) -> dict:
     finally:
         cache.drop(key)                              # last use of this turn's findings cache
     allowed = (state.get("allowed_urls") or []) + ([state["page_url"]] if state.get("page_url") else [])
+    allowed += find_urls(state.get("brief") or "")   # the previous brief's links: verified when it was written
     brief = _only_known_links(text_of(reply), allowed, "synthesizer")
     return {"brief": brief, "messages": [AIMessage(content=brief)]}
 

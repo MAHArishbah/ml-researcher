@@ -43,7 +43,8 @@ def _model():
 def findings_of(state: dict) -> str:
     """Everything the brief was written from (the same text the synthesizer saw)."""
     from .graph import _findings
-    return _findings(state)
+    # by now state["brief"] is the brief being audited: its own outline must not count as evidence for it
+    return _findings({**state, "brief": ""})
 
 
 def audit_brief(brief: str, findings: str) -> dict:
