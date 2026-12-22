@@ -79,8 +79,11 @@ def test_eval_runs_in_batch_mode_and_reports_each_type(monkeypatch, tmp_path):
     monkeypatch.setattr(code_eval.ev, "_run_dir", lambda kind: tmp_path)
     monkeypatch.setattr(code_eval.ev, "_save", lambda run, out, summary, params: saved.update(summary))
     monkeypatch.setattr(code_eval.rerank, "rerank", None)
-    code_eval.evaluate(SimpleNamespace(modes="hybrid", limit=None))
-    assert events[0] == "paced" and len(events) == 3
+    monkeypatch.setattr(code_eval.tools, "find_in_my_code",
+                        lambda text: {"status": "ok", "hits": [_hit("outer", f"def {text}():")], "total_matches": 1})
+    code_eval.evaluate(SimpleNamespace(modes="hybrid,live", limit=None))
+    assert events[0] == "paced" and len(events) == 3                       # live search never touches the index
+    assert saved["live"]["defined"]["hit@1"] == 1.0 and "intent" not in saved["live"]
     assert saved["hybrid"]["defined"]["hit@1"] == 1.0 and saved["hybrid"]["intent"]["hit@1"] == 0.0
 
 

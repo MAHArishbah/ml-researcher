@@ -48,6 +48,7 @@ from .tools import (
     arxiv_citations,
     arxiv_read_paper,
     arxiv_search,
+    find_in_my_code,
     github_code_search,
     github_read_file,
     github_search,
@@ -626,7 +627,7 @@ GITHUB = make_researcher([github_search, github_code_search, github_read_file], 
                          prompt("RESEARCHER_REPORT_GITHUB"))
 YOUTUBE = make_researcher([youtube_search, youtube_transcript], "YouTube videos",
                           prompt("RESEARCHER_REPORT_YOUTUBE"))
-CODE = make_researcher(search_my_code, "the user's own code", prompt("RESEARCHER_REPORT_CODE"))
+CODE = make_researcher([search_my_code, find_in_my_code], "the user's own code", prompt("RESEARCHER_REPORT_CODE"))
 SOURCES = {"arxiv": (ARXIV, "arxiv", "arxiv_findings"), "notes": (NOTES, "local", "local_findings"),
            "code": (CODE, "code", "code_findings"),
            "github": (GITHUB, "github", "github_findings"), "youtube": (YOUTUBE, "youtube", "youtube_findings")}

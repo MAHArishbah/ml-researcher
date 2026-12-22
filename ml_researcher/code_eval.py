@@ -1,8 +1,8 @@
-"""Retrieval eval for code search (search_my_code): does it find the right function in your own projects?
+"""Retrieval eval for code search: does it find the right function in your own projects?
 
   python -m ml_researcher.code_eval build                       evals/code_exact.jsonl, from the AST (no model calls)
   python -m ml_researcher.code_eval check                       do the hand-written labels still exist on disk?
-  python -m ml_researcher.code_eval eval [--modes rerank,hybrid]
+  python -m ml_researcher.code_eval eval [--modes rerank,hybrid,live]
 
 Three query types, reported separately:
   defined  "where is X defined"   generated; gold = every definition of X
@@ -12,8 +12,11 @@ Three query types, reported separately:
 A label is "path :: symbol", not a chunk id, so re-indexing or re-chunking doesn't break the set. The queries name
 your private projects, so the query files and each run's per_query.jsonl stay out of git (.gitignore).
 
+Modes: vector, hybrid and rerank score search_my_code (the code index; the app uses rerank). live scores
+find_in_my_code, which looks the name up in the files on disk, so it answers only the two exact query types.
+
 Requests (eval, paced at BATCH_RPS): 1 embedding per query (cached across modes) and 1 Cohere call per query in the
-rerank mode (paced at COHERE_RPM).
+rerank mode (paced at COHERE_RPM). live makes none.
 """
 import argparse
 import ast
@@ -26,7 +29,7 @@ from pathlib import Path
 
 from tqdm import tqdm
 
-from . import codeindex, config, ratelimit, rerank, store_chroma
+from . import codeindex, config, ratelimit, rerank, store_chroma, tools
 from . import evaluate as ev
 from .logging_config import setup_logging
 
@@ -36,7 +39,7 @@ TYPES = ("defined", "called", "intent")
 TOP_K = 10
 MAX_GOLD = {"defined": 3, "called": 10}      # names with more answers than this are too common to be a fair query
 MIN_NAME = 5
-COLUMNS = ("hit@1", "hit@5", "mrr", "recall@5", "recall@10")
+COLUMNS = ("hit@1", "hit@5", "mrr", "recall@5", "recall@10", "recall@30")      # 30 = all that live search returns
 _PART = re.compile(r" \(part \d+\)$")
 
 
@@ -159,11 +162,16 @@ def score(hits: list, row: dict) -> dict:
     first = min(found, default=None)
     out = {"hit@1": float(first == 1), "hit@5": float(bool(first) and first <= 5), "mrr": 1 / first if first else 0.0}
     if row["type"] == "called":                  # the other types need one right answer, call sites need all
-        out |= {f"recall@{k}": sum(r <= k for r in found) / len(ranks) for k in (5, 10)}
+        out |= {f"recall@{k}": sum(r <= k for r in found) / len(ranks) for k in (5, 10, 30)}
     return out
 
 
 def _search(row: dict, mode: str) -> list:
+    if mode == LIVE:
+        out = tools.find_in_my_code(row["name"])
+        if out["status"] != "ok":
+            raise SystemExit(f"find_in_my_code failed: {out['message']}")
+        return out["hits"]
     hybrid, use_rerank, _ = ev.MODES[mode]
     store_chroma.HYBRID, store_chroma.RERANK = hybrid, use_rerank        # search() reads these per call
     try:
@@ -180,14 +188,16 @@ def evaluate(args):
     if unknown := [m for m in modes if m not in MODES]:
         raise SystemExit(f"unknown mode(s) {unknown}; use: {', '.join(MODES)}")
     ratelimit.batch_mode()
-    reranked = sum(ev.MODES[m][1] for m in modes)
-    print(f"{len(rows)} queries | modes {modes} | {len(rows)} query embeddings at {config.BATCH_RPS}/s, "
+    reranked = sum(ev.MODES[m][1] for m in modes if m != LIVE)
+    embedded = len(rows) if modes != [LIVE] else 0
+    print(f"{len(rows)} queries | modes {modes} | {embedded} query embeddings at {config.BATCH_RPS}/s, "
           f"{len(rows) * reranked} Cohere calls at {config.COHERE_RPM}/min")
     rerank.rerank = ev._counting_rerank
     run, out, summary = ev._run_dir("code"), [], {}
     for mode in modes:
         scored, failures, t0 = defaultdict(list), ev._rerank_failures(), time.monotonic()
-        for row in tqdm(rows, desc=mode, dynamic_ncols=True):        # one at a time, like the paced calls it makes
+        todo = [r for r in rows if mode != LIVE or r["type"] != "intent"]       # no exact name to look up
+        for row in tqdm(todo, desc=mode, dynamic_ncols=True):        # one at a time, like the paced calls it makes
             hits = _search(row, mode)
             s = score(hits, row)
             scored[row["type"]].append(s)
@@ -200,15 +210,17 @@ def evaluate(args):
                             for t in TYPES if scored[t]}}
     for t in TYPES:
         if any(t in summary[m] for m in modes):
-            print(f"\n{t} (n={summary[modes[0]][t]['n']})\n{'mode':<10}" + "".join(f"{c:>11}" for c in COLUMNS))
-            for m in modes:
+            n = max(summary[m][t]["n"] for m in modes if t in summary[m])
+            print(f"\n{t} (n={n})\n{'mode':<10}" + "".join(f"{c:>11}" for c in COLUMNS))
+            for m in (m for m in modes if t in summary[m]):
                 print(f"{m:<10}" + "".join(f"{summary[m][t][c]:>11.3f}" if c in summary[m][t] else f"{'-':>11}"
                                            for c in COLUMNS))
     ev._save(run, out, summary, {"cmd": "code_eval", "index": codeindex.CODE.name, "modes": modes,
                                  "queries": len(rows)})
 
 
-MODES = [m for m, (_, _, rewrites) in ev.MODES.items() if not rewrites]       # code search has no query rewrites
+LIVE = "live"
+MODES = [*(m for m, (_, _, rewrites) in ev.MODES.items() if not rewrites), LIVE]   # code search has no query rewrites
 
 
 def main():
@@ -221,7 +233,7 @@ def main():
     b.add_argument("--force", action="store_true", help="overwrite the existing exact queries")
     sub.add_parser("check", help="list intent labels that are no longer in the index")
     e = sub.add_parser("eval", help="score search modes")
-    e.add_argument("--modes", default="rerank,hybrid", help="comma list of: " + ", ".join(MODES))
+    e.add_argument("--modes", default="rerank,hybrid,live", help="comma list of: " + ", ".join(MODES))
     e.add_argument("--limit", type=int, default=None, help="only the first N queries")
     args = ap.parse_args()
     setup_logging(app="code_eval")

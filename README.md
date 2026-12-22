@@ -41,7 +41,7 @@ After the first pass, a **reviewer** looks for gaps. For example, a video might 
 **Loop guards** (constants at the top of `graph.py`):
 - **Inside each researcher:**
   - at most 3 searches (the suggested query plus up to 2 refinements), and one more call only if it is a deep read (`arxiv_read_paper`, `arxiv_citations`, `github_read_file`, `youtube_transcript`) of something a search returned: 4 calls at most; notes and code researchers stop at 3;
-  - every call and result is hashed;
+  - every call and result is hashed (ignoring case, punctuation and word order, except in `find_in_my_code`, where the exact text matters);
   - a repeated call isn't run again;
   - an identical result is flagged, and the prompt is rewritten to list the failed attempts;
   - after 2 repeats, the model must report without tools.
@@ -217,7 +217,13 @@ python -m ml_researcher.ingest --code "/mnt/e/AI_ML/Prac/SCI"     # or specific 
 - **Skipped folders:** virtual environments, `site-packages`, `node_modules`, `.git` and caches.
 - **Incremental, like notes:** the daily re-index updates the code index too. About 280 files become about 1,700 chunks, roughly 30 minutes the first time.
 
-A fifth researcher searches it (`search_my_code`), and briefs gain a `## My code` section: where your projects implement the idea (file :: symbol, line) and how that compares with the papers.
+**Live search.** The index is refreshed once a day and returns the closest few chunks. For exact names, the researcher also has `find_in_my_code`, which reads the files as they are now:
+
+- It finds every line holding a literal text (never a regex) in the same files the index covers, including notebook cells but not their outputs, and always reports the total number of matches, even when it returns only the first 30. Definitions come first.
+- Secrets are redacted before anything is matched or returned, without shifting line numbers. In a notebook, `line` counts from the start of the cell named in `symbol`.
+- It needs no model or embedding call. On about 600 files on a Windows drive under WSL, the first search takes about 4 s, most of it listing the folders (in parallel; one by one it took about 40 s). The file list is then reused for 60 s, so the next searches take 1-4 s, depending on how common the text is; edits to listed files are always seen, a brand-new file within a minute.
+
+A fifth researcher searches your code (`search_my_code` by meaning, `find_in_my_code` by exact name), and briefs gain a `## My code` section: where your projects implement the idea (file :: symbol, line) and how that compares with the papers.
 
 ## 2. Chat
 
@@ -561,17 +567,18 @@ python -m ml_researcher.realistic eval [--modes vector,hybrid,rerank] [--index m
 - **Review:** pooling only sees what today's retrievers find. The labels in this repo's run were reviewed by independent agents (each label re-read, the notes searched for missed passages, every change checked by a second agent before it was applied, every added quote checked mechanically); the judge's original labels are kept in `evals/realistic.judge.jsonl`. Fix a label by setting its `grade` to 0 in `evals/realistic.jsonl`.
 - The query and label files contain your own chat messages, so they are kept out of git (`.gitignore`); only the code and the run summaries are committed.
 
-**Code search eval** (`ml_researcher/code_eval.py`): does `search_my_code` find the right function in your own projects?
+**Code search eval** (`ml_researcher/code_eval.py`): does code search find the right function in your own projects?
 
 ```bash
 python -m ml_researcher.code_eval build               # evals/code_exact.jsonl, from the AST (no model calls)
 python -m ml_researcher.code_eval check               # do the hand-written labels still exist in the index?
-python -m ml_researcher.code_eval eval [--modes rerank,hybrid]
+python -m ml_researcher.code_eval eval [--modes rerank,hybrid,live]
 ```
 
+- **Modes:** `rerank`, `hybrid` and `vector` score `search_my_code`; `live` scores `find_in_my_code` on the two exact query types (no model calls).
 - **Three query types, reported separately:** "where is X defined" and "where is X called" are generated from your Python files; intent queries ("where do I apply rotary embeddings") are written by hand in `evals/code_intent.jsonl`, with the `path :: symbol` answers that count as right.
 - **Labels are path + symbol**, not chunk ids, so re-indexing doesn't break the set. Only files whose indexed version matches the one on disk are used, so the score measures ranking, not how fresh the index is.
-- **Metrics:** `hit@1`, `hit@5` and `mrr`, plus `recall@5` / `recall@10` for call sites, where every caller should be found.
+- **Metrics:** `hit@1`, `hit@5` and `mrr`, plus `recall@5` / `@10` / `@30` for call sites, where every caller should be found.
 - The queries name your private projects, so the query files and each run's `per_query.jsonl` are kept out of git; only `summary.json` can be committed.
 
 **Router regression set** (`evals/router.jsonl`): 35 labelled messages, with and without a brief in the conversation, covering research, answer and export, plus traps such as "derive the pdf of a Gaussian". `python -m ml_researcher.evaluate router --min-accuracy 0.95` exits with an error below 95%, so it can guard prompt edits.
@@ -820,7 +827,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | Path | What it does |
 |---|---|
 | `ml_researcher/ingest.py` | indexing pipeline (LangGraph map-reduce over files), incremental by modification time; `--code` indexes your code |
-| `ml_researcher/codeindex.py` | your code as a separate index: structure-aware chunks, secret-file skipping and redaction |
+| `ml_researcher/codeindex.py` | your code as a separate index: structure-aware chunks, secret-file skipping and redaction; live exact-text search of the files on disk |
 | `ml_researcher/readers.py` | PDF (`[Page N]`, Markdown tables, garbled-math detection, page PNG rendering), DOCX, PPTX, Markdown, LaTeX, Jupyter, Python and JSON/YAML readers with section breadcrumbs; whole-equation/code chunking |
 | `ml_researcher/attachments.py` | documents & code attached to questions: upload checks, temporary storage, cached extraction, question-targeted passage retrieval, multimodal PDF page snapshots, condensing, Save-to-Notes promotion, cleanup |
 | `ml_researcher/realistic.py` | realistic retrieval eval: real queries, pooled judge labels as verbatim quotes, chunking-agnostic scoring |
