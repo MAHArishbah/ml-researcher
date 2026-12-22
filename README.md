@@ -539,6 +539,7 @@ Run evaluations after an ingest has finished. While an ingest is running, every 
 | `pilot` | 1 summary per file + 1 embedding per chunk (about 6,200; `--dry-run` prints it) | none |
 | `realistic build` | per query: 1 query embedding + 1 judge call (74 queries: about 15 min) | 1 per query |
 | `realistic eval` | 1 query embedding per query (cached across modes) | 1 per query per rerank mode |
+| `code_eval eval` | 1 query embedding per query (cached across modes; 90 queries) | 1 per query in the rerank mode (about 10 min at 9/min) |
 
 **Retrieval upgrades** (multi-query and context headers are off by default, wider passages are on; turn one on only once an eval shows it helps):
 - **Multi-query** (`MULTI_QUERY=2`): each notes search is reworded twice by the fast model (synonyms, acronyms spelled out, textbook terms); all wordings are searched and fused, then reranked against the original. Eval modes `multi` and `multi-rerank`.
@@ -559,6 +560,19 @@ python -m ml_researcher.realistic eval [--modes vector,hybrid,rerank] [--index m
 - **Metrics:** `hit@k` and `mrr` on the grade-2 labels, `recall@k` over all labels (each counted once), graded `ndcg@10`; reported for all queries, your own wording (`user`) and researcher queries (`tool`).
 - **Review:** pooling only sees what today's retrievers find. The labels in this repo's run were reviewed by independent agents (each label re-read, the notes searched for missed passages, every change checked by a second agent before it was applied, every added quote checked mechanically); the judge's original labels are kept in `evals/realistic.judge.jsonl`. Fix a label by setting its `grade` to 0 in `evals/realistic.jsonl`.
 - The query and label files contain your own chat messages, so they are kept out of git (`.gitignore`); only the code and the run summaries are committed.
+
+**Code search eval** (`ml_researcher/code_eval.py`): does `search_my_code` find the right function in your own projects?
+
+```bash
+python -m ml_researcher.code_eval build               # evals/code_exact.jsonl, from the AST (no model calls)
+python -m ml_researcher.code_eval check               # do the hand-written labels still exist in the index?
+python -m ml_researcher.code_eval eval [--modes rerank,hybrid]
+```
+
+- **Three query types, reported separately:** "where is X defined" and "where is X called" are generated from your Python files; intent queries ("where do I apply rotary embeddings") are written by hand in `evals/code_intent.jsonl`, with the `path :: symbol` answers that count as right.
+- **Labels are path + symbol**, not chunk ids, so re-indexing doesn't break the set. Only files whose indexed version matches the one on disk are used, so the score measures ranking, not how fresh the index is.
+- **Metrics:** `hit@1`, `hit@5` and `mrr`, plus `recall@5` / `recall@10` for call sites, where every caller should be found.
+- The queries name your private projects, so the query files and each run's `per_query.jsonl` are kept out of git; only `summary.json` can be committed.
 
 **Router regression set** (`evals/router.jsonl`): 35 labelled messages, with and without a brief in the conversation, covering research, answer and export, plus traps such as "derive the pdf of a Gaussian". `python -m ml_researcher.evaluate router --min-accuracy 0.95` exits with an error below 95%, so it can guard prompt edits.
 
@@ -810,6 +824,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `ml_researcher/readers.py` | PDF (`[Page N]`, Markdown tables, garbled-math detection, page PNG rendering), DOCX, PPTX, Markdown, LaTeX, Jupyter, Python and JSON/YAML readers with section breadcrumbs; whole-equation/code chunking |
 | `ml_researcher/attachments.py` | documents & code attached to questions: upload checks, temporary storage, cached extraction, question-targeted passage retrieval, multimodal PDF page snapshots, condensing, Save-to-Notes promotion, cleanup |
 | `ml_researcher/realistic.py` | realistic retrieval eval: real queries, pooled judge labels as verbatim quotes, chunking-agnostic scoring |
+| `ml_researcher/code_eval.py` | code search eval: definition and call-site queries from the AST, hand-written intent queries, path + symbol labels |
 | `ml_researcher/vision.py` | image captions with any multimodal model (`VISION_MODEL`), with cache; saving, transcribing and deleting images attached to questions |
 | `ml_researcher/export.py` | replies and whole conversations as PDF (pandoc + XeLaTeX), with fallbacks |
 | `ml_researcher/study.py` | Self-test questions as review cards: extraction, SM-2 scheduling, model answers, answer checks |
