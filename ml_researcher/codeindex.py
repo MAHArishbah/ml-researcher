@@ -38,7 +38,7 @@ WALK_THREADS = 16                           # folders listed / files read at onc
 FIND_CHARS = 11000                          # find_text: most characters of hits, below the agent's 12,000 limit
 FIND_LINE_CHARS = 300                       # ... of one line (minified code, data literals)
 FIND_CONTEXT = 2                            # ... lines shown either side of a match
-FILE_LIST_SECS = 60                         # ... how long the list of files (never their text) is reused
+FILE_LIST_SECS = 600                        # ... how long the list of files (never their text) is reused
 OUTPUT_CHARS = 300                          # notebook output kept per cell
 LANG = {".py": "python", ".ipynb": "python", ".js": "javascript", ".jsx": "javascript", ".ts": "typescript",
         ".tsx": "typescript", ".sh": "shell", ".md": "markdown", ".yaml": "yaml", ".yml": "yaml", ".toml": "toml"}

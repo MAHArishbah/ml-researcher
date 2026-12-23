@@ -222,7 +222,7 @@ python -m ml_researcher.ingest --code "/mnt/e/AI_ML/Prac/SCI"     # or specific 
 
 - It finds every line holding a literal text (never a regex) in the same files the index covers, including notebook cells but not their outputs, and always reports the total number of matches, even when it returns only the first 30. Definitions come first.
 - Secrets are redacted before anything is matched or returned, without shifting line numbers. In a notebook, `line` counts from the start of the cell named in `symbol`.
-- It needs no model or embedding call. On about 600 files on a Windows drive under WSL, the first search takes about 4 s, most of it listing the folders (in parallel; one by one it took about 40 s). The file list is then reused for 60 s, so the next searches take 1-4 s, depending on how common the text is; edits to listed files are always seen, a brand-new file within a minute.
+- It needs no model or embedding call. On about 600 files on a Windows drive under WSL, the first search takes about 4 s, most of it listing the folders (in parallel; one by one it took about 40 s). The file list is then reused for 10 minutes, so the next searches take 1-4 s, depending on how common the text is; edits to listed files are always seen, a brand-new file within 10 minutes.
 
 A fifth researcher searches your code (`search_my_code` by meaning, `find_in_my_code` by exact name), and briefs gain a `## My code` section: where your projects implement the idea (file :: symbol, line) and how that compares with the papers.
 
