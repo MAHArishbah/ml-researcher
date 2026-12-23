@@ -52,6 +52,18 @@ def to_streamlit_md(md: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", fixed).strip()
 
 
+_PLAIN_MD = re.compile(r"([\\\[\]()!*_`~$#|])")
+
+
+def plain(text: str) -> str:
+    """Escape HTML and Markdown syntax (links, images, formatting, math, autolinks) so untrusted
+    feed/model text renders literally in Streamlit without ever executing HTML or creating links."""
+    s = html.escape(str(text or ""), quote=False)
+    s = _PLAIN_MD.sub(r"\\\1", s)
+    s = s.replace("://", r"\://")
+    return re.sub(r"(?i)\b(www)\.", r"\1\\.", s)       # GFM also autolinks a bare www.example.com
+
+
 FOUND_SOURCES_CSS = """
 <style>
 .mlr-found {

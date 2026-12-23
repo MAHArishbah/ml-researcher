@@ -50,6 +50,18 @@ if notice := st.session_state.pop("agent_notice", None):
 if err := st.session_state.pop("agent_error", None):
     st.error(err)
 
+# Optional prefill from the Digest page (validated arXiv ID only; never starts an agent automatically)
+if isinstance((prefill := st.session_state.pop("agent_prefill", None)), dict):
+    parsed_pf = tools._parse_arxiv_id(str(prefill.get("arxiv_id") or ""))
+    pf_agent = prefill.get("agent_id")
+    if parsed_pf and pf_agent in agents.AGENTS:
+        st.session_state.agent_picker = pf_agent
+        if pf_agent == "paper_to_code":
+            st.session_state.p2c_aid_input = parsed_pf[1]
+        elif pf_agent == "flashcard_maker":
+            st.session_state.fc_source_mode = "arXiv Paper"
+            st.session_state.fc_aid_input = parsed_pf[1]
+
 agent_ids = list(agents.AGENTS.keys())
 selected_id = st.selectbox(
     "Choose an agent",
@@ -66,7 +78,7 @@ with st.container(border=True):
     if selected_id == "paper_to_code":
         with st.form("form_paper_to_code", clear_on_submit=False):
             c1, c2 = st.columns(2)
-            p2c_aid = c1.text_input("arXiv ID (optional)", placeholder="e.g. 2210.02747")
+            p2c_aid = c1.text_input("arXiv ID (optional)", placeholder="e.g. 2210.02747", key="p2c_aid_input")
             p2c_topic = c2.text_input("Paper title or topic", placeholder="e.g. Flow Matching for Generative Modeling")
             p2c_focus = st.text_input("Specific focus (optional)",
                                       placeholder="e.g. Derive conditional vector field and map to PyTorch code")
@@ -156,7 +168,7 @@ with st.container(border=True):
                 fc_topic = st.text_input("Focus / chapter (optional)",
                                          placeholder="e.g. Chapter 4 or leave blank for full file")
             elif mode == "arxiv":
-                fc_aid = st.text_input("arXiv ID", placeholder="e.g. 2210.02747")
+                fc_aid = st.text_input("arXiv ID", placeholder="e.g. 2210.02747", key="fc_aid_input")
                 fc_topic = st.text_input("Focus section (optional)", placeholder="e.g. training objective & sampling")
 
             c1, c2 = st.columns([1, 2])

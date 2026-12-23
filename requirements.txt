@@ -11,6 +11,7 @@ typing_extensions==4.16.0
 
 # Research tools
 arxiv==4.0.2
+defusedxml==0.7.1                   # safe XML parsing for Nightly Digest RSS/Atom feeds
 requests==2.34.2
 cohere==7.3.0                       # reranker
 httpx==0.28.1

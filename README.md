@@ -155,6 +155,7 @@ LOG_TO_GCP=true                          # optional, see Monitoring
 | `LOG_PROMPTS` | `true` | include prompt text in request logs |
 | `DASHBOARD_TZ` | `UTC` | time zone for the dashboard page, e.g. `Asia/Kolkata` |
 | `RAG_LOCATION`, `RAG_CORPUS_NAME` | `europe-west4`, `ml-notes` | only used with `rag_engine` |
+| `DIGEST_ENABLED`, `DIGEST_MAX_ITEMS` | `true`, `12` | enable the Nightly Digest page/worker and default morning shortlist size (1–30) |
 
 </details>
 
@@ -250,7 +251,7 @@ streamlit run ui.py
 - You can download the last reply as Markdown, or the **whole conversation as one PDF**.
 - **↑ / ↓** in the chat box step through this conversation's earlier prompts (on the first / last line of the box).
 - Starting or switching a conversation puts the cursor in the chat box (not on touch screens, where it would pop up the keyboard).
-- The sidebar has five pages: **Researcher** (the chat), **Agents** (background research & flashcard agents, below), **Nightly Lab** (sandboxed CPU nanoGPT A/B paper experiments, below), **Review** (spaced repetition, below) and **Dashboard** (the local log dashboard, see Monitoring).
+- The sidebar has six pages: **Researcher** (the chat), **Digest** (overnight ML paper & blog shortlist, below), **Agents** (background research & flashcard agents, below), **Nightly Lab** (sandboxed CPU nanoGPT A/B paper experiments, below), **Review** (spaced repetition, below) and **Dashboard** (the local log dashboard, see Monitoring).
 - **☀️ Light mode / 🌙 Dark mode** in the sidebar switches the entire app (all three pages, charts, dialogs and custom source links) between Dark and Light mode in one click and remembers your choice in `~/.ml_researcher/ui_prefs.json`.
 - **«** at the top of the sidebar collapses it; **»** at the top left opens it again.
 
@@ -372,6 +373,40 @@ $t = New-ScheduledTaskTrigger -Daily -At 2am
 $s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
      -ExecutionTimeLimit (New-TimeSpan -Hours 2)
 Register-ScheduledTask -TaskName "ML Researcher nightly lab" -Action $a -Trigger $t -Settings $s
+```
+
+### Nightly Digest (📰 Digest page)
+
+Collects overnight ML papers and verified lab/research blog posts, ranks them locally against your interests, and leaves a morning shortlist in `~/.ml_researcher/digest.sqlite`, `~/.ml_researcher/digests/YYYY-MM-DD.md`, the **📰 Digest** page, and a finished Researcher chat thread (`digest-YYYYMMDD`) for follow-up questions.
+
+- **Fixed sources (code-only, never editable from UI or by a model):**
+  - **arXiv** (`cs.LG`, `cs.CL`, `cs.CV`, `cs.AI`, `stat.ML` from the last 36 h, up to 300 results in pages of 100, paced with `tools._pace`).
+  - **Hugging Face Daily Papers** (`https://huggingface.co/api/daily_papers`): reads ONLY validated arXiv IDs and upvote counts, then fetches all paper metadata from the arXiv API in ONE `id_list` request.
+  - **10 verified RSS/Atom feeds** (`ml_researcher/digest_sources.py`): Google DeepMind, Google Research, OpenAI News, Hugging Face Blog, PyTorch Blog, BAIR Blog, Lilian Weng, Sebastian Raschka (Ahead of AI), Andrej Karpathy, and The Gradient. Fetched sequentially at 1 req/s via `urlreader._download` (DNS-pinned HTTPS, per-hop host pinning, strict XML/JSON content types, 2 MB feed / 1 MB HF caps, 60 s deadline, `defusedxml` with DTDs/entities/externals forbidden). Links inside feed items are kept only if HTTPS, on that feed's allowed host, and free of dot segments, and are never fetched.
+- **3-stage pipeline & strict budgets:**
+  1. **Local BM25 pre-filter (0 model calls):** scores new unseen items (items shown in an earlier digest are never shown again) against `~/.ml_researcher/digest_interests.toml` (`topics`, `boost_keywords`, `exclude_keywords`, `max_items`) plus HF upvotes, a small blog boost, recency, and penalties from items you marked *Not interested*, keeping the top 40. Items matching `guards.suspicious` are flagged, kept out of model input, and listed escaped under **⚠ Held back (suspicious text)**.
+  2. **Model triage (1 structured call, no tools):** `MAIN_LLM` under `ratelimit.batch_mode()` assigns opaque IDs (`i01`..`i40`) a `0–10` relevance score, `read`/`skim`/`skip` verdict, one-sentence `why`, and up to 3 tags. Unknown IDs are dropped.
+  3. **Morning write-up (1 plain-text call, no tools):** writes a short overview and 2–3 sentences per shortlisted item. Code inserts every title and link directly from SQLite and scrubs all model prose through `guards.filter_urls` (hard budget: ≤ 3 model calls, 0 embedding calls, 15 min wall-clock cap, ~15 HTTP requests/night).
+- **Digest UI (`app_pages/digest.py`):** date picker for today/past digests, **🔖 Saved for later** tab, **Mark read / Save for later / Not interested** feedback buttons, **Deep dive** and **Flashcards** buttons on arXiv items (prefill the Agents page without auto-starting), **▶ Run now** detached background worker with live progress & Cancel, and `render.plain()` escaping everywhere (zero `unsafe_allow_html`, with render-time link re-validation).
+
+**CLI & scheduling:**
+
+```bash
+python -m ml_researcher.digest estimate                 # expected HTTP/model calls (makes none)
+python -m ml_researcher.digest run --dry-run            # fetch & pre-filter only (0 model calls)
+python -m ml_researcher.digest run [--max-items 12]     # full run
+python -m ml_researcher.digest show [--date YYYY-MM-DD] # print saved Markdown digest
+```
+
+Schedule `scripts/nightly_digest.sh` at **06:00 local time** so it finishes after the 2am Nightly Lab (`flock` on `~/.ml_researcher/nightly_digest.lock`, logs to `~/.ml_researcher/logs/nightly-digest-YYYY-MM-DD.log`, keeps 30 days):
+
+```powershell
+$a = New-ScheduledTaskAction -Execute "conhost.exe" `
+     -Argument "--headless wsl.exe -d Ubuntu -u risha -- bash /mnt/e/AI_ML/Prac/researchAgent/scripts/nightly_digest.sh"
+$t = New-ScheduledTaskTrigger -Daily -At 6am
+$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+     -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+Register-ScheduledTask -TaskName "ML Researcher nightly digest" -Action $a -Trigger $t -Settings $s
 ```
 
 ### Voice input (push-to-talk, local)
@@ -585,7 +620,7 @@ python -m ml_researcher.code_eval eval [--modes rerank,hybrid,live]
 
 **Brief audit:** `python -m ml_researcher.evaluate audit [--thread NAME]` checks every saved conversation's latest brief (the only one whose findings are kept) the same way as the sidebar button, and reports the share of supported source claims.
 
-**Tests:** `python -m pytest` (304 tests, about 75 s) runs the unit, security and Streamlit `AppTest` UI integration tests in `tests/`: assistant identity (`tests/test_about.py`: Residual name, developer and agent list read from the code), Residual branding & SVG asset safety (`tests/test_branding.py`: light/dark/icon SVG safety, browser tab titles, and `AppTest` rendering of `ui.py` and all 5 pages), local push-to-talk speech-to-text (`tests/test_stt.py`: untrusted WAV validation/downmix/resampling, fake-model transcription, silence-hallucination & repetition-loop guards, non-blocking lock, SHA-pinned download CLI, zero-content privacy logging, read-only Lab-active notice, missing-package fallback, and Researcher UI voice-draft review/discard without auto-send), Nightly Architecture Lab (target TOML manifest validation, harness & dataset SHA-256 verification, venv & dataset path allow-list guards blocking `/`, `$HOME`, `/usr`, non-venvs and hidden files/folders, symlink-exfiltration & `O_NOFOLLOW` regression probe, output schema sanitization, `bwrap` kernel isolation, `--size` tmpfs & `TasksMax` limits, nanoGPT causality-leak detection & Tiny ViT shape/grad smoke contract, hard applicability pre-filter, explicit-ID `LabRefused` grey status / CLI exit 3 / idempotent migration & `--force`, Lab-only transient network retries with cancel-aware waits and fresh-stream restarts, classic-paper backlog fallback, GitHub repo matcher & staged custom-target approval gates for mandatory smoke test, harness template integrity and overwrite confirmation, SQLite per-target migration, multi-seed statistical Welch t-stat WIN rule & `rejudge`, AST sanity check, anti-repetition loop breakers, budget caps, git worktree branch isolation, baseline caching, morning reports and Lab UI target picker), document & code attachments (PDF/Word/PowerPoint/LaTeX/Markdown/Jupyter/Python/JSON/YAML validation, secret redaction, question-targeted retrieval on long PDFs and follow-ups, stratified long-document summaries, multimodal PDF page snapshots, condensing, router/runner integration, cleanup, export, and Save-to-Notes promotion), PDF `[Page N]` tags and Markdown tables, `/read` arXiv HTML/PDF full-text with LaTeX preservation, extended researcher tools (`arxiv_read_paper`, `arxiv_citations`, `github_code_search`, `github_read_file`, `youtube_transcript`, `/web` venue reading) with strict URL/SSRF/allow-list guards, interactive `+N more` sources, persistent **Sources & Research Trace** UI and inline PDF page preview, the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, study scheduling, conversation search, section breadcrumbs, whole-equation chunking, batched embeddings, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
+**Tests:** `python -m pytest` (328 tests, about 70 s) runs the unit, security and Streamlit `AppTest` UI integration tests in `tests/`: Nightly Digest (`tests/test_digest.py`: fixed-source & off-host redirect refusal, SSRF private/loopback/link-local blocks, no-code-execution AST check & launcher validation, HTML/PDF content-type rejection, `defusedxml` billion-laughs/XXE/DTD rejection & 2 MB/1 MB size caps, unsafe item-link dropping, no-tools model triage/write-up ID validation & URL scrubbing, prompt-injection quarantine, hard model/embedding budgets, `/read` default regression, BM25 pre-filter, TOML validation, `estimate`/`--dry-run` CLI, `render.plain()`, stale-run reaper/cancel, Agents prefill without auto-start, and Digest UI `AppTest`), assistant identity (`tests/test_about.py`: Residual name, developer and agent list read from the code), Residual branding & SVG asset safety (`tests/test_branding.py`: light/dark/icon SVG safety, browser tab titles, and `AppTest` rendering of `ui.py` and all 5 pages), local push-to-talk speech-to-text (`tests/test_stt.py`: untrusted WAV validation/downmix/resampling, fake-model transcription, silence-hallucination & repetition-loop guards, non-blocking lock, SHA-pinned download CLI, zero-content privacy logging, read-only Lab-active notice, missing-package fallback, and Researcher UI voice-draft review/discard without auto-send), Nightly Architecture Lab (target TOML manifest validation, harness & dataset SHA-256 verification, venv & dataset path allow-list guards blocking `/`, `$HOME`, `/usr`, non-venvs and hidden files/folders, symlink-exfiltration & `O_NOFOLLOW` regression probe, output schema sanitization, `bwrap` kernel isolation, `--size` tmpfs & `TasksMax` limits, nanoGPT causality-leak detection & Tiny ViT shape/grad smoke contract, hard applicability pre-filter, explicit-ID `LabRefused` grey status / CLI exit 3 / idempotent migration & `--force`, Lab-only transient network retries with cancel-aware waits and fresh-stream restarts, classic-paper backlog fallback, GitHub repo matcher & staged custom-target approval gates for mandatory smoke test, harness template integrity and overwrite confirmation, SQLite per-target migration, multi-seed statistical Welch t-stat WIN rule & `rejudge`, AST sanity check, anti-repetition loop breakers, budget caps, git worktree branch isolation, baseline caching, morning reports and Lab UI target picker), document & code attachments (PDF/Word/PowerPoint/LaTeX/Markdown/Jupyter/Python/JSON/YAML validation, secret redaction, question-targeted retrieval on long PDFs and follow-ups, stratified long-document summaries, multimodal PDF page snapshots, condensing, router/runner integration, cleanup, export, and Save-to-Notes promotion), PDF `[Page N]` tags and Markdown tables, `/read` arXiv HTML/PDF full-text with LaTeX preservation, extended researcher tools (`arxiv_read_paper`, `arxiv_citations`, `github_code_search`, `github_read_file`, `youtube_transcript`, `/web` venue reading) with strict URL/SSRF/allow-list guards, interactive `+N more` sources, persistent **Sources & Research Trace** UI and inline PDF page preview, the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, study scheduling, conversation search, section breadcrumbs, whole-equation chunking, batched embeddings, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
 
 **Eval robustness:** the golden-set writer, the answerer and the DeepEval judge back off on 429s like the app does, and a judge that is out of quota fails the metric instead of sending a second request. `generation --resume <run folder>` keeps finished questions and re-measures only the metrics that failed, reusing the saved answer.
 
@@ -786,8 +821,9 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 
 | Path | What it does |
 |---|---|
-| `ui.py` | Streamlit entry point (`streamlit run ui.py`): registers the five pages and keeps the sidebar's collapse button visible |
+| `ui.py` | Streamlit entry point (`streamlit run ui.py`): registers the six pages and keeps the sidebar's collapse button visible |
 | `app_pages/researcher.py` | the **Researcher** page: streaming replies, ⏹ Stop, copy/PDF buttons, ↑/↓ prompt history, LaTeX rendering, conversations and Ctrl+K search in the sidebar, image/document/code attachments, inline PDF page preview, Save to Notes, persistent **Sources & Research Trace**, and the brief audit |
+| `app_pages/digest.py` | the **Digest** page: morning shortlist of ML papers & verified lab blogs, date picker, Saved for later tab, feedback toggles, escaped `render.plain()` cards, arXiv-only Deep dive / Flashcards prefills, and detached Run now / Cancel controls |
 | `app_pages/agents.py` | the **Agents** page: launch any of the 9 background research & flashcard agents, monitor/cancel live jobs, preview flashcards, export Anki TSV, and open reports in Researcher |
 | `app_pages/lab.py` | the **Nightly Lab** page: launch sandboxed CPU nanoGPT A/B paper experiments, track live runs, view the leaderboard, compare Baseline vs Variant learning curves & `model.py` diffs, and download morning reports |
 | `app_pages/review.py` | the **Review** page: spaced repetition over the briefs' Self-test questions and generated flashcards |
@@ -803,6 +839,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 |---|---|
 | `ml_researcher/graph.py` | the agent graph: router, planner, guarded researchers, reviewer and follow-ups, Python checks, synthesizer, answer |
 | `ml_researcher/agents.py`, `jobs.py` | launchable background agents (9 agents) and SQLite detached job runner |
+| `ml_researcher/digest.py`, `digest_sources.py`, `digest_launcher.py` | Nightly Digest: fixed arXiv / HF Daily Papers / 10 verified RSS/Atom fetchers (`urlreader` + `defusedxml`), BM25 pre-filter, injection quarantine, ≤3-call model triage & write-up, SQLite/Markdown/Chat persistence, and isolated worker launcher |
 | `ml_researcher/lab.py`, `lab_sandbox.py`, `lab_backlog.py`, `lab_targets/` | Nightly Architecture Lab: multi-target manifests (`nanogpt_shakespeare`, `tiny_vit_cifar`), read-only GitHub repo → past-paper backlog discovery, classic-paper backlogs, hard applicability pre-filter, AST + zero-network `bwrap` sandbox with SHA-256 hash verification, multi-seed A/B training, git worktree branching, morning reports |
 | `ml_researcher/budget.py` | fits several texts into one character budget, each with a fair share (Python checks, background agents, history fallback) |
 | `ml_researcher/prompts.md` | **every prompt the agent sends to a model**, in one file: edit here, restart the app |
@@ -843,7 +880,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `ml_researcher/store_chroma.py`, `hybrid.py` | local vector store; BM25 keyword search (with small-corpus overlap fallback) and rank fusion |
 | `ml_researcher/rerank.py` | Cohere reranker: 15 fused candidates down to the top 5 |
 | `ml_researcher/store_rag.py`, `vectordb.py` | Vertex AI RAG Engine backend (optional); backend switch |
-| `ml_researcher/render.py` | converts model Markdown and LaTeX into what Streamlit renders, plus escaped HTML expandable `+N more` researcher source rows |
+| `ml_researcher/render.py` | converts model Markdown and LaTeX into what Streamlit renders, `render.plain()` literal Markdown/HTML escaper, plus escaped HTML expandable `+N more` researcher source rows |
 
 **Evaluation, monitoring and scripts**
 
@@ -859,6 +896,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `scripts/setup_gcp_metrics.py` | Cloud Monitoring log-based metrics and dashboard |
 | `scripts/daily_ingest.sh` | daily incremental re-index, run by Windows Task Scheduler |
 | `scripts/nightly_lab.sh` | nightly sandboxed Architecture Lab run with `flock` locking, ready for Windows Task Scheduler / cron |
+| `scripts/nightly_digest.sh` | nightly ML Digest run with `flock` locking and 30-day log rotation, ready for Windows Task Scheduler (06:00) / cron |
 | `scripts/run_eval.sh` | generation eval as a detached, resumable batch job |
 | `test_readers.py`, `inspect_db.py` | check what one file extracts to; inspect the index (with an optional test search) |
 

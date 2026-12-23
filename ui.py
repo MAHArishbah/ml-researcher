@@ -1,7 +1,7 @@
 """Streamlit UI for Residual:  streamlit run ui.py
 
-Pages in the sidebar: Researcher (chat), Agents (background agents), Nightly Lab (sandboxed CPU A/B
-architecture experiments), Review (spaced repetition), and Dashboard (local log dashboard).
+Pages in the sidebar: Researcher (chat), Digest (overnight ML shortlist), Agents (background agents),
+Nightly Lab (sandboxed CPU A/B architecture experiments), Review (spaced repetition), and Dashboard (logs).
 """
 import html
 from pathlib import Path
@@ -18,6 +18,7 @@ LOGO_ICON = ASSETS_DIR / "residual_icon.svg"
 
 pg = st.navigation([
     st.Page("app_pages/researcher.py", title="Researcher", icon="🔬", default=True),
+    st.Page("app_pages/digest.py", title="Digest", icon="📰"),
     st.Page("app_pages/agents.py", title="Agents", icon="🤖"),
     st.Page("app_pages/lab.py", title="Nightly Lab", icon="🧪"),
     st.Page("app_pages/review.py", title="Review", icon="🔁"),

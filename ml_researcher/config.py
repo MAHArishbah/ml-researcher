@@ -109,6 +109,10 @@ STT_THREADS = max(1, int(os.getenv("STT_THREADS", "4")))
 STT_MAX_SECONDS = float(os.getenv("STT_MAX_SECONDS", "120"))
 STT_MODEL_DIR = Path(os.path.expanduser(os.getenv("STT_MODEL_DIR", "~/.ml_researcher/models/whisper")))
 
+# Nightly Digest (scheduled ML papers + verified lab blogs shortlist)
+DIGEST_ENABLED = os.getenv("DIGEST_ENABLED", "true").lower() == "true"
+DIGEST_MAX_ITEMS = min(max(int(os.getenv("DIGEST_MAX_ITEMS", "12")), 1), 30)
+
 
 def private_dir(path: Path) -> Path:
     """Create `path` (and parents). Folders in the app's own DATA_DIR are made owner-only: conversations and logs
