@@ -111,7 +111,7 @@ STT_MODEL_DIR = Path(os.path.expanduser(os.getenv("STT_MODEL_DIR", "~/.ml_resear
 
 # Nightly Digest (scheduled ML papers + verified lab blogs shortlist)
 DIGEST_ENABLED = os.getenv("DIGEST_ENABLED", "true").lower() == "true"
-DIGEST_MAX_ITEMS = min(max(int(os.getenv("DIGEST_MAX_ITEMS", "12")), 1), 30)
+DIGEST_MAX_ITEMS = max(0, int(os.getenv("DIGEST_MAX_ITEMS", "12")))  # 0 = no limit
 
 
 def private_dir(path: Path) -> Path:
