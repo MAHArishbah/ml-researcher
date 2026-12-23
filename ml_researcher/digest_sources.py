@@ -2,7 +2,7 @@
 
 Sources (hard-coded, never editable from the UI or by any model):
   1. arXiv API (via the official `arxiv` library): cs.LG, cs.CL, cs.CV, cs.AI, stat.ML from the last 36 h,
-     sorted by submittedDate, at most 300 results in pages of 100, paced with tools._pace("arxiv_api", ARXIV_API_GAP_S).
+     sorted by submittedDate, at most 1,000 results in pages of 100, paced at ARXIV_API_GAP_S.
   2. Hugging Face Daily Papers (https://huggingface.co/api/daily_papers): read ONLY validated arXiv IDs and
      upvote counts, then fetch paper metadata from the arXiv API in ONE `id_list` request.
   3. Verified lab and ML blog RSS/Atom feeds (FEEDS): fetched sequentially at 1 req/s via urlreader's DNS-pinned
@@ -37,7 +37,7 @@ DIGEST_HEADERS = {"User-Agent": USER_AGENT}
 
 ARXIV_CATEGORIES = ("cs.LG", "cs.CL", "cs.CV", "cs.AI", "stat.ML")
 ARXIV_WINDOW_HOURS = 36
-ARXIV_MAX_RESULTS = 300
+ARXIV_MAX_RESULTS = 1000
 ARXIV_PAGE_SIZE = 100
 
 HF_DAILY_PAPERS_URL = "https://huggingface.co/api/daily_papers"
@@ -478,7 +478,7 @@ def request_estimate(feeds: tuple[FeedSpec, ...] = FEEDS) -> dict:
     """Static request & model-call estimate for a nightly digest run (makes zero network or model calls)."""
     arxiv_pages = (ARXIV_MAX_RESULTS + ARXIV_PAGE_SIZE - 1) // ARXIV_PAGE_SIZE
     per_source = {
-        "arXiv recent search (pages of 100, <=300)": arxiv_pages,
+        f"arXiv recent search (pages of {ARXIV_PAGE_SIZE}, <={ARXIV_MAX_RESULTS})": arxiv_pages,
         "arXiv id_list (HF Daily Papers metadata)": 1,
         "Hugging Face Daily Papers JSON": 1,
     }

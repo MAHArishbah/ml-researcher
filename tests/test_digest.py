@@ -623,6 +623,13 @@ def test_interests_toml_validation(tmp_path):
     with pytest.raises(ValueError, match="integer"):
         digest.load_interests(p)
 
+    p.write_text("topics = []\nmax_items = -1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-negative integer"):
+        digest.load_interests(p)
+
+    p.write_text('topics = ["mechanistic interpretability"]\nmax_items = 0\n', encoding="utf-8")
+    assert digest.load_interests(p)["max_items"] == 0
+
 
 def test_cli_estimate_and_dry_run_make_zero_model_calls(tmp_path, monkeypatch, capsys):
     # estimate makes zero HTTP and zero model calls (network is blocked by autouse fixture)
@@ -815,3 +822,99 @@ def test_agents_page_prefill_from_digest_never_autostarts(tmp_path, monkeypatch)
         assert jobs.list_jobs(jconn) == []
     finally:
         shared.backend.clear()
+
+
+def test_arxiv_cap_1000_and_estimate_22_requests():
+    assert digest_sources.ARXIV_MAX_RESULTS == 1000
+    est = digest_sources.request_estimate()
+    assert est["total_http_requests"] == 22
+    assert est["model_calls_max"] == 3
+    assert est["embedding_calls"] == 0
+
+
+def test_stale_blogs_and_previously_seen_items_ignored_while_dry_run_is_readonly(tmp_path, monkeypatch):
+    """Blog posts > 21 days old are dropped; items seen in an earlier run (even if skipped) are not
+    rescored on later runs; dry-run does not mark items as seen."""
+    monkeypatch.setattr(ratelimit, "batch_mode", lambda: None)
+
+    now = datetime.now(UTC)
+    recent_iso = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale_iso = (now - timedelta(days=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    fake_items = [
+        {
+            "id": "blog_recent",
+            "source": "Google DeepMind",
+            "kind": "blog",
+            "arxiv_id": "",
+            "title": "Recent Flow Matching Post",
+            "authors": "Team",
+            "summary": "Fresh post on flow matching.",
+            "url": "https://deepmind.google/blog/recent-flow/",
+            "published": recent_iso,
+            "hf_upvotes": 0,
+        },
+        {
+            "id": "blog_old",
+            "source": "Sebastian Raschka (Ahead of AI)",
+            "kind": "blog",
+            "arxiv_id": "",
+            "title": "Old August Notes on Flow Matching",
+            "authors": "Sebastian",
+            "summary": "Published over 21 days ago.",
+            "url": "https://sebastianraschka.com/blog/2026/old-post.html",
+            "published": stale_iso,
+            "hf_upvotes": 0,
+        },
+        {
+            "id": "2612.77777",
+            "source": "arXiv",
+            "kind": "paper",
+            "arxiv_id": "2612.77777",
+            "title": "Skipped Paper That Should Not Repeat",
+            "authors": "Bob",
+            "summary": "Will be marked skip in triage on run 1.",
+            "url": "https://arxiv.org/abs/2612.77777",
+            "published": recent_iso,
+            "hf_upvotes": 0,
+        },
+    ]
+    monkeypatch.setattr(
+        digest_sources,
+        "collect_all_sources",
+        lambda feeds=None, check_cancel=None: (fake_items, {"sources_total": 2, "sources_ok": 2, "sources_failed": 0}),
+    )
+
+    conn = digest.connect(tmp_path / "freshness.sqlite")
+    interests_p = tmp_path / "interests.toml"
+    digests_d = tmp_path / "digests"
+    cp_db = tmp_path / "cp.sqlite"
+
+    # 1. Dry-run filters out blog_old (>21d) and keeps blog_recent + paper, without writing to items table
+    dry = digest.run_digest(conn=conn, dry_run=True, interests_path=interests_p)
+    cand_ids = {c["id"] for c in dry["candidates"]}
+    assert "blog_old" not in cand_ids
+    assert cand_ids == {"blog_recent", "2612.77777"}
+    assert digest.seen_item_ids(conn) == set()
+
+    # 2. Real run 1: blog_recent is shortlisted, paper is skipped by triage (verdict='skip')
+    triage_out = digest.TriageOutput(items=[
+        digest.TriageItem(id="i01", relevance=9, verdict="read", why="Great flow post.", tags=["flow"]),
+        digest.TriageItem(id="i02", relevance=2, verdict="skip", why="Not relevant.", tags=["other"]),
+    ])
+    llm1 = _SequenceLLM([triage_out, AIMessage("OVERVIEW: Solid.\n[i01] Great flow post.")])
+    res1 = digest.run_digest(
+        conn=conn, interests_path=interests_p, digests_dir=digests_d, checkpoint_db=cp_db,
+        llm=llm1, date_str="2026-12-23",
+    )
+    assert len(res1["items"]) == 1
+    assert digest.seen_item_ids(conn) == {"blog_recent", "2612.77777"}
+
+    # 3. Real run 2 with the exact same fetched feed: ALL items (including the skipped paper!) are ignored -> 0 calls
+    llm2 = _SequenceLLM([])
+    res2 = digest.run_digest(
+        conn=conn, interests_path=interests_p, digests_dir=digests_d, checkpoint_db=cp_db,
+        llm=llm2, date_str="2026-12-24",
+    )
+    assert res2["items"] == []
+    assert res2["model_calls"] == 0

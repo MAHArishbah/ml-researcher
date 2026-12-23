@@ -23,7 +23,7 @@ import threading
 import time
 import tomllib
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -53,6 +53,7 @@ DIGESTS_DIR = DATA_DIR / "digests"
 INTERESTS_FILE = DATA_DIR / "digest_interests.toml"
 
 PREFILTER_TOP_K = 40
+BLOG_MAX_AGE_DAYS = 21
 MAX_MODEL_CALLS = 3
 MAX_EMBEDDING_CALLS = 0
 MAX_WALL_S = 900.0                  # 15 min hard wall-clock cap
@@ -97,7 +98,7 @@ exclude_keywords = [
   "marketing",
 ]
 
-# Maximum items in the morning shortlist (1-30)
+# Maximum items in the morning shortlist (0 = no limit; at most the 40 triaged items)
 max_items = 12
 """
 
@@ -244,7 +245,10 @@ def upsert_items(conn: sqlite3.Connection, items: list[dict], now: float | None 
                 ON CONFLICT(id) DO UPDATE SET
                     hf_upvotes = MAX(items.hf_upvotes, excluded.hf_upvotes),
                     flagged = MAX(items.flagged, excluded.flagged),
-                    score = CASE WHEN excluded.score != 0.0 THEN excluded.score ELSE items.score END
+                    score = CASE WHEN excluded.score != 0.0 THEN excluded.score ELSE items.score END,
+                    verdict = CASE WHEN excluded.verdict != '' THEN excluded.verdict ELSE items.verdict END,
+                    why = CASE WHEN excluded.why != '' THEN excluded.why ELSE items.why END,
+                    tags_json = CASE WHEN excluded.tags_json != '[]' THEN excluded.tags_json ELSE items.tags_json END
                 """,
                 (
                     it["id"],
@@ -282,6 +286,30 @@ def update_item_triage(
             (float(relevance), verdict, why[:300], json.dumps(tags[:3], ensure_ascii=False), item_id),
         )
         conn.commit()
+
+
+def seen_item_ids(conn: sqlite3.Connection) -> set[str]:
+    """Every item id already seen in an earlier completed digest run (not rescored on later nights)."""
+    with _lock:
+        rows = conn.execute("SELECT id FROM items").fetchall()
+    return {str(r[0]) for r in rows if r and r[0]}
+
+
+def _is_stale_blog(item: dict, now: datetime, max_age_days: int = BLOG_MAX_AGE_DAYS) -> bool:
+    """True if `item` is a blog post with a parseable published date older than `max_age_days`."""
+    if item.get("kind") != "blog":
+        return False
+    published = str(item.get("published") or "").strip()
+    if not published:
+        return False
+    try:
+        iso = published[:-1] + "+00:00" if published.endswith("Z") else published
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return (now - dt.astimezone(UTC)) > timedelta(days=max_age_days)
+    except ValueError:
+        return False
 
 
 def shown_item_ids(conn: sqlite3.Connection) -> set[str]:
@@ -593,9 +621,9 @@ def load_interests(path: Path | None = None) -> dict:
     exclude = _validate_str_list(data.get("exclude_keywords"), "exclude_keywords", max_count=50, max_len=80)
 
     raw_max = data.get("max_items", DIGEST_MAX_ITEMS)
-    if isinstance(raw_max, bool) or not isinstance(raw_max, int):
-        raise ValueError("digest_interests.toml: 'max_items' must be an integer")
-    max_items = min(max(raw_max, 1), 30)
+    if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 0:
+        raise ValueError("digest_interests.toml: 'max_items' must be a non-negative integer (0 = no limit)")
+    max_items = raw_max
 
     return {
         "topics": topics,
@@ -1091,11 +1119,12 @@ def run_digest(
     try:
         interests = load_interests(interests_path)
         max_items = (
-            min(max(int(max_items_override), 1), 30)
+            max(0, int(max_items_override))
             if max_items_override is not None
             else interests["max_items"]
         )
-        budget.step("Loaded interests", detail=f"{len(interests['topics'])} topics, max_items={max_items}")
+        max_lbl = "unlimited" if max_items == 0 else str(max_items)
+        budget.step("Loaded interests", detail=f"{len(interests['topics'])} topics, max_items={max_lbl}")
 
         budget.step("Fetching sources (arXiv, HF Daily Papers, verified blogs)")
         fetched, fetch_stats = digest_sources.collect_all_sources(feeds=feeds, check_cancel=budget.check_cancel)
@@ -1106,14 +1135,19 @@ def run_digest(
             ),
         )
 
-        # Dedup against previously shown digests and items marked not_interested
-        already_shown = shown_item_ids(conn)
+        # Dedup against items seen in earlier runs, shown digests, not_interested, and blog posts > 21 days old
+        ref_now = datetime.now(UTC)
+        already_seen = seen_item_ids(conn) | shown_item_ids(conn)
         not_int_ids, not_int_items = _not_interested_items(conn)
-        fresh = [it for it in fetched if it["id"] not in already_shown and it["id"] not in not_int_ids]
+        fresh = [
+            it for it in fetched
+            if it["id"] not in already_seen
+            and it["id"] not in not_int_ids
+            and not _is_stale_blog(it, ref_now)
+        ]
 
         # Prompt-injection screening BEFORE Stage 2
         clean_items, flagged_items = screen_suspicious(fresh)
-        upsert_items(conn, clean_items + flagged_items)
         if flagged_items:
             budget.step(
                 "Held back suspicious items",
@@ -1123,8 +1157,9 @@ def run_digest(
 
         # Stage 1: local BM25 pre-filter (0 model calls)
         budget.check_cancel()
-        prefiltered = prefilter_items(clean_items, interests, not_interested_items=not_int_items, top_k=PREFILTER_TOP_K)
-        upsert_items(conn, prefiltered)
+        prefiltered = prefilter_items(
+            clean_items, interests, not_interested_items=not_int_items, top_k=PREFILTER_TOP_K, now=ref_now
+        )
         budget.step("Local BM25 pre-filter", detail=f"top {len(prefiltered)} of {len(clean_items)} new items")
 
         if dry_run:
@@ -1143,12 +1178,11 @@ def run_digest(
         # Stage 2: model triage (1 structured call, no tools)
         budget.step("Triaging top candidates with model")
         triaged, _ = triage_items(prefiltered, interests, budget, llm=llm)
-        for it in triaged:
-            update_item_triage(conn, it["id"], it["score"], it["verdict"], it["why"], it["tags"])
 
         shortlist = [it for it in triaged if it.get("verdict") in ("read", "skim")]
         shortlist.sort(key=lambda x: (float(x.get("score") or 0), float(x.get("pre_score") or 0)), reverse=True)
-        shortlist = shortlist[:max_items]
+        if max_items > 0:
+            shortlist = shortlist[:max_items]
         budget.step("Model triage complete", detail=f"{len(shortlist)} shortlisted (read/skim) of {len(triaged)}")
 
         # Stage 3: morning write-up (1 plain-text call, no tools; DB titles/links inserted by code)
@@ -1162,7 +1196,8 @@ def run_digest(
             today, shortlist, overview, prose_by_id, flagged_items, allowed_urls
         )
 
-        # Save outputs: (a) digests table, (b) ~/.ml_researcher/digests/YYYY-MM-DD.md, (c) chat thread
+        # Save outputs: (a) items + digests tables, (b) ~/.ml_researcher/digests/YYYY-MM-DD.md, (c) chat thread
+        upsert_items(conn, clean_items + flagged_items)
         out_dir = digests_dir or DIGESTS_DIR
         private_dir(out_dir)
         report_path = out_dir / f"{today}.md"
@@ -1263,7 +1298,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="Run the Nightly Digest now")
     p_run.add_argument("--dry-run", action="store_true", help="Fetch and pre-filter only (0 model calls)")
-    p_run.add_argument("--max-items", type=int, default=None, help="Override max_items for this run (1-30)")
+    p_run.add_argument("--max-items", type=int, default=None, help="Override max_items for this run (0 = no limit)")
 
     p_show = sub.add_parser("show", help="Print a saved digest Markdown report")
     p_show.add_argument("--date", default="", help="Digest date (YYYY-MM-DD); defaults to latest")
