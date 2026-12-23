@@ -362,6 +362,21 @@ def search_my_code(query: str, top_k: int = 5, language: str = "") -> dict:
         return {"status": "error", "message": str(e)}
 
 
+def find_in_my_code(text: str, whole_word: bool = True, max_results: int = 30) -> dict:
+    """Find every line that contains an exact name or text in the user's own code, as the files are on disk now.
+    Use it for where a name is defined, called or used; use search_my_code to search by meaning.
+
+    Args:
+        text: the exact text, matched literally and case-sensitively, e.g. 'apply_rope' or 'optimizer.step('.
+        whole_word: True matches 'fit' but not 'fitted'; False also matches inside longer names.
+        max_results: most matching lines to return (1-30); total_matches always counts all of them.
+    """
+    try:
+        return {"status": "ok", **codeindex.find_text(text, whole_word, max_results)}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
 def github_search(query: str, max_results: int = 5) -> dict:
     """Search GitHub repositories for implementations of an ML idea.
 

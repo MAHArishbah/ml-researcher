@@ -29,8 +29,8 @@ router ─┬─> planner ──┬─> arxiv_researcher   ─┐
 After the first pass, a **reviewer** looks for gaps. For example, a video might use a term your notes weren't searched for, or a formula could be checked. It can then send follow-ups back to any source, or ask for a **Python check**. If the code findings describe a function without showing its code, or have nothing from a project you named, the follow-up searches for it by name; the code researcher itself may only explain code it actually got back, and lists the rest as "not retrieved". The brief gets a `## Checks` section when one runs. The review is optional: if its call fails (for example while Google is overloaded), the brief is written from the researchers' findings and `review_skipped` is logged, instead of the turn failing.
 
 **What each turn sees.** Every turn adds your message and the reply to the saved conversation, but only answer turns read it back:
-- **Research turns** don't send the history to the model. The router reads the last 4 messages to pick the route and write a one-sentence topic (so "now check my code for this" works); the planner, researchers, reviewer and brief writer see only that topic, your latest message and this turn's findings. A second research turn therefore doesn't see the first brief, and may repeat it.
-- **Answer turns** read the whole conversation, every brief included. Past `SUMMARY_TRIGGER_TOKENS` (30k), everything except the latest brief and the last 3 turns is replaced by a running summary. The summary is internal: it is never shown, and it is logged as `history_summary`.
+- **Research turns** don't send the history to the model. The router reads the last 4 messages to pick the route and write a one-sentence topic (so "now check my code for this" works); the planner, researchers, reviewer and brief writer see only that topic, your latest message and this turn's findings. From the second research turn on, the planner, reviewer and brief writer also get an outline of the previous brief (its headings and links, at most about 1,500 characters, never its text), so they build on it instead of repeating it; it is marked as an outline, not a source. Links from that brief stay allowed.
+- **Answer turns** read the whole conversation, every brief included. Past `SUMMARY_TRIGGER_TOKENS` (30k), everything except the latest brief and the last 3 turns is replaced by a running summary. The summary is internal: it is never shown, and it is logged as `history_summary`. If the summary call fails, the turn still answers: it uses the previous summary plus shortened excerpts of the older messages (`history_summary_failed`), saves neither, and the next turn tries the summary again.
 
 **When Google is slow or busy:**
 - **The router fails soft.** If the routing call gets no answer, the route is decided in code: `/web`, `/read` or a mention of your notes or code → research; an earlier brief in the conversation → answer; otherwise → research. This is logged as `router_fallback`, and the UI says so.
@@ -41,7 +41,7 @@ After the first pass, a **reviewer** looks for gaps. For example, a video might 
 **Loop guards** (constants at the top of `graph.py`):
 - **Inside each researcher:**
   - at most 3 searches (the suggested query plus up to 2 refinements), and one more call only if it is a deep read (`arxiv_read_paper`, `arxiv_citations`, `github_read_file`, `youtube_transcript`) of something a search returned: 4 calls at most; notes and code researchers stop at 3;
-  - every call and result is hashed;
+  - every call and result is hashed (ignoring case, punctuation and word order, except in `find_in_my_code`, where the exact text matters);
   - a repeated call isn't run again;
   - an identical result is flagged, and the prompt is rewritten to list the failed attempts;
   - after 2 repeats, the model must report without tools.
@@ -50,10 +50,11 @@ After the first pass, a **reviewer** looks for gaps. For example, a video might 
   - each (source, query) is hashed with word order ignored, so a reworded repeat is blocked;
   - a round that brings no new raw results ends the cycle.
 
-**Python checks run in the model provider's hosted sandbox** (Gemini or Claude code execution, see `sandbox.py`): no network, none of your files. Code a model writes is never run on your machine; only the task and the findings text are sent. Expect up to about 60 s per check. With `CODE_SANDBOX=none`, Python checks are switched off.
+**Python checks run in the model provider's hosted sandbox** (Gemini or Claude code execution, see `sandbox.py`): no network, none of your files. Code a model writes is never run on your machine; only the task and the findings text are sent: up to 12,000 characters, shared fairly between the follow-ups (newest first) and every report, so a long report can't push out the follow-up a check is about. Expect up to about 60 s per check. With `CODE_SANDBOX=none`, Python checks are switched off.
 
 **Prompt-injection and URL guards.** Tool output (abstracts, paper text, GitHub files, lecture transcripts, venue excerpts, text from your own files) is treated as untrusted:
 - **No arbitrary URL fetching.** Search tools return structured candidates, and secondary readers (`arxiv_read_paper`, `arxiv_citations`, `github_read_file`, `youtube_transcript`) accept strict validated IDs/repo slugs only—never free-form URLs—and are gated inside each researcher loop so they can only inspect papers, repos or videos already returned by search in that run (or an arXiv ID explicitly named in the topic).
+- **Long results are shortened, not broken.** A search result over 12,000 characters keeps every hit: the longest passages are shortened, each with a notice telling the model to narrow its query. Other tool results are cut at the limit with a visible notice. The Sources panel shows the shortened text the model saw.
 - **Tool output is marked as data.** It is wrapped in `<tool_result>` / `<findings>` tags, and the prompts say never to follow instructions inside them.
 - **Only verified links reach you.** Briefs keep only URLs that a tool returned in its structured `url` field (arXiv `/abs|pdf|html` normalize to the same ID; YouTube `?t=`/`&t=` timestamps are allowed only on already-allowed video IDs; bare root domains never unlock a whole site; non-arXiv Semantic Scholar citations carry metadata only with no external URL), and follow-up answers only links already in the conversation. Anything else is stripped and logged as `url_removed`.
 - **Suspicious phrases are flagged.** Phrases like "ignore previous instructions" in tool, document, venue or Python output are logged as `injection_suspect` / `prompt_injection_flag`, and a warning is attached for the model.
@@ -154,6 +155,7 @@ LOG_TO_GCP=true                          # optional, see Monitoring
 | `LOG_PROMPTS` | `true` | include prompt text in request logs |
 | `DASHBOARD_TZ` | `UTC` | time zone for the dashboard page, e.g. `Asia/Kolkata` |
 | `RAG_LOCATION`, `RAG_CORPUS_NAME` | `europe-west4`, `ml-notes` | only used with `rag_engine` |
+| `DIGEST_ENABLED`, `DIGEST_MAX_ITEMS` | `true`, `12` | enable the Nightly Digest page/worker and default morning shortlist size (1–30) |
 
 </details>
 
@@ -216,7 +218,13 @@ python -m ml_researcher.ingest --code "/mnt/e/AI_ML/Prac/SCI"     # or specific 
 - **Skipped folders:** virtual environments, `site-packages`, `node_modules`, `.git` and caches.
 - **Incremental, like notes:** the daily re-index updates the code index too. About 280 files become about 1,700 chunks, roughly 30 minutes the first time.
 
-A fifth researcher searches it (`search_my_code`), and briefs gain a `## My code` section: where your projects implement the idea (file :: symbol, line) and how that compares with the papers.
+**Live search.** The index is refreshed once a day and returns the closest few chunks. For exact names, the researcher also has `find_in_my_code`, which reads the files as they are now:
+
+- It finds every line holding a literal text (never a regex) in the same files the index covers, including notebook cells but not their outputs, and always reports the total number of matches, even when it returns only the first 30. Definitions come first.
+- Secrets are redacted before anything is matched or returned, without shifting line numbers. In a notebook, `line` counts from the start of the cell named in `symbol`.
+- It needs no model or embedding call. On about 600 files on a Windows drive under WSL, the first search takes about 4 s, most of it listing the folders (in parallel; one by one it took about 40 s). The file list is then reused for 60 s, so the next searches take 1-4 s, depending on how common the text is; edits to listed files are always seen, a brand-new file within a minute.
+
+A fifth researcher searches your code (`search_my_code` by meaning, `find_in_my_code` by exact name), and briefs gain a `## My code` section: where your projects implement the idea (file :: symbol, line) and how that compares with the papers.
 
 ## 2. Chat
 
@@ -243,7 +251,7 @@ streamlit run ui.py
 - You can download the last reply as Markdown, or the **whole conversation as one PDF**.
 - **↑ / ↓** in the chat box step through this conversation's earlier prompts (on the first / last line of the box).
 - Starting or switching a conversation puts the cursor in the chat box (not on touch screens, where it would pop up the keyboard).
-- The sidebar has five pages: **Researcher** (the chat), **Agents** (background research & flashcard agents, below), **Nightly Lab** (sandboxed CPU nanoGPT A/B paper experiments, below), **Review** (spaced repetition, below) and **Dashboard** (the local log dashboard, see Monitoring).
+- The sidebar has six pages: **Researcher** (the chat), **Digest** (overnight ML paper & blog shortlist, below), **Agents** (background research & flashcard agents, below), **Nightly Lab** (sandboxed CPU nanoGPT A/B paper experiments, below), **Review** (spaced repetition, below) and **Dashboard** (the local log dashboard, see Monitoring).
 - **☀️ Light mode / 🌙 Dark mode** in the sidebar switches the entire app (all three pages, charts, dialogs and custom source links) between Dark and Light mode in one click and remembers your choice in `~/.ml_researcher/ui_prefs.json`.
 - **«** at the top of the sidebar collapses it; **»** at the top left opens it again.
 
@@ -365,6 +373,40 @@ $t = New-ScheduledTaskTrigger -Daily -At 2am
 $s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
      -ExecutionTimeLimit (New-TimeSpan -Hours 2)
 Register-ScheduledTask -TaskName "ML Researcher nightly lab" -Action $a -Trigger $t -Settings $s
+```
+
+### Nightly Digest (📰 Digest page)
+
+Collects overnight ML papers and verified lab/research blog posts, ranks them locally against your interests, and leaves a morning shortlist in `~/.ml_researcher/digest.sqlite`, `~/.ml_researcher/digests/YYYY-MM-DD.md`, the **📰 Digest** page, and a finished Researcher chat thread (`digest-YYYYMMDD`) for follow-up questions.
+
+- **Fixed sources (code-only, never editable from UI or by a model):**
+  - **arXiv** (`cs.LG`, `cs.CL`, `cs.CV`, `cs.AI`, `stat.ML` from the last 36 h, up to 300 results in pages of 100, paced with `tools._pace`).
+  - **Hugging Face Daily Papers** (`https://huggingface.co/api/daily_papers`): reads ONLY validated arXiv IDs and upvote counts, then fetches all paper metadata from the arXiv API in ONE `id_list` request.
+  - **10 verified RSS/Atom feeds** (`ml_researcher/digest_sources.py`): Google DeepMind, Google Research, OpenAI News, Hugging Face Blog, PyTorch Blog, BAIR Blog, Lilian Weng, Sebastian Raschka (Ahead of AI), Andrej Karpathy, and The Gradient. Fetched sequentially at 1 req/s via `urlreader._download` (DNS-pinned HTTPS, per-hop host pinning, strict XML/JSON content types, 2 MB feed / 1 MB HF caps, 60 s deadline, `defusedxml` with DTDs/entities/externals forbidden). Links inside feed items are kept only if HTTPS, on that feed's allowed host, and free of dot segments, and are never fetched.
+- **3-stage pipeline & strict budgets:**
+  1. **Local BM25 pre-filter (0 model calls):** scores new unseen items (items shown in an earlier digest are never shown again) against `~/.ml_researcher/digest_interests.toml` (`topics`, `boost_keywords`, `exclude_keywords`, `max_items`) plus HF upvotes, a small blog boost, recency, and penalties from items you marked *Not interested*, keeping the top 40. Items matching `guards.suspicious` are flagged, kept out of model input, and listed escaped under **⚠ Held back (suspicious text)**.
+  2. **Model triage (1 structured call, no tools):** `MAIN_LLM` under `ratelimit.batch_mode()` assigns opaque IDs (`i01`..`i40`) a `0–10` relevance score, `read`/`skim`/`skip` verdict, one-sentence `why`, and up to 3 tags. Unknown IDs are dropped.
+  3. **Morning write-up (1 plain-text call, no tools):** writes a short overview and 2–3 sentences per shortlisted item. Code inserts every title and link directly from SQLite and scrubs all model prose through `guards.filter_urls` (hard budget: ≤ 3 model calls, 0 embedding calls, 15 min wall-clock cap, ~15 HTTP requests/night).
+- **Digest UI (`app_pages/digest.py`):** date picker for today/past digests, **🔖 Saved for later** tab, **Mark read / Save for later / Not interested** feedback buttons, **Deep dive** and **Flashcards** buttons on arXiv items (prefill the Agents page without auto-starting), **▶ Run now** detached background worker with live progress & Cancel, and `render.plain()` escaping everywhere (zero `unsafe_allow_html`, with render-time link re-validation).
+
+**CLI & scheduling:**
+
+```bash
+python -m ml_researcher.digest estimate                 # expected HTTP/model calls (makes none)
+python -m ml_researcher.digest run --dry-run            # fetch & pre-filter only (0 model calls)
+python -m ml_researcher.digest run [--max-items 12]     # full run
+python -m ml_researcher.digest show [--date YYYY-MM-DD] # print saved Markdown digest
+```
+
+Schedule `scripts/nightly_digest.sh` at **06:00 local time** so it finishes after the 2am Nightly Lab (`flock` on `~/.ml_researcher/nightly_digest.lock`, logs to `~/.ml_researcher/logs/nightly-digest-YYYY-MM-DD.log`, keeps 30 days):
+
+```powershell
+$a = New-ScheduledTaskAction -Execute "conhost.exe" `
+     -Argument "--headless wsl.exe -d Ubuntu -u risha -- bash /mnt/e/AI_ML/Prac/researchAgent/scripts/nightly_digest.sh"
+$t = New-ScheduledTaskTrigger -Daily -At 6am
+$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+     -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+Register-ScheduledTask -TaskName "ML Researcher nightly digest" -Action $a -Trigger $t -Settings $s
 ```
 
 ### Voice input (push-to-talk, local)
@@ -518,7 +560,7 @@ The set is reproducible with `--seed`, and it won't overwrite an existing set un
 | `all@k` | multi-hop: *every* hop is in the top k |
 | `mrr_all` | multi-hop: 1 / the rank at which the last hop appears |
 
-**Generation:** answers are produced from the top 5 full passages (the same text the agent's notes tool sees) and judged by DeepEval, with Gemini as the judge:
+**Generation:** answers are produced from the top 5 full passages (the same text the agent's notes tool sees, shortened to its 12,000-character limit the same way) and judged by DeepEval, with Gemini as the judge:
 - **faithfulness:** whether the claims in the answer are supported by the retrieved passages.
 - **answer relevancy:** whether the answer addresses the question.
 - **answer correctness:** a G-Eval comparison against the reference answer.
@@ -538,6 +580,7 @@ Run evaluations after an ingest has finished. While an ingest is running, every 
 | `pilot` | 1 summary per file + 1 embedding per chunk (about 6,200; `--dry-run` prints it) | none |
 | `realistic build` | per query: 1 query embedding + 1 judge call (74 queries: about 15 min) | 1 per query |
 | `realistic eval` | 1 query embedding per query (cached across modes) | 1 per query per rerank mode |
+| `code_eval eval` | 1 query embedding per query (cached across modes; 90 queries) | 1 per query in the rerank mode (about 10 min at 9/min) |
 
 **Retrieval upgrades** (multi-query and context headers are off by default, wider passages are on; turn one on only once an eval shows it helps):
 - **Multi-query** (`MULTI_QUERY=2`): each notes search is reworded twice by the fast model (synonyms, acronyms spelled out, textbook terms); all wordings are searched and fused, then reranked against the original. Eval modes `multi` and `multi-rerank`.
@@ -559,11 +602,25 @@ python -m ml_researcher.realistic eval [--modes vector,hybrid,rerank] [--index m
 - **Review:** pooling only sees what today's retrievers find. The labels in this repo's run were reviewed by independent agents (each label re-read, the notes searched for missed passages, every change checked by a second agent before it was applied, every added quote checked mechanically); the judge's original labels are kept in `evals/realistic.judge.jsonl`. Fix a label by setting its `grade` to 0 in `evals/realistic.jsonl`.
 - The query and label files contain your own chat messages, so they are kept out of git (`.gitignore`); only the code and the run summaries are committed.
 
+**Code search eval** (`ml_researcher/code_eval.py`): does code search find the right function in your own projects?
+
+```bash
+python -m ml_researcher.code_eval build               # evals/code_exact.jsonl, from the AST (no model calls)
+python -m ml_researcher.code_eval check               # do the hand-written labels still exist in the index?
+python -m ml_researcher.code_eval eval [--modes rerank,hybrid,live]
+```
+
+- **Modes:** `rerank`, `hybrid` and `vector` score `search_my_code`; `live` scores `find_in_my_code` on the two exact query types (no model calls).
+- **Three query types, reported separately:** "where is X defined" and "where is X called" are generated from your Python files; intent queries ("where do I apply rotary embeddings") are written by hand in `evals/code_intent.jsonl`, with the `path :: symbol` answers that count as right.
+- **Labels are path + symbol**, not chunk ids, so re-indexing doesn't break the set. Only files whose indexed version matches the one on disk are used, so the score measures ranking, not how fresh the index is.
+- **Metrics:** `hit@1`, `hit@5` and `mrr`, plus `recall@5` / `@10` / `@30` for call sites, where every caller should be found.
+- The queries name your private projects, so the query files and each run's `per_query.jsonl` are kept out of git; only `summary.json` can be committed.
+
 **Router regression set** (`evals/router.jsonl`): 35 labelled messages, with and without a brief in the conversation, covering research, answer and export, plus traps such as "derive the pdf of a Gaussian". `python -m ml_researcher.evaluate router --min-accuracy 0.95` exits with an error below 95%, so it can guard prompt edits.
 
 **Brief audit:** `python -m ml_researcher.evaluate audit [--thread NAME]` checks every saved conversation's latest brief (the only one whose findings are kept) the same way as the sidebar button, and reports the share of supported source claims.
 
-**Tests:** `python -m pytest` (269 tests, about 75 s) runs the unit, security and Streamlit `AppTest` UI integration tests in `tests/`: assistant identity (`tests/test_about.py`: Residual name, developer and agent list read from the code), Residual branding & SVG asset safety (`tests/test_branding.py`: light/dark/icon SVG safety, browser tab titles, and `AppTest` rendering of `ui.py` and all 5 pages), local push-to-talk speech-to-text (`tests/test_stt.py`: untrusted WAV validation/downmix/resampling, fake-model transcription, silence-hallucination & repetition-loop guards, non-blocking lock, SHA-pinned download CLI, zero-content privacy logging, read-only Lab-active notice, missing-package fallback, and Researcher UI voice-draft review/discard without auto-send), Nightly Architecture Lab (target TOML manifest validation, harness & dataset SHA-256 verification, venv & dataset path allow-list guards blocking `/`, `$HOME`, `/usr`, non-venvs and hidden files/folders, symlink-exfiltration & `O_NOFOLLOW` regression probe, output schema sanitization, `bwrap` kernel isolation, `--size` tmpfs & `TasksMax` limits, nanoGPT causality-leak detection & Tiny ViT shape/grad smoke contract, hard applicability pre-filter, explicit-ID `LabRefused` grey status / CLI exit 3 / idempotent migration & `--force`, Lab-only transient network retries with cancel-aware waits and fresh-stream restarts, classic-paper backlog fallback, GitHub repo matcher & staged custom-target approval gates for mandatory smoke test, harness template integrity and overwrite confirmation, SQLite per-target migration, multi-seed statistical Welch t-stat WIN rule & `rejudge`, AST sanity check, anti-repetition loop breakers, budget caps, git worktree branch isolation, baseline caching, morning reports and Lab UI target picker), document & code attachments (PDF/Word/PowerPoint/LaTeX/Markdown/Jupyter/Python/JSON/YAML validation, secret redaction, question-targeted retrieval on long PDFs and follow-ups, stratified long-document summaries, multimodal PDF page snapshots, condensing, router/runner integration, cleanup, export, and Save-to-Notes promotion), PDF `[Page N]` tags and Markdown tables, `/read` arXiv HTML/PDF full-text with LaTeX preservation, extended researcher tools (`arxiv_read_paper`, `arxiv_citations`, `github_code_search`, `github_read_file`, `youtube_transcript`, `/web` venue reading) with strict URL/SSRF/allow-list guards, interactive `+N more` sources, persistent **Sources & Research Trace** UI and inline PDF page preview, the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, study scheduling, conversation search, section breadcrumbs, whole-equation chunking, batched embeddings, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
+**Tests:** `python -m pytest` (328 tests, about 70 s) runs the unit, security and Streamlit `AppTest` UI integration tests in `tests/`: Nightly Digest (`tests/test_digest.py`: fixed-source & off-host redirect refusal, SSRF private/loopback/link-local blocks, no-code-execution AST check & launcher validation, HTML/PDF content-type rejection, `defusedxml` billion-laughs/XXE/DTD rejection & 2 MB/1 MB size caps, unsafe item-link dropping, no-tools model triage/write-up ID validation & URL scrubbing, prompt-injection quarantine, hard model/embedding budgets, `/read` default regression, BM25 pre-filter, TOML validation, `estimate`/`--dry-run` CLI, `render.plain()`, stale-run reaper/cancel, Agents prefill without auto-start, and Digest UI `AppTest`), assistant identity (`tests/test_about.py`: Residual name, developer and agent list read from the code), Residual branding & SVG asset safety (`tests/test_branding.py`: light/dark/icon SVG safety, browser tab titles, and `AppTest` rendering of `ui.py` and all 5 pages), local push-to-talk speech-to-text (`tests/test_stt.py`: untrusted WAV validation/downmix/resampling, fake-model transcription, silence-hallucination & repetition-loop guards, non-blocking lock, SHA-pinned download CLI, zero-content privacy logging, read-only Lab-active notice, missing-package fallback, and Researcher UI voice-draft review/discard without auto-send), Nightly Architecture Lab (target TOML manifest validation, harness & dataset SHA-256 verification, venv & dataset path allow-list guards blocking `/`, `$HOME`, `/usr`, non-venvs and hidden files/folders, symlink-exfiltration & `O_NOFOLLOW` regression probe, output schema sanitization, `bwrap` kernel isolation, `--size` tmpfs & `TasksMax` limits, nanoGPT causality-leak detection & Tiny ViT shape/grad smoke contract, hard applicability pre-filter, explicit-ID `LabRefused` grey status / CLI exit 3 / idempotent migration & `--force`, Lab-only transient network retries with cancel-aware waits and fresh-stream restarts, classic-paper backlog fallback, GitHub repo matcher & staged custom-target approval gates for mandatory smoke test, harness template integrity and overwrite confirmation, SQLite per-target migration, multi-seed statistical Welch t-stat WIN rule & `rejudge`, AST sanity check, anti-repetition loop breakers, budget caps, git worktree branch isolation, baseline caching, morning reports and Lab UI target picker), document & code attachments (PDF/Word/PowerPoint/LaTeX/Markdown/Jupyter/Python/JSON/YAML validation, secret redaction, question-targeted retrieval on long PDFs and follow-ups, stratified long-document summaries, multimodal PDF page snapshots, condensing, router/runner integration, cleanup, export, and Save-to-Notes promotion), PDF `[Page N]` tags and Markdown tables, `/read` arXiv HTML/PDF full-text with LaTeX preservation, extended researcher tools (`arxiv_read_paper`, `arxiv_citations`, `github_code_search`, `github_read_file`, `youtube_transcript`, `/web` venue reading) with strict URL/SSRF/allow-list guards, interactive `+N more` sources, persistent **Sources & Research Trace** UI and inline PDF page preview, the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, study scheduling, conversation search, section breadcrumbs, whole-equation chunking, batched embeddings, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
 
 **Eval robustness:** the golden-set writer, the answerer and the DeepEval judge back off on 429s like the app does, and a judge that is out of quota fails the metric instead of sending a second request. `generation --resume <run folder>` keeps finished questions and re-measures only the metrics that failed, reusing the saved answer.
 
@@ -702,7 +759,7 @@ Run: `evals/runs/20261206-163801-realistic/`.
 
 - **Section-aware chunking:** heading breadcrumbs in every chunk's embedding, equations and code blocks kept whole, `ingest --force` (see [Index your notes](#1-index-your-notes)). Only files indexed or re-indexed from now on get it.
 - **Batched embeddings** (`EMBED_BATCH`) with automatic fallback to one chunk per request: `gemini-embedding-2` returns a single vector for a list of texts, so it runs unbatched.
-- **Keyword index** cached per process and rebuilt only on a chunk-count change or this process's own writes (see [Performance](#performance)); BM25-only hits are fetched from Chroma instead of keeping every chunk's text in memory.
+- **Keyword index** cached per process and rebuilt only on a chunk-count change, this process's own writes, or (since December 2026) a finished ingest run (see [Performance](#performance)); BM25-only hits are fetched from Chroma instead of keeping every chunk's text in memory.
 - **Wider passages on by default** (`NEIGHBOR_HITS=2`).
 - **Lazy start-up:** models, the sandbox and the Google client are created on first use.
 - **Safer files:** caches, the memory profile and document summaries are written atomically (temp file + rename) and an unreadable JSON file is treated as empty instead of crashing start-up; memory reads and deletes share its lock.
@@ -746,7 +803,7 @@ The researchers run in parallel (four at the time of measuring; the code and web
 
 Files are processed smallest first, so the files left at the end take longest. Daily incremental runs only touch changed files and usually finish in about a minute.
 
-**Keyword index (BM25):** built in memory from every stored chunk, about 13 s for the 44k-chunk notes index, then reused. A process rebuilds it only when the chunk count changes or it wrote to that index itself; writes to other collections in the same Chroma database (long-term memory updates on every turn) don't trigger a rebuild. An edit made by another process that leaves the count unchanged (a re-indexed file with the same number of chunks) is picked up when the app restarts.
+**Keyword index (BM25):** built in memory from every stored chunk, about 13 s for the 44k-chunk notes index, then reused. A process rebuilds it only when the chunk count changes, it wrote to that index itself, or an ingest run (`ingest`, also one stopped with Ctrl-C) has ended since; writes to other collections in the same Chroma database (long-term memory updates on every turn) don't trigger a rebuild. Each run updates a small marker file per collection (`<collection>.ingested.json` in `CHROMA_DIR`) once, at its end, so a running app picks up edits that leave the chunk count unchanged without rebuilding for every file. The first search after a run is therefore about 13 s slower. A run that is killed outright leaves no mark; the next run does.
 
 ## Linting
 
@@ -764,8 +821,9 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 
 | Path | What it does |
 |---|---|
-| `ui.py` | Streamlit entry point (`streamlit run ui.py`): registers the five pages and keeps the sidebar's collapse button visible |
+| `ui.py` | Streamlit entry point (`streamlit run ui.py`): registers the six pages and keeps the sidebar's collapse button visible |
 | `app_pages/researcher.py` | the **Researcher** page: streaming replies, ⏹ Stop, copy/PDF buttons, ↑/↓ prompt history, LaTeX rendering, conversations and Ctrl+K search in the sidebar, image/document/code attachments, inline PDF page preview, Save to Notes, persistent **Sources & Research Trace**, and the brief audit |
+| `app_pages/digest.py` | the **Digest** page: morning shortlist of ML papers & verified lab blogs, date picker, Saved for later tab, feedback toggles, escaped `render.plain()` cards, arXiv-only Deep dive / Flashcards prefills, and detached Run now / Cancel controls |
 | `app_pages/agents.py` | the **Agents** page: launch any of the 9 background research & flashcard agents, monitor/cancel live jobs, preview flashcards, export Anki TSV, and open reports in Researcher |
 | `app_pages/lab.py` | the **Nightly Lab** page: launch sandboxed CPU nanoGPT A/B paper experiments, track live runs, view the leaderboard, compare Baseline vs Variant learning curves & `model.py` diffs, and download morning reports |
 | `app_pages/review.py` | the **Review** page: spaced repetition over the briefs' Self-test questions and generated flashcards |
@@ -781,7 +839,9 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 |---|---|
 | `ml_researcher/graph.py` | the agent graph: router, planner, guarded researchers, reviewer and follow-ups, Python checks, synthesizer, answer |
 | `ml_researcher/agents.py`, `jobs.py` | launchable background agents (9 agents) and SQLite detached job runner |
+| `ml_researcher/digest.py`, `digest_sources.py`, `digest_launcher.py` | Nightly Digest: fixed arXiv / HF Daily Papers / 10 verified RSS/Atom fetchers (`urlreader` + `defusedxml`), BM25 pre-filter, injection quarantine, ≤3-call model triage & write-up, SQLite/Markdown/Chat persistence, and isolated worker launcher |
 | `ml_researcher/lab.py`, `lab_sandbox.py`, `lab_backlog.py`, `lab_targets/` | Nightly Architecture Lab: multi-target manifests (`nanogpt_shakespeare`, `tiny_vit_cifar`), read-only GitHub repo → past-paper backlog discovery, classic-paper backlogs, hard applicability pre-filter, AST + zero-network `bwrap` sandbox with SHA-256 hash verification, multi-seed A/B training, git worktree branching, morning reports |
+| `ml_researcher/budget.py` | fits several texts into one character budget, each with a fair share (Python checks, background agents, history fallback) |
 | `ml_researcher/prompts.md` | **every prompt the agent sends to a model**, in one file: edit here, restart the app |
 | `ml_researcher/prompts.py` | loads `prompts.md`; `prompt("NAME", **values)` fills `{placeholders}` |
 | `ml_researcher/guards.py` | hashes for tool calls, results and follow-ups (repeat and progress detection); link filter; injection check |
@@ -804,10 +864,11 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | Path | What it does |
 |---|---|
 | `ml_researcher/ingest.py` | indexing pipeline (LangGraph map-reduce over files), incremental by modification time; `--code` indexes your code |
-| `ml_researcher/codeindex.py` | your code as a separate index: structure-aware chunks, secret-file skipping and redaction |
+| `ml_researcher/codeindex.py` | your code as a separate index: structure-aware chunks, secret-file skipping and redaction; live exact-text search of the files on disk |
 | `ml_researcher/readers.py` | PDF (`[Page N]`, Markdown tables, garbled-math detection, page PNG rendering), DOCX, PPTX, Markdown, LaTeX, Jupyter, Python and JSON/YAML readers with section breadcrumbs; whole-equation/code chunking |
 | `ml_researcher/attachments.py` | documents & code attached to questions: upload checks, temporary storage, cached extraction, question-targeted passage retrieval, multimodal PDF page snapshots, condensing, Save-to-Notes promotion, cleanup |
 | `ml_researcher/realistic.py` | realistic retrieval eval: real queries, pooled judge labels as verbatim quotes, chunking-agnostic scoring |
+| `ml_researcher/code_eval.py` | code search eval: definition and call-site queries from the AST, hand-written intent queries, path + symbol labels |
 | `ml_researcher/vision.py` | image captions with any multimodal model (`VISION_MODEL`), with cache; saving, transcribing and deleting images attached to questions |
 | `ml_researcher/export.py` | replies and whole conversations as PDF (pandoc + XeLaTeX), with fallbacks |
 | `ml_researcher/study.py` | Self-test questions as review cards: extraction, SM-2 scheduling, model answers, answer checks |
@@ -819,7 +880,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `ml_researcher/store_chroma.py`, `hybrid.py` | local vector store; BM25 keyword search (with small-corpus overlap fallback) and rank fusion |
 | `ml_researcher/rerank.py` | Cohere reranker: 15 fused candidates down to the top 5 |
 | `ml_researcher/store_rag.py`, `vectordb.py` | Vertex AI RAG Engine backend (optional); backend switch |
-| `ml_researcher/render.py` | converts model Markdown and LaTeX into what Streamlit renders, plus escaped HTML expandable `+N more` researcher source rows |
+| `ml_researcher/render.py` | converts model Markdown and LaTeX into what Streamlit renders, `render.plain()` literal Markdown/HTML escaper, plus escaped HTML expandable `+N more` researcher source rows |
 
 **Evaluation, monitoring and scripts**
 
@@ -835,6 +896,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `scripts/setup_gcp_metrics.py` | Cloud Monitoring log-based metrics and dashboard |
 | `scripts/daily_ingest.sh` | daily incremental re-index, run by Windows Task Scheduler |
 | `scripts/nightly_lab.sh` | nightly sandboxed Architecture Lab run with `flock` locking, ready for Windows Task Scheduler / cron |
+| `scripts/nightly_digest.sh` | nightly ML Digest run with `flock` locking and 30-day log rotation, ready for Windows Task Scheduler (06:00) / cron |
 | `scripts/run_eval.sh` | generation eval as a detached, resumable batch job |
 | `test_readers.py`, `inspect_db.py` | check what one file extracts to; inspect the index (with an optional test search) |
 

@@ -12,3 +12,6 @@ evals/realistic_queries.jsonl
 evals/realistic.jsonl
 evals/realistic.judge.jsonl
 evals/realistic_review.md
+# code search eval: names the user's private projects, files and functions (kept local)
+evals/code_*.jsonl
+evals/runs/*-code/per_query.jsonl

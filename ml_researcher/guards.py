@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlparse
 
 _WORD = re.compile(r"[a-z0-9]+")
 _STRUCTURED_TOOLS = {"arxiv_search", "github_search", "github_code_search"}
+_EXACT_TOOLS = {"find_in_my_code"}        # literal search: `x_t` and `t x` are different questions
 _STRUCT_TOKEN = re.compile(r'[\w-]+:"[^"]*"|"[^"]*"|[^\s(),;]+')
 
 
@@ -32,8 +33,9 @@ def normalize_structured_query(text: str) -> str:
 
 
 def call_key(tool: str, args: dict) -> str:
-    """Identity of a tool call, with string arguments normalised."""
-    norm = normalize_structured_query if tool in _STRUCTURED_TOOLS else normalize_query
+    """Identity of a tool call, with string arguments normalised (kept as they are for exact-text tools)."""
+    norm = (str if tool in _EXACT_TOOLS else
+            normalize_structured_query if tool in _STRUCTURED_TOOLS else normalize_query)
     return digest([tool, {k: norm(v) if isinstance(v, str) else v for k, v in args.items()}])
 
 

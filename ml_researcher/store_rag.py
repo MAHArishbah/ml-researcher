@@ -49,6 +49,10 @@ def delete_paths(paths) -> None:
             rag.delete_file(name=f.name)
 
 
+def mark_ingested() -> None:
+    """Nothing to do: RAG Engine is searched remotely, so no process keeps its own keyword index."""
+
+
 def upsert_file(p: Path, mtime: float) -> int:
     delete_paths([str(p)])
     src, tmp = p, None

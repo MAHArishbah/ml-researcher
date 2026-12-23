@@ -78,7 +78,7 @@ def _check_host(url: str) -> str:
     return str(sorted(ips, key=lambda ip: ip.version)[0])          # prefer IPv4
 
 
-def _get(url: str, ip: str):
+def _get(url: str, ip: str, headers: dict | None = None):
     """GET pinned to the checked address: TCP goes to `ip`, while SNI, the Host header and certificate
     verification use the URL's hostname. No new DNS lookup happens, so DNS rebinding can't swap the target."""
     parts = urlparse(url)
@@ -86,8 +86,9 @@ def _get(url: str, ip: str):
                                        assert_hostname=parts.hostname, cert_reqs="CERT_REQUIRED",
                                        ca_certs=certifi.where(), timeout=TIMEOUT, retries=False)
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    req_headers = {**(headers if headers is not None else HEADERS), "Host": parts.netloc}
     try:
-        r = pool.urlopen("GET", path, headers={**HEADERS, "Host": parts.netloc}, redirect=False,
+        r = pool.urlopen("GET", path, headers=req_headers, redirect=False,
                          preload_content=False)
     except BaseException:
         pool.close()
@@ -95,6 +96,9 @@ def _get(url: str, ip: str):
     with contextlib.suppress(AttributeError):
         r._mlr_pool = pool                  # one pool per pinned request: _close() shuts it with the response
     return r
+
+
+_DEFAULT_GET = _get
 
 
 def _close(r) -> None:
@@ -108,15 +112,56 @@ def _close(r) -> None:
 
 
 XML_TYPES = ("text/xml", "application/xml")   # YouTube caption tracks; only when a caller opts in
+FEED_TYPES = ("application/rss+xml", "application/atom+xml", "application/xml", "text/xml")
+JSON_TYPES = ("application/json",)
 
 
-def _download(url: str, extra_types: tuple = ()) -> tuple[str, bytes, str]:
+def _host_allowed(url: str, allowed_hosts) -> bool:
+    """True when `url` is https:// and its hostname matches an entry in `allowed_hosts` (exact or subdomain).
+    A backslash or a user@ part is refused: browsers read https://evil.com\\@good.com/ as host evil.com while
+    urlparse says good.com, so such a link could pass this check and still open another site."""
+    if "\\" in (url or ""):
+        return False
+    parts = urlparse(url or "")
+    host = (parts.hostname or "").lower().rstrip(".")
+    if parts.scheme != "https" or not host or "@" in parts.netloc:
+        return False
+    for entry in allowed_hosts:
+        dom = str(entry or "").lower().lstrip(".").rstrip(".")
+        if dom and (host == dom or host.endswith("." + dom)):
+            return True
+    return False
+
+
+def _download(
+    url: str,
+    extra_types: tuple = (),
+    allowed_hosts: set | frozenset | tuple | None = None,
+    max_bytes: int | None = None,
+    headers: dict | None = None,
+    only_extra_types: bool = False,
+) -> tuple[str, bytes, str]:
     """(final url, body, content type) following at most MAX_REDIRECTS hops, each one re-checked and pinned.
-    Accepts HTML/plain text and PDF; `extra_types` (e.g. XML_TYPES) are allowed too, with the HTML size limit."""
+    Accepts HTML/plain text and PDF; `extra_types` (e.g. XML_TYPES, FEED_TYPES, JSON_TYPES) are allowed too
+    (or exclusively when `only_extra_types=True`). When `allowed_hosts` is set, every hop (initial URL and
+    every redirect target) must be https on an allowed host or subdomain. `max_bytes` overrides the default
+    HTML/PDF size cap."""
     deadline = time.monotonic() + TOTAL_SECONDS
     for _ in range(MAX_REDIRECTS + 1):
+        if allowed_hosts is not None and not _host_allowed(url, allowed_hosts):
+            host = (urlparse(url).hostname or "").lower() or "unknown"
+            raise ReadError(f"host {host} is not allowed")
         try:
-            r = _get(url, _check_host(url))
+            ip = _check_host(url)
+            if headers is None:
+                r = _get(url, ip)
+            else:
+                try:
+                    r = _get(url, ip, headers=headers)
+                except TypeError:
+                    if _get is _DEFAULT_GET:
+                        raise
+                    r = _get(url, ip)
         except urllib3.exceptions.HTTPError as e:
             raise ReadError(f"connection failed: {type(e).__name__}") from None
         try:
@@ -129,21 +174,25 @@ def _download(url: str, extra_types: tuple = ()) -> tuple[str, bytes, str]:
             if r.status != 200:
                 raise ReadError(f"HTTP {r.status}")
             ctype = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
-            if ctype not in HTML_TYPES and ctype != "application/pdf" and ctype not in extra_types:
+            if only_extra_types:
+                if ctype not in extra_types:
+                    raise ReadError(f"unsupported content type {ctype or 'unknown'}")
+            elif ctype not in HTML_TYPES and ctype != "application/pdf" and ctype not in extra_types:
                 raise ReadError(f"unsupported content type {ctype or 'unknown'}")
-            limit = MAX_BYTES["pdf" if ctype == "application/pdf" else "html"]
+            limit = max_bytes if max_bytes is not None else MAX_BYTES["pdf" if ctype == "application/pdf" else "html"]
+            limit_label = f"{limit // 1_000_000} MB" if limit >= 1_000_000 else f"{limit} bytes"
             try:
                 declared = int(r.headers.get("Content-Length") or 0)
             except ValueError:                   # malformed header: rely on the streamed size check below
                 declared = 0
             if declared > limit:                 # refuse before downloading
-                raise ReadError(f"larger than {limit // 1_000_000} MB")
+                raise ReadError(f"larger than {limit_label}")
             body = bytearray()
             try:
                 for part in r.stream(64_000):
                     body += part
                     if len(body) > limit:
-                        raise ReadError(f"larger than {limit // 1_000_000} MB")
+                        raise ReadError(f"larger than {limit_label}")
                     if time.monotonic() > deadline:
                         raise ReadError(f"download took longer than {TOTAL_SECONDS} s")
             except urllib3.exceptions.HTTPError as e:

@@ -122,26 +122,29 @@ def main():
         return
     print(f"backend: {VECTOR_BACKEND} | roots: {roots}")
     graph, bar, results = build_ingest_graph(), None, []
-    for update in graph.stream({"roots": roots, "force": args.force}, {"max_concurrency": FILE_WORKERS},
-                               stream_mode="updates"):
-        for node, out in update.items():
-            if node == "discover":
-                counts = Counter(Path(f["path"]).suffix.lower() for f in out["files"])
-                print(f"found {len(out['files'])} files {dict(counts)}")
-            elif node == "plan":
-                print(f"to index {len(out['todo'])} | unchanged {out['skipped']} | "
-                      f"deleted on disk {len(out['gone'])}")
-                bar = tqdm(total=len(out["todo"]), desc="indexing", dynamic_ncols=True)
-            elif node == "index_file":
-                r = out["results"][0]
-                results.append(r)
-                bar.update(1)
-                if r["status"] == "failed":
-                    tqdm.write(f"  failed {Path(r['path']).name}: {r['error']}")
-            elif node == "cleanup":
-                if bar:
-                    bar.close()
-                print(f"removed {out['removed']} deleted files")
+    try:
+        for update in graph.stream({"roots": roots, "force": args.force}, {"max_concurrency": FILE_WORKERS},
+                                   stream_mode="updates"):
+            for node, out in update.items():
+                if node == "discover":
+                    counts = Counter(Path(f["path"]).suffix.lower() for f in out["files"])
+                    print(f"found {len(out['files'])} files {dict(counts)}")
+                elif node == "plan":
+                    print(f"to index {len(out['todo'])} | unchanged {out['skipped']} | "
+                          f"deleted on disk {len(out['gone'])}")
+                    bar = tqdm(total=len(out["todo"]), desc="indexing", dynamic_ncols=True)
+                elif node == "index_file":
+                    r = out["results"][0]
+                    results.append(r)
+                    bar.update(1)
+                    if r["status"] == "failed":
+                        tqdm.write(f"  failed {Path(r['path']).name}: {r['error']}")
+                elif node == "cleanup":
+                    if bar:
+                        bar.close()
+                    print(f"removed {out['removed']} deleted files")
+    finally:                                     # also on Ctrl-C: the files done so far are in the index
+        STORE.mark_ingested()                    # once per run, so running apps refresh their keyword index
 
     s = Counter(r["status"] for r in results)
     print(f"done: ok {s['ok']}, no text {s['empty']}, failed {s['failed']} | "

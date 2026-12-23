@@ -17,6 +17,9 @@ import json
 import logging
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .config import CODE_DIRS
@@ -31,6 +34,11 @@ SKIP_DIRS = {"venv", "env", ".venv", "site-packages", "node_modules", "__pycache
 MAX_BYTES = {".ipynb": 20_000_000}          # notebooks are mostly outputs, which are trimmed
 DEFAULT_MAX_BYTES = 2_000_000
 CODE_CHUNK = 3000                           # characters per chunk (a function rarely needs more)
+WALK_THREADS = 16                           # folders listed / files read at once (waiting on the disk, not the CPU)
+FIND_CHARS = 11000                          # find_text: most characters of hits, below the agent's 12,000 limit
+FIND_LINE_CHARS = 300                       # ... of one line (minified code, data literals)
+FIND_CONTEXT = 2                            # ... lines shown either side of a match
+FILE_LIST_SECS = 60                         # ... how long the list of files (never their text) is reused
 OUTPUT_CHARS = 300                          # notebook output kept per cell
 LANG = {".py": "python", ".ipynb": "python", ".js": "javascript", ".jsx": "javascript", ".ts": "typescript",
         ".tsx": "typescript", ".sh": "shell", ".md": "markdown", ".yaml": "yaml", ".yml": "yaml", ".toml": "toml"}
@@ -59,11 +67,12 @@ def is_secret_file(p: Path) -> bool:
     return bool(_SECRET_FILE.search(p.name))
 
 
-def redact(text: str) -> tuple[str, int]:
-    """Replace secret-looking values with <redacted>. Returns (text, how many were replaced)."""
+def redact(text: str, keep_lines: bool = False) -> tuple[str, int]:
+    """Replace secret-looking values with <redacted>. Returns (text, how many were replaced).
+    keep_lines: a multi-line key leaves its line breaks behind, so later line numbers still match the file."""
     n = 0
     for pat in _SECRETS:
-        text, k = pat.subn("<redacted>", text)
+        text, k = pat.subn(lambda m: "<redacted>" + "\n" * (m[0].count("\n") if keep_lines else 0), text)
         n += k
     hits = 0
 
@@ -79,19 +88,40 @@ def redact(text: str) -> tuple[str, int]:
 
 
 # ---------- walking ----------
+def _list_dir(folder: str) -> tuple[list, list]:
+    """(subfolders to visit, code files) of one folder; like os.walk, linked folders are not followed and an
+    unreadable folder counts as empty."""
+    folders, files = [], []
+    try:
+        with os.scandir(folder) as entries:
+            for e in entries:
+                p = Path(e.path)
+                try:
+                    if e.is_dir():
+                        if not (e.is_symlink() or e.name in SKIP_DIRS or e.name.startswith(".")
+                                or "site-packages" in e.name):
+                            folders.append(e.path)
+                    elif (p.suffix.lower() in CODE_EXTS and not is_secret_file(p) and not e.name.startswith("~$")
+                          and e.stat().st_size <= MAX_BYTES.get(p.suffix.lower(), DEFAULT_MAX_BYTES)):
+                        files.append(p)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return folders, files
+
+
 def walk(root: Path):
-    """Every code file under root, skipping environments, caches, hidden folders and secret files."""
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") and "site-packages" not in d]
-        for f in filenames:
-            p = Path(dirpath) / f
-            if p.suffix.lower() not in CODE_EXTS or is_secret_file(p) or f.startswith("~$"):
-                continue
-            try:
-                if p.stat().st_size <= MAX_BYTES.get(p.suffix.lower(), DEFAULT_MAX_BYTES):
-                    yield p
-            except OSError:
-                pass
+    """Every code file under root, skipping environments, caches, hidden folders and secret files.
+    Folders are listed in parallel: on a Windows drive under WSL each one takes ~20 ms, which adds up to ~40 s
+    one by one for 1,800 folders and ~4 s with threads."""
+    level = [str(root)]
+    with ThreadPoolExecutor(WALK_THREADS) as ex:
+        while level:
+            listed = list(ex.map(_list_dir, level))
+            for _, files in listed:
+                yield from files
+            level = [d for folders, _ in listed for d in folders]
 
 
 def _rel(p: Path) -> str:
@@ -219,6 +249,103 @@ def pieces(p: Path) -> list:
     return out
 
 
+# ---------- live search on disk (no index, no model) ----------
+_files, _files_lock = {"at": 0.0, "paths": []}, threading.Lock()
+
+
+def _code_files() -> list:
+    """Every file under CODE_DIRS. The list is reused for FILE_LIST_SECS, since listing the folders is the slow
+    part; the files themselves are read on every search, so an edit is always seen."""
+    with _files_lock:
+        if not _files["paths"] or time.monotonic() - _files["at"] > FILE_LIST_SECS:
+            paths = list(dict.fromkeys(p for root in CODE_DIRS for p in walk(root)))      # roots may overlap
+            _files.update(at=time.monotonic(), paths=paths)
+        return _files["paths"]
+
+
+def _symbols(src: str) -> list:
+    """[(first line, last line, symbol)] of a Python file, methods after their class; [] if it doesn't parse."""
+    try:
+        body = ast.parse(src).body
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    functions, out = (ast.FunctionDef, ast.AsyncFunctionDef), []
+    for node in body:
+        if isinstance(node, (*functions, ast.ClassDef)):
+            out.append((_start_line(node), node.end_lineno, node.name))
+        if isinstance(node, ast.ClassDef):
+            out += [(_start_line(m), m.end_lineno, f"{node.name}.{m.name}") for m in node.body
+                    if isinstance(m, functions)]
+    return out
+
+
+def _find_in_file(p: Path, text: str, pattern: re.Pattern) -> list:
+    """[{hit fields, "lines", "at"}] for each matching line of one file, secrets redacted before matching."""
+    try:
+        raw = p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    notebook = p.suffix.lower() == ".ipynb"
+    # cheap test first: only files holding the text are parsed and redacted (JSON escapes quotes and backslashes)
+    needles = [json.dumps(text, ensure_ascii=a)[1:-1] for a in (True, False)] if notebook else [text]
+    if not any(n in raw for n in needles):
+        return []
+    if notebook:
+        try:
+            cells = json.loads(raw).get("cells", [])
+            parts = [(n, "".join(c.get("source", []))) for n, c in enumerate(cells, 1)]
+        except (ValueError, AttributeError, TypeError):
+            return []
+    else:
+        parts = [(0, raw)]
+    rel, out = _rel(p), []
+    for cell, src in parts:
+        lines = redact(src, keep_lines=True)[0].split("\n")          # not splitlines: it also splits on form feeds
+        matches = [i for i, line in enumerate(lines) if pattern.search(line)]
+        symbols = _symbols(src) if matches and p.suffix.lower() == ".py" else []
+        for i in matches:
+            symbol = f"cell {cell}" if cell else "<module>" if p.suffix.lower() == ".py" else "<file>"
+            symbol = next((s for a, b, s in reversed(symbols) if a <= i + 1 <= b), symbol)
+            hit = {"path": str(p), "rel_path": rel, "name": p.name, "symbol": symbol, "line": i + 1}
+            if cell:
+                hit["chunk"] = cell                                  # lines count from 1 in every cell
+            out.append({"hit": hit, "lines": lines, "at": i})
+    return out
+
+
+def _clip(line: str, pattern: re.Pattern) -> str:
+    """A very long line cut to FIND_LINE_CHARS around its match."""
+    if len(line) <= FIND_LINE_CHARS:
+        return line
+    m = pattern.search(line)
+    start = max(0, (m.start() if m else 0) - FIND_LINE_CHARS // 3)
+    return ("…" if start else "") + line[start:start + FIND_LINE_CHARS] + "…"
+
+
+def find_text(text: str, whole_word: bool = True, max_results: int = 30) -> dict:
+    """Every line holding `text` in the files on disk now: {"hits", "total_matches"}, definitions first.
+    `text` is matched literally, so a model-written pattern can't hang the search. When many hits don't fit, they
+    all get less context instead of some being dropped: the point is to see every use."""
+    if not text.strip() or "\n" in text:
+        raise ValueError("text must be one non-empty line")
+    word = re.escape(text)
+    if whole_word:                       # only at ends that are word characters, so ".fit(" still works
+        word = (r"(?<!\w)" if re.match(r"\w", text) else "") + word + (r"(?!\w)" if re.search(r"\w$", text) else "")
+    pattern, defines = re.compile(word), re.compile(rf"\b(?:def|class)\s+{word}")
+    with ThreadPoolExecutor(WALK_THREADS) as ex:
+        found = [m for ms in ex.map(lambda p: _find_in_file(p, text, pattern), _code_files()) for m in ms]
+    found.sort(key=lambda m: (not defines.search(m["lines"][m["at"]]), m["hit"]["rel_path"],
+                              m["hit"].get("chunk", 0), m["at"]))
+    shown = found[:max(1, min(int(max_results), 30))]
+    for context in range(FIND_CONTEXT, -1, -1):
+        hits = [{**m["hit"], "text": "\n".join(_clip(line, pattern) for line in
+                                               m["lines"][max(0, m["at"] - context): m["at"] + context + 1])}
+                for m in shown]
+        if len(json.dumps(hits, ensure_ascii=False)) <= FIND_CHARS:
+            break
+    return {"hits": hits, "total_matches": len(found)}
+
+
 CODE = ChromaIndex("code", pieces=pieces,
                    title=lambda p, text, extra: f"title: {extra['rel_path']} :: {extra['symbol']} | text: {text}")
 
@@ -238,6 +365,10 @@ def delete_paths(paths) -> None:
 
 def upsert_file(p: Path, mtime: float) -> int:
     return CODE.upsert_file(p, mtime)
+
+
+def mark_ingested() -> None:
+    CODE.mark_ingested()
 
 
 def search(query: str, top_k: int = 5, file_type: str = "") -> list:
