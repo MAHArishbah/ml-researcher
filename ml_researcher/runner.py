@@ -78,7 +78,8 @@ def run_turn(graph, thread_id: str, prompt: str,
              on_notice: Callable[[str], None] | None = None,
              images: list | None = None,
              on_sources: Callable[[str, dict], None] | None = None,
-             files: list | None = None) -> str:
+             files: list | None = None,
+             check_math: bool | None = None) -> str:
     """Stream one turn. on_step(node, status) after each node; on_token(text_so_far) per reply chunk.
     should_stop() is polled on every stream event; True aborts the turn with TurnCancelled.
     on_notice(message) receives status messages from inside the graph (e.g. "Google is busy, retrying in 30 s").
@@ -97,6 +98,86 @@ def run_turn(graph, thread_id: str, prompt: str,
     status, error_code, error = "ok", None, None
     images, raw_files, typed = [str(p) for p in images or []], list(files or []), prompt
     file_metas = []
+
+    # Explicit-only `/imagine <description>` at the START of the user's literal typed text, handled
+    # BEFORE the router: zero router/planner/research/attachment calls.
+    if (typed or "").lstrip().lower().startswith("/imagine"):
+        from . import imagegen
+        if imagegen.IMAGINE_CMD.match(typed or ""):
+            desc = imagegen.parse_imagine(typed)
+            ai_extra: dict = {}
+            step_status = "ok"
+            step_t0 = time.monotonic()
+            att_note = (
+                "\n\n*(Note: `/imagine` is text-to-image only, so attached files/images were not sent.)*"
+                if (images or raw_files) else ""
+            )
+            try:
+                if should_stop and should_stop():
+                    raise TurnCancelled()
+                if desc is None:
+                    reply_text = (
+                        "Provide a description after `/imagine` (for example: `/imagine a diagram of attention`)."
+                    )
+                    step_status = "degraded"
+                else:
+                    if on_notice:
+                        on_notice("Generating illustration…")
+                    try:
+                        res = imagegen.generate(
+                            desc,
+                            should_stop=should_stop,
+                            request_id=ids["request_id"],
+                            thread_id=thread_id,
+                        )
+                        from .render import plain as _plain_escape
+                        cap_txt = f"\n\n{_plain_escape(res['caption'])}" if res.get("caption") else ""
+                        reply_text = (
+                            f"AI-generated illustration (model: {_plain_escape(res['model'])}){cap_txt}{att_note}"
+                        )
+                        ai_extra = {"generated_images": [res["path"]]}
+                    except imagegen.ImageGenCancelled:
+                        raise TurnCancelled() from None
+                    except imagegen.ImageGenError as e:
+                        from .render import plain as _plain_escape
+                        reply_text = _plain_escape(str(e)) + att_note
+                        step_status = "degraded"
+            except TurnCancelled:
+                latency = time.monotonic() - t0
+                log.info("request cancelled imagine %sms", _ms(latency), extra={"json_fields": {
+                    **ids, "event": "request", "status": "cancelled", "route": "imagine",
+                    "latency_ms": _ms(latency), "tool_calls": 0, "images": 0, "files": 0,
+                }})
+                raise
+            step = {"node": "imagine", "status": step_status, "duration_ms": _ms(time.monotonic() - step_t0)}
+            steps.append(step)
+            if on_token:
+                on_token(reply_text)
+            if on_step:
+                on_step("imagine", step_status)
+            if hasattr(graph, "update_state"):
+                human_msg = HumanMessage(typed, additional_kwargs={"typed": typed})
+                ai_msg = AIMessage(content=reply_text, additional_kwargs=ai_extra)
+                upd_kw = {"as_node": "math_check"} if "math_check" in getattr(graph, "nodes", ()) else {}
+                graph.update_state(cfg, {"messages": [human_msg, ai_msg], "route": "imagine"}, **upd_kw)
+            latency = time.monotonic() - t0
+            values = graph.get_state(cfg).values if hasattr(graph, "get_state") else {}
+            turn = sum(isinstance(m, HumanMessage) for m in values.get("messages", []))
+            fields = {**ids, "event": "request", "status": "ok", "error_code": None, "error": None,
+                      "route": "imagine", "turn": turn,
+                      "main_model": MAIN_MODEL.split(":", 1)[-1],
+                      "researcher_model": RESEARCHER_MODEL.split(":", 1)[-1],
+                      "tool_calls": 0, "tool_call_counts": {},
+                      "latency_ms": _ms(latency), "ttft_ms": _ms(latency), "tpot_ms": None,
+                      "reply_tokens": 0, **usage,
+                      "steps": len(steps), "step_errors": sum(s["status"] != "ok" for s in steps),
+                      "prompt_chars": len(typed), "reply_chars": len(reply_text),
+                      "images": 0, "files": 0}
+            if LOG_PROMPTS:
+                fields["prompt"] = typed[:500]
+            log.info("request ok imagine %sms", fields["latency_ms"], extra={"json_fields": fields})
+            return reply_text
+
     try:
         parts = []
         if images:
@@ -141,8 +222,11 @@ def run_turn(graph, thread_id: str, prompt: str,
         if extra:
             extra["typed"] = typed
         message = HumanMessage(prompt, additional_kwargs=extra)
+        stream_in: dict = {"messages": [message]}
+        if check_math is not None:
+            stream_in["check_math"] = bool(check_math)
         # "tasks" = node start/finish events, "messages" = (token chunk, metadata) from every LLM call
-        for mode, data in graph.stream({"messages": [message]}, cfg,
+        for mode, data in graph.stream(stream_in, cfg,
                                        stream_mode=["tasks", "messages", "custom"]):
             if should_stop and should_stop():
                 raise TurnCancelled()

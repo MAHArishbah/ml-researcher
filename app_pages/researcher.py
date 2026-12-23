@@ -1,5 +1,6 @@
 """Researcher page (registered in ui.py): the chat with the research agent."""
 import contextlib
+import inspect
 import json
 import logging
 import queue
@@ -41,6 +42,7 @@ STEP_LABELS = {
     "answer": "Answered from conversation",
     "export_help": "Pointed to the PDF button",
     "math_check": "Checked the math with SymPy",
+    "imagine": "Generated illustration",
 }
 FINDINGS = [("arxiv_findings", "arXiv"), ("local_findings", "My notes"), ("code_findings", "My code"),
             ("github_findings", "GitHub"), ("youtube_findings", "YouTube")]
@@ -146,19 +148,23 @@ FOCUS_CHAT_JS = """
 
 
 def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, files: list, stop: threading.Event,
-                      events: queue.Queue, token: object):
+                      events: queue.Queue, token: object, check_math: bool = False):
     """Worker thread: runs the turn and reports progress as (kind, value) events. No st.* calls here.
     It frees the conversation when the turn really ends: a page run that was cut off can't let a second turn
     start on the same conversation while this one is still working."""
     try:
-        reply = run_turn(turn_graph, thread_id, prompt,
-                         on_step=lambda node, s: events.put(("step", (node, s))),
-                         on_token=lambda text: events.put(("token", text)),
-                         should_stop=stop.is_set,
-                         on_notice=lambda message: events.put(("notice", message)),
-                         images=images,
-                         on_sources=lambda node, found: events.put(("sources", (node, found))),
-                         files=files)
+        kw = {
+            "on_step": lambda node, s: events.put(("step", (node, s))),
+            "on_token": lambda text: events.put(("token", text)),
+            "should_stop": stop.is_set,
+            "on_notice": lambda message: events.put(("notice", message)),
+            "images": images,
+            "on_sources": lambda node, found: events.put(("sources", (node, found))),
+            "files": files,
+        }
+        if "check_math" in inspect.signature(run_turn).parameters:
+            kw["check_math"] = check_math
+        reply = run_turn(turn_graph, thread_id, prompt, **kw)
         events.put(("done", reply))
     except Exception as e:
         if not stop.is_set():
@@ -167,7 +173,7 @@ def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, fil
         release(thread_id, token)
 
 
-def copy_button(text: str, key: str, reply_no: int | None = None):
+def copy_button(text: str, key: str, reply_no: int | None = None, generated_images: list | None = None):
     """'Copy' menu with the raw text (markdown + LaTeX source) in a code block, which has a copy icon.
     reply_no (assistant replies only): the menu also has '⬇ PDF', the reply typeset by pandoc + XeLaTeX. The PDF
     is built only when that button is clicked (a callable `data`, run off the script thread) and cached."""
@@ -175,7 +181,8 @@ def copy_button(text: str, key: str, reply_no: int | None = None):
         if reply_no:
             thread = st.session_state.thread
             title = f"{thread}: reply {reply_no}"
-            st.download_button("⬇ PDF", data=lambda: export.to_pdf(text, title), mime="application/pdf",
+            pdf_md = export.reply_markdown(text, generated_images) if generated_images else text
+            st.download_button("⬇ PDF", data=lambda: export.to_pdf(pdf_md, title), mime="application/pdf",
                                file_name=export.file_name(thread, reply_no), key=f"{key}_pdf", on_click="ignore",
                                help="Download this reply as a PDF, equations typeset with LaTeX"
                                if export.AVAILABLE else f"PDF export needs pandoc + XeLaTeX: {export.INSTALL}")
@@ -761,12 +768,22 @@ for n, m in enumerate(messages):
             st.caption("🔎 Search result")
         if isinstance(m, HumanMessage):
             user_bubble(m, key_prefix=f"ub_{st.session_state.thread}_{n}")
+            gen_imgs = None
         else:
             st.markdown(to_streamlit_md(text_of(m)))
+            gen_imgs = (getattr(m, "additional_kwargs", None) or {}).get("generated_images") or []
+            if gen_imgs:
+                from ml_researcher.imagegen import GENERATED_CAPTION, _in_generated
+                valid_gen = [str(p) for raw_p in gen_imgs if (p := _in_generated(raw_p)) is not None]
+                for gp in valid_gen:
+                    st.image(gp, caption=GENERATED_CAPTION)
+                if len(valid_gen) < len(gen_imgs):
+                    st.caption("(a generated illustration is no longer on disk)")
             sources_panel(m, key=f"src_{st.session_state.thread}_{n}")
         is_reply = not isinstance(m, HumanMessage)
         replies += is_reply
-        copy_button(text_of(m), key=f"copy_{st.session_state.thread}_{n}", reply_no=replies if is_reply else None)
+        copy_button(text_of(m), key=f"copy_{st.session_state.thread}_{n}",
+                    reply_no=replies if is_reply else None, generated_images=gen_imgs if is_reply else None)
 if focus and focus[0] == st.session_state.thread:
     st.html(SCROLL_TO_HIT_JS, unsafe_allow_javascript=True)
 
@@ -822,7 +839,7 @@ past_prompts = [(m.additional_kwargs or {}).get("typed", text_of(m))     # typed
                 for m in messages if isinstance(m, HumanMessage)]
 st.html(PROMPT_HISTORY_JS % json.dumps(past_prompts).replace("</", "<\\/"), unsafe_allow_javascript=True)
 
-def chat_turn(prompt: str, images: list, files: list, token: object):
+def chat_turn(prompt: str, images: list, files: list, token: object, check_math: bool = False):
     """Run one turn in a worker thread, streaming its steps and reply; undo it if it fails or is stopped."""
     st.session_state.pending_prompt = prompt
     st.session_state.pending_turn_images = images            # Stop / failure gives them back for the resend
@@ -834,7 +851,10 @@ def chat_turn(prompt: str, images: list, files: list, token: object):
         if files:
             st.caption(_file_badges(files))
     with st.chat_message("assistant"):
-        status = st.status("Working…", expanded=True)
+        init_label = (
+            "Generating illustration…" if (prompt or "").strip().lower().startswith("/imagine") else "Working…"
+        )
+        status = st.status(init_label, expanded=True)
         reply = st.empty()
         stop_slot = st.empty()
         stop_slot.button("⏹ Stop", key="stop", on_click=stop_and_edit,
@@ -844,8 +864,11 @@ def chat_turn(prompt: str, images: list, files: list, token: object):
         pre_turn = before.config if before.created_at else None    # None -> brand-new thread
         stop, events = threading.Event(), queue.Queue()
         turn_graph = graph.copy({"checkpointer": StoppableSaver(saver, stop)})
-        threading.Thread(target=run_in_background, daemon=True,
-                         args=(turn_graph, st.session_state.thread, prompt, images, files, stop, events, token)).start()
+        threading.Thread(
+            target=run_in_background,
+            daemon=True,
+            args=(turn_graph, st.session_state.thread, prompt, images, files, stop, events, token, check_math),
+        ).start()
         st.session_state.turn_started = True
 
         text, final, failed, last_draw = "", None, None, 0.0
@@ -859,7 +882,7 @@ def chat_turn(prompt: str, images: list, files: list, token: object):
                     node, step_status = value
                     mark = {"ok": "✓", "degraded": "⚠", "error": "✗"}[step_status]
                     status.write(f"{mark} {STEP_LABELS.get(node, node)}")
-                    if node in REPLY_NODES:
+                    if node in REPLY_NODES or node == "imagine":
                         status.update(label="Done", state="complete", expanded=False)
                 elif kind == "token":
                     if not text:
@@ -910,8 +933,16 @@ st.session_state.pending_files = [f for f in st.session_state.get("pending_files
                                   if isinstance(f, dict) and Path(f.get("path", "")).exists()]
 if bad := st.session_state.pop("image_error", None):
     st.error(f"Not attached: {bad}")
-with st.popover("📷 Camera", type="tertiary", help="Take a photo with this device's camera"):
+cam_col, math_col, _ = st.columns([1.4, 2.2, 6.4], vertical_alignment="center")
+with cam_col, st.popover("📷 Camera", type="tertiary", help="Take a photo with this device's camera"):
     photo = st.camera_input("Take a photo", key=f"cam_{st.session_state.cam_n}", label_visibility="collapsed")
+with math_col:
+    check_math_enabled = st.checkbox(
+        "Check math",
+        value=False,
+        key="check_math_opt",
+        help="Re-derive equations with SymPy in the hosted sandbox after this reply (adds ~1–2 min)",
+    )
 
 with st.popover("Add attachments", key="attach_popover"):
     st.markdown("**Add attachments**")
@@ -1025,7 +1056,7 @@ def _submit_prompt(prompt: str, uploaded_files=(), photo=None) -> None:
         st.rerun()
     st.session_state.turn_started = False
     try:
-        chat_turn(prompt, images, files, token)
+        chat_turn(prompt, images, files, token, check_math=bool(check_math_enabled))
     finally:                                 # the worker frees the conversation when the turn ends; if it never
         if not st.session_state.get("turn_started"):    # started, free it here
             release(thread, token)
