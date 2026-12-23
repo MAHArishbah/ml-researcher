@@ -1,0 +1,31 @@
+{
+  "params": {
+    "cmd": "code_eval",
+    "index": "ml_code_gemini-embedding-2_768",
+    "modes": [
+      "live"
+    ],
+    "queries": 90
+  },
+  "summary": {
+    "live": {
+      "seconds": 454.6,
+      "rerank_failures": 0,
+      "defined": {
+        "n": 40,
+        "hit@1": 0.75,
+        "hit@5": 0.975,
+        "mrr": 0.852
+      },
+      "called": {
+        "n": 30,
+        "hit@1": 0.0,
+        "hit@5": 0.533,
+        "mrr": 0.259,
+        "recall@10": 0.663,
+        "recall@30": 0.928,
+        "recall@5": 0.483
+      }
+    }
+  }
+}
