@@ -1,0 +1,63 @@
+{
+  "params": {
+    "cmd": "code_eval",
+    "index": "ml_code_gemini-embedding-2_768",
+    "modes": [
+      "hybrid",
+      "vector"
+    ],
+    "queries": 90
+  },
+  "summary": {
+    "hybrid": {
+      "seconds": 105.4,
+      "rerank_failures": 0,
+      "defined": {
+        "n": 40,
+        "hit@1": 0.75,
+        "hit@5": 0.85,
+        "mrr": 0.801
+      },
+      "called": {
+        "n": 30,
+        "hit@1": 0.133,
+        "hit@5": 0.467,
+        "mrr": 0.262,
+        "recall@10": 0.415,
+        "recall@30": 0.415,
+        "recall@5": 0.313
+      },
+      "intent": {
+        "n": 20,
+        "hit@1": 0.5,
+        "hit@5": 0.8,
+        "mrr": 0.64
+      }
+    },
+    "vector": {
+      "seconds": 2.3,
+      "rerank_failures": 0,
+      "defined": {
+        "n": 40,
+        "hit@1": 0.775,
+        "hit@5": 0.9,
+        "mrr": 0.832
+      },
+      "called": {
+        "n": 30,
+        "hit@1": 0.033,
+        "hit@5": 0.267,
+        "mrr": 0.105,
+        "recall@10": 0.204,
+        "recall@30": 0.204,
+        "recall@5": 0.148
+      },
+      "intent": {
+        "n": 20,
+        "hit@1": 0.65,
+        "hit@5": 0.95,
+        "mrr": 0.797
+      }
+    }
+  }
+}
