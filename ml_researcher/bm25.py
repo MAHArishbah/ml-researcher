@@ -3,6 +3,8 @@
 rank_bm25 keeps one dict per chunk and walks all of them for every query word. Here each word points at the chunks
 that hold it, so a query touches only those, and the whole index is a few flat arrays that can be saved and
 memory-mapped (a restart then loads it instead of re-reading and re-tokenizing every chunk)."""
+import contextlib
+import hashlib
 import json
 import math
 import os
@@ -14,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 K1, B, EPSILON = 1.5, 0.75, 0.25            # rank_bm25's defaults
-FORMAT = 1
+FORMAT = 2                                  # 2: `current` also holds a checksum of every other file
 
 
 class Bm25Arrays:
@@ -106,15 +108,37 @@ class Bm25Arrays:
         return out
 
 
+FILES = (*(f"{n}.npy" for n in Bm25Arrays.NAMES), "ids.json")
+
+
+@contextlib.contextmanager
+def _synced(path: Path):
+    """A new file, flushed and fsynced at the end: `current` must never point at data a power cut can still lose."""
+    with path.open("wb") as f:
+        yield f
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def save(folder: Path, key: str, arrays: Bm25Arrays, ids: list, exts: list) -> None:
-    """Write one .npy per array into a fresh folder, then point `current` at it (atomic: readers see old or new)."""
+    """Write one .npy per array into a fresh folder, then point `current`, which also holds the checksum of each
+    file, at it (atomic: readers see old or new)."""
     folder.mkdir(parents=True, exist_ok=True)
     new = Path(tempfile.mkdtemp(prefix="v", dir=folder))
     for n in Bm25Arrays.NAMES:
-        np.save(new / f"{n}.npy", getattr(arrays, n))
-    (new / "ids.json").write_text(json.dumps({"ids": ids, "exts": exts}))
+        with _synced(new / f"{n}.npy") as f:
+            np.save(f, getattr(arrays, n))
+    with _synced(new / "ids.json") as f:
+        f.write(json.dumps({"ids": ids, "exts": exts}).encode())
+    current = {"format": FORMAT, "key": key, "dir": new.name, "sha256": {name: _sha256(new / name) for name in FILES}}
     tmp = new / "current"
-    tmp.write_text(json.dumps({"format": FORMAT, "key": key, "dir": new.name}))
+    with _synced(tmp) as f:
+        f.write(json.dumps(current).encode())
     os.replace(tmp, folder / "current")
     for old in folder.glob("v*"):                 # a process that still maps an old version keeps it until it exits
         if old != new:
@@ -122,12 +146,15 @@ def save(folder: Path, key: str, arrays: Bm25Arrays, ids: list, exts: list) -> N
 
 
 def load(folder: Path, key: str):
-    """(arrays, ids, exts) saved under exactly this key, else None."""
+    """(arrays, ids, exts) saved under exactly this key, else None. Every file must match its checksum: changed
+    numbers would otherwise load without an error and quietly change the ranking."""
     try:
         cur = json.loads((folder / "current").read_text())
-        if cur.get("format") != FORMAT or cur.get("key") != key:
+        if cur["format"] != FORMAT or cur["key"] != key:
             return None
         d = folder / cur["dir"]
+        if any(_sha256(d / name) != cur["sha256"][name] for name in FILES):
+            return None
         arrays = {n: np.load(d / f"{n}.npy", mmap_mode="r", allow_pickle=False) for n in Bm25Arrays.NAMES}
         meta = json.loads((d / "ids.json").read_text())
         if len(meta["ids"]) != len(arrays["doc_len"]) or len(meta["exts"]) != len(meta["ids"]):
