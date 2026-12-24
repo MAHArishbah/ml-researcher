@@ -3,7 +3,6 @@ import contextlib
 import html
 import json
 import re
-import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -16,7 +15,7 @@ try:
 except ImportError:
     _YouTubeTranscriptApi = None
 
-from . import codeindex, expand, hybrid, urlreader, vectordb
+from . import codeindex, expand, hybrid, ratelimit, urlreader, vectordb
 from .config import GITHUB_TOKEN, MULTI_QUERY, NEIGHBOR_HITS, VECTOR_BACKEND, YOUTUBE_API_KEY
 from .lazy import lazy
 
@@ -32,19 +31,12 @@ _YT_URL_ID = re.compile(r"(?:youtube\.com/watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11
 ARXIV_API_GAP_S = 3.0      # arXiv API terms of use: no more than one request every 3 seconds
 S2_GAP_S = 1.1             # Semantic Scholar's shared unauthenticated pool rejects bursts (HTTP 429)
 YOUTUBE_GAP_S = 1.0        # space back-to-back YouTube transcript fetches gently
-_pace_lock = threading.Lock()
-_next_slot: dict[str, float] = {}
 
 
 def _pace(api: str, gap: float) -> None:
-    """Space calls to one external API at least `gap` seconds apart within this process (threads included).
-    A single call (the usual chat turn) never waits; back-to-back agent calls are spread out."""
-    with _pace_lock:
-        now = time.monotonic()
-        slot = max(now, _next_slot.get(api, 0.0))
-        _next_slot[api] = slot + gap
-    if slot > now:
-        time.sleep(slot - now)
+    """Space calls to one external API at least `gap` seconds apart, across threads and processes (UI, agents, digest,
+    MCP). A single call (the usual chat turn) doesn't wait; back-to-back calls are spread out."""
+    ratelimit.space(api, gap)
 
 
 def _parse_arxiv_id(raw: str) -> tuple[str, str] | None:

@@ -3,6 +3,7 @@ import logging
 import threading
 import time
 
+from . import ratelimit
 from .config import COHERE_API_KEY, COHERE_RPM, RERANK_MODEL
 
 log = logging.getLogger("ml_researcher.rerank")
@@ -34,21 +35,11 @@ def _is_retryable(e: Exception) -> bool:
     return code == 429 or (code is not None and code >= 500) or code is None   # None = network/timeout
 
 
-_next_slot, _pace_lock = 0.0, threading.Lock()
-
-
 def _pace() -> None:
-    """Space Cohere calls COHERE_RPM per minute apart (a Trial key allows 10/min; past that calls fail with 429
-    and search silently falls back to the fused order)."""
-    global _next_slot
-    if COHERE_RPM <= 0:
-        return
-    with _pace_lock:
-        now = time.monotonic()
-        start = max(now, _next_slot)
-        _next_slot = start + 60 / COHERE_RPM
-    if start > now:
-        time.sleep(start - now)
+    """Space Cohere calls COHERE_RPM per minute apart, all processes together (a Trial key allows 10/min; past that
+    calls fail with 429 and search silently falls back to the fused order)."""
+    if COHERE_RPM > 0:
+        ratelimit.space("cohere", 60 / COHERE_RPM)
 
 
 def _monthly_limit(e: Exception) -> bool:
