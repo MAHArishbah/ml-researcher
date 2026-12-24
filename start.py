@@ -12,13 +12,6 @@ import time
 from pathlib import Path
 
 UI = Path(__file__).resolve().with_name("ui.py")
-# What the first page imports, in the page's own order (tests/test_start.py compares them): the page then waits for
-# whatever is still loading here instead of loading something else at the same time.
-FIRST_PAGE = ("app_pages.shared", "langchain_core.messages", "langgraph.checkpoint.sqlite",
-              *(f"ml_researcher.{m}" for m in (
-                  "attachments", "audit", "conversations", "export", "llm", "memory", "readers", "sources", "stt",
-                  "study", "tools", "vectordb", "config", "guards", "logging_config", "render", "runner", "vision",
-                  "graph")))
 
 
 def wait_for_server(seconds: float = 15):
@@ -38,9 +31,8 @@ def wait_for_server(seconds: float = 15):
 
 def load_first_page():
     wait_for_server()
-    for name in FIRST_PAGE:
-        with contextlib.suppress(Exception):     # the page imports it again and shows what is wrong
-            importlib.import_module(name)
+    with contextlib.suppress(Exception):         # the page imports it again and shows what is wrong
+        importlib.import_module("app_pages.first_load")
 
 
 def options(args: list[str]) -> list[str]:

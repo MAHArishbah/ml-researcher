@@ -32,3 +32,19 @@ def test_loaded_after_the_sidebar_and_before_the_page():
     body = [ast.unparse(n) for n in ast.parse((ROOT / "ui.py").read_text(encoding="utf-8")).body]
     at = next(i for i, line in enumerate(body) if "first_load" in line)
     assert body[at + 1] == "pg.run()" and any("st.logo" in line for line in body[:at])
+
+
+def test_loads_what_the_page_imports_in_the_same_order():
+    names = ["app_pages.shared"]                                       # ui.py's own import
+    for node in ast.parse((ROOT / "app_pages" / "researcher.py").read_text(encoding="utf-8")).body:
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        if node.module == "ml_researcher":
+            names += [f"ml_researcher.{a.name}" for a in node.names]
+        elif node.module.split(".")[0] in ("ml_researcher", "app_pages", "langchain_core", "langgraph"):
+            names.append(node.module)
+    source = ast.parse((ROOT / "app_pages" / "first_load.py").read_text(encoding="utf-8"))
+    listed = next(n.value for n in source.body if isinstance(n, ast.Assign) and n.targets[0].id == "FIRST_PAGE")
+    ours = eval(compile(ast.Expression(listed), "first_load.py", "eval"))
+    assert ours[-1] == "ml_researcher.graph"                           # backend() loads it last
+    assert [*ours[:-1]] == [n for n in dict.fromkeys(names) if n != "app_pages.module_check"]
