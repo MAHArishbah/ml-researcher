@@ -196,10 +196,15 @@ def load_search(route: str):
 
 
 @st.cache_resource(show_spinner=False)
-def load_libraries() -> bool:
+def load_libraries() -> threading.Event:
     """Once per app process, after the first page is drawn: import what the first question needs in the background,
-    so the page appears without waiting for it and the first answer doesn't either."""
+    so the page appears without waiting for it and the first answer doesn't either. It starts 2 s later, because
+    Streamlit checks every loaded module as the page finishes and the two slow each other down; set() the returned
+    event to start at once."""
+    now = threading.Event()
+
     def load():
+        now.wait(2)
         for name in ("google.genai", "langchain.chat_models", "langchain_google_genai", "chromadb",
                      "ml_researcher.agents"):
             with contextlib.suppress(Exception):
@@ -208,7 +213,7 @@ def load_libraries() -> bool:
             with contextlib.suppress(Exception):       # e.g. no credentials: the first question reports it
                 _ = model.bound                        # build the client; no request is sent
     threading.Thread(target=load, daemon=True).start()
-    return True
+    return now
 
 
 def copy_button(text: str, key: str, reply_no: int | None = None, generated_images: list | None = None):
@@ -1148,7 +1153,9 @@ st.html(PLUS_PICKER_HTML, unsafe_allow_javascript=True)
 if st.session_state.pop("focus_chat", False):
     st.html(FOCUS_CHAT_JS, unsafe_allow_javascript=True)
 
-load_libraries()
+loading = load_libraries()
+if sent:
+    loading.set()                            # a question is waiting: don't hold the loading back
 
 if sent and getattr(sent, "audio", None) is not None:
     # Save any files attached alongside the voice clip into pending_images / pending_files
