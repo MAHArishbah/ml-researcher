@@ -11,8 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-import chromadb
-
+from . import chroma_peek
 from . import rerank as reranker
 from .config import (
     CHROMA_DIR,
@@ -40,6 +39,7 @@ def _chroma():
     global _client
     with _client_lock:
         if _client is None:
+            import chromadb  # ~3 s: only when the vector index is needed
             _client = chromadb.PersistentClient(path=str(CHROMA_DIR))
     return _client
 
@@ -68,7 +68,8 @@ class ChromaIndex:
         return self._col
 
     def count(self) -> int:
-        return self.collection().count()
+        n = chroma_peek.count(CHROMA_DIR, self.name)
+        return self.collection().count() if n is None else n
 
     def get_all(self, include: list) -> dict:
         """col.get() of every chunk, fetched in pages. Returns {"ids": [...], <field>: [...] for each include}."""
@@ -83,6 +84,8 @@ class ChromaIndex:
 
     def indexed_files(self) -> dict:
         """path -> mtime for every stored file."""
+        if (files := chroma_peek.files(CHROMA_DIR, self.name)) is not None:
+            return files
         return {m["path"]: m["mtime"] for m in self.get_all(["metadatas"])["metadatas"]}
 
     def delete_paths(self, paths) -> None:

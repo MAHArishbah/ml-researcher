@@ -24,7 +24,9 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
+from . import chroma_peek
 from .config import (
+    CHROMA_DIR,
     EMBED_DIM,
     EMBED_MODEL,
     MEMORY_CANDIDATES,
@@ -43,6 +45,7 @@ from .store_chroma import _chroma
 
 log = logging.getLogger("ml_researcher.memory")
 DUPLICATE_SIM = 0.92                         # a new memory this close to an old one refreshes it instead
+COLLECTION = f"ml_memory_{EMBED_MODEL}_{EMBED_DIM}"
 EXCHANGE_CHARS = 6000                        # question + start of the reply sent to the extractor
 _col, _lock = None, threading.RLock()
 
@@ -82,7 +85,7 @@ def _collection():
     with _lock:
         if _col is None:
             _col = _chroma().get_or_create_collection(
-                name=f"ml_memory_{EMBED_MODEL}_{EMBED_DIM}", configuration={"hnsw": {"space": "cosine"}},
+                name=COLLECTION, configuration={"hnsw": {"space": "cosine"}},
                 embedding_function=None)
     return _col
 
@@ -259,10 +262,17 @@ def command(text: str) -> str | None:
     return f"Remembered (importance {importance}/10): {body}"
 
 
+def _peek_all() -> dict | None:
+    """The same as collection.get(), read from the database file unless Chroma is already loaded."""
+    if _col is not None or (rows := chroma_peek.records(CHROMA_DIR, COLLECTION)) is None:
+        return None
+    return {"ids": [i for i, _, _ in rows], "documents": [d for _, d, _ in rows], "metadatas": [m for _, _, m in rows]}
+
+
 def all_memories() -> list:
     """Every memory, newest first, for the sidebar."""
     with _lock:
-        got = _collection().get(include=["documents", "metadatas"])
+        got = _peek_all() or _collection().get(include=["documents", "metadatas"])
     rows = [{"id": i, "text": d, **m} for i, d, m in zip(got["ids"], got["documents"], got["metadatas"], strict=True)]
     return sorted(rows, key=lambda r: -r["created"])
 
