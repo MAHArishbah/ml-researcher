@@ -21,7 +21,7 @@ import shutil
 import threading
 from pathlib import Path
 
-from . import hybrid, readers, vision
+from . import hybrid, pdfworker, readers, vision
 from .config import DATA_DIR, DOCS_DIR, private_dir, read_json, write_json
 from .guards import suspicious
 from .lazy import lazy
@@ -112,6 +112,8 @@ def validate_document(blob: bytes, ext: str) -> None:
             readers.check_pdf(blob)
         except ValueError:
             raise
+        except pdfworker.HelperDied as e:                # its message says why
+            raise ValueError(str(e)) from e
         except Exception as e:
             raise ValueError(f"not a readable PDF ({type(e).__name__})") from e
     elif ext == "docx":
@@ -780,11 +782,16 @@ def promote_to_notes(file_meta: dict, notes_dir: Path | None = None, store=None)
         existing_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
         if existing_sha != sha:
             dest = target_dir / f"{Path(name).stem}_{sha[:8]}{suffix}"
-    if not dest.exists():
+    if new := not dest.exists():
         dest.write_bytes(blob)
     if store is None:
         from . import vectordb as store
-    chunks = store.upsert_file(dest, dest.stat().st_mtime)
+    try:
+        chunks = store.upsert_file(dest, dest.stat().st_mtime)
+    except pdfworker.HelperDied:         # don't leave it: ingest has no helper and would get stuck or crash on it
+        if new:
+            dest.unlink(missing_ok=True)
+        raise
     log.info("promoted %s to notes (%d chunks)", dest.name, chunks, extra={"json_fields": {
         "event": "promote_to_notes", "file": dest.name, "path": str(dest), "chunks": chunks}})
     return {"path": str(dest), "name": dest.name, "chunks": chunks}

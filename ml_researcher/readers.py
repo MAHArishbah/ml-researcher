@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .lazy import lazy
-from .pdfworker import in_helper
+from .pdfworker import in_helper, working
 from .vision import caption, prepare
 
 docx, pymupdf = lazy("docx"), lazy("pymupdf")       # ~5 s to import: loaded when the first document is read
@@ -199,6 +199,12 @@ def _extract_pdf_tables(page, page_no: int, text: str | None = None) -> str:
     return "\n\n".join(blocks)
 
 
+def _pages(doc):
+    for page in doc:
+        working()
+        yield page
+
+
 def _pdf_doc_sections(doc, max_vision_pages: int | None = None,
                       repair_garbled: bool = False) -> list[tuple[str, str]]:
     """repair_garbled: also send pages whose math glyphs are broken to vision (OCR, at most GARBLED_VISION_MAX per
@@ -214,10 +220,10 @@ def _pdf_doc_sections(doc, max_vision_pages: int | None = None,
         if len(entry) >= 3 and entry[2] >= 1:
             by_page.setdefault(int(entry[2]), []).append((int(entry[0]), str(entry[1])))
     scan_drawings = allow_vision and len(doc) <= VISION_MAX_PAGES
-    drawings = [len(pg.get_drawings()) for pg in doc] if scan_drawings else [0] * len(doc)
+    drawings = [len(pg.get_drawings()) for pg in _pages(doc)] if scan_drawings else [0] * len(doc)
     base = min(drawings, default=0)     # plainest page = template/background paths
     garbled_used = 0
-    for n, page in enumerate(doc, 1):
+    for n, page in enumerate(_pages(doc), 1):
         if n % CACHE_PAGES == 0:
             pymupdf.TOOLS.store_shrink(100)
         # content-stream order: sort=True would interleave the paragraphs of two-column papers
@@ -345,9 +351,9 @@ def pdf_interesting_pages(p: Path, limit: int = 4) -> list[int]:
     """1-based page numbers with garbled math glyphs, figures, or complex vector diagrams."""
     hits: list[tuple[int, int]] = []
     with pymupdf.open(p) as doc:
-        drawings = [len(pg.get_drawings()) for pg in doc] if len(doc) <= VISION_MAX_PAGES else [0] * len(doc)
+        drawings = [len(pg.get_drawings()) for pg in _pages(doc)] if len(doc) <= VISION_MAX_PAGES else [0] * len(doc)
         base = min(drawings, default=0)
-        for n, page in enumerate(doc, 1):
+        for n, page in enumerate(_pages(doc), 1):
             text = page.get_text().strip()
             score = 0
             if has_garbled_math(text):

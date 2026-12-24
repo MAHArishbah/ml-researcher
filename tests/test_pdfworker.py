@@ -1,13 +1,21 @@
 """PDFs read in the helper process give the same results, errors and captions as reading them in the app."""
+import itertools
 import os
+import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
+import chromadb
+import numpy as np
 import pymupdf
 import pytest
 
-from ml_researcher import attachments, pdfworker, readers
+from ml_researcher import attachments, ingest, pdfworker, readers, store_chroma
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def _pdf(pages=3, text="1 Fisher metric\nNatural gradient text. " * 12, toc=True, picture=False) -> bytes:
@@ -28,6 +36,29 @@ def _pdf(pages=3, text="1 Fisher metric\nNatural gradient text. " * 12, toc=True
     if toc:
         doc.set_toc([[1, "Intro \ud83d\ude00".encode("utf-16", "surrogatepass").decode("utf-16"), 1], [2, "Metric", 2]])
     return doc.tobytes()
+
+
+def _stuck(pages=3, at=1) -> bytes:
+    """A small, valid PDF with a page the library never finishes: a drawing that repeats another one ten times, which
+    repeats another one ten times, 15 levels deep."""
+    doc = pymupdf.open(stream=_pdf(pages, toc=False), filetype="pdf")
+    other = pymupdf.open()
+    other.new_page().insert_text((50, 50), "x")
+    forms = [doc[at].show_pdf_page(doc[at].rect, other), *(doc.get_new_xref() for _ in range(15))]
+    form = "<</Type/XObject/Subtype/Form/BBox[0 0 595 842]/Resources<<%s>>>>"
+    for xref, inner in itertools.pairwise(forms):
+        doc.update_object(xref, form % f"/XObject<</X {inner} 0 R>>")
+        doc.update_stream(xref, b"/X Do " * 10)
+    doc.update_object(forms[-1], form % "")
+    doc.update_stream(forms[-1], b"q Q")
+    return doc.tobytes()
+
+
+def _wait_until(done, seconds=20) -> bool:
+    end = time.monotonic() + seconds
+    while not done() and time.monotonic() < end:
+        time.sleep(0.05)
+    return done()
 
 
 @pytest.fixture
@@ -141,3 +172,127 @@ def test_app_never_loads_the_pdf_library_and_the_helper_ends_with_it(tmp_path):
     while os.path.exists(f"/proc/{pid}") and time.monotonic() < end:
         time.sleep(0.05)
     assert not os.path.exists(f"/proc/{pid}")
+
+
+def test_a_stuck_page_ends_only_its_own_helper(helper, monkeypatch, tmp_path):
+    ok, stuck = tmp_path / "ok.pdf", tmp_path / "stuck.pdf"
+    ok.write_bytes(_pdf())
+    stuck.write_bytes(_stuck())
+    want = _here(monkeypatch, readers.read_sections, ok, 0)
+    assert readers.read_sections(ok, 0) == want
+    other = helper._free.pop()                                      # a second helper, as if it was reading as well
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(pdfworker, "PAGE_SECONDS", 3)
+            attachments.validate_document(stuck.read_bytes(), "pdf")    # nothing wrong with it so far
+            first, start = helper._free[0].proc, time.monotonic()
+            with pytest.raises(pdfworker.HelperDied, match=r"got stuck on this file \(over 3 s on one page\)"):
+                readers.read_sections(stuck, 0)
+        assert first.returncode == -signal.SIGALRM and time.monotonic() - start < 30
+        assert not helper._free and not helper._busy and other.proc.poll() is None
+        assert readers.read_sections(ok, 0) == want                 # straight after it, in a new helper
+        assert helper._free[0].proc.pid not in (first.pid, other.proc.pid)
+    finally:
+        other.close()
+
+
+def test_a_slow_pdf_is_read_to_the_end(helper, monkeypatch, tmp_path):
+    """Every page has the full time: 4 pages of 1.2 s pass a limit of 3 s."""
+    doc = pymupdf.open()
+    for n in range(4):
+        doc.new_page().insert_text((50, 50), f"page {n}")
+    p = tmp_path / "slow.pdf"
+    p.write_bytes(doc.tobytes())
+    want = _here(monkeypatch, readers.read_sections, p, 0)
+    slow_pages = ("import pymupdf, runpy, time; read = pymupdf.Page.get_text; "
+                  "pymupdf.Page.get_text = lambda *a, **k: time.sleep(1.2) or read(*a, **k); "
+                  "runpy.run_module('ml_researcher.pdfworker', run_name='__main__')")
+    popen = subprocess.Popen
+    monkeypatch.setattr(pdfworker.subprocess, "Popen",
+                        lambda cmd, **k: popen([cmd[0], "-c", slow_pages, *cmd[3:]], **k))
+    monkeypatch.setattr(pdfworker, "PAGE_SECONDS", 3)
+    start = time.monotonic()
+    assert readers.read_sections(p, 0) == want and "[Page 4]" in str(want)
+    assert time.monotonic() - start > 4.8
+
+
+@pytest.mark.parametrize("how", ["killed", "closed"])
+def test_a_stuck_helper_ends_with_the_app(how, tmp_path):
+    """Long before its 180 s are over. "closed": Python would first wait for the thread that waits for the helper."""
+    stuck = tmp_path / "stuck.pdf"
+    stuck.write_bytes(_stuck(1, at=0))
+    code = ("import sys, time; from concurrent.futures import ThreadPoolExecutor; from pathlib import Path; "
+            "from ml_researcher import pdfworker, readers; pdfworker.use(); pool = ThreadPoolExecutor(1); "
+            f"pool.submit(readers.read_sections, Path({str(stuck)!r}), 0)\n"
+            "while not pdfworker._busy: time.sleep(0.01)\n"
+            "print(next(iter(pdfworker._busy)).proc.pid, flush=True); sys.stdin.readline()")
+    app = subprocess.Popen([sys.executable, "-c", code], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           text=True, env={**os.environ, "HOME": str(tmp_path)})
+    try:
+        pid = int(app.stdout.readline())
+        main_thread = Path(f"/proc/{pid}/task/{pid}/stat")
+
+        def on_the_page():                                          # it needs less than 1 s of work to get there
+            user, system = main_thread.read_text().rsplit(")", 1)[1].split()[11:13]
+            return (int(user) + int(system)) / os.sysconf("SC_CLK_TCK") > 2
+        assert _wait_until(on_the_page, 60)
+        if how == "killed":
+            app.kill()
+        app.stdin.close()
+        assert app.wait(20) == (-signal.SIGKILL if how == "killed" else 0)
+        assert _wait_until(lambda: not main_thread.exists(), 5)
+    finally:
+        app.kill()
+        app.stdout.close()
+
+
+def test_the_upload_check_says_that_the_reader_got_stuck(monkeypatch):
+    def check(blob):
+        raise pdfworker.HelperDied("the PDF reader got stuck on this file")
+    monkeypatch.setattr(readers, "check_pdf", check)
+    with pytest.raises(ValueError, match=r"^the PDF reader got stuck on this file$"):
+        attachments.validate_document(b"%PDF", "pdf")
+
+
+def test_save_to_notes_does_not_leave_a_pdf_that_ends_the_reader(uploads, tmp_path):
+    """The next ingest reads the notes folder without a helper and would get stuck on it."""
+    meta = attachments.save_doc_upload(_pdf(1), "paper.pdf")
+    copy = tmp_path / "notes" / "Imported" / "paper.pdf"
+
+    def save(error):
+        def fail(p, mtime):
+            assert p == copy and p.is_file()
+            raise error
+        with pytest.raises(type(error)):
+            attachments.promote_to_notes(meta, tmp_path / "notes", SimpleNamespace(upsert_file=fail))
+    save(pdfworker.HelperDied("stuck"))
+    assert not copy.exists()
+    save(ConnectionError("no network"))                             # as before: the next ingest adds it
+    assert copy.exists()
+    save(pdfworker.HelperDied("stuck"))                             # it was there already: not ours to delete
+    assert copy.exists()
+
+
+def test_ingest_with_a_helper_skips_a_stuck_pdf(helper, monkeypatch, tmp_path, caplog):
+    """Ingest reads PDFs itself today. With a helper, a stuck one is a failed file like any other."""
+    client = chromadb.PersistentClient(str(tmp_path / "chroma"))
+    monkeypatch.setattr(store_chroma, "_chroma", lambda: client)
+    monkeypatch.setattr(store_chroma, "CHROMA_DIR", tmp_path / "chroma")
+    monkeypatch.setattr(store_chroma, "embed_batch", lambda texts, kind: [np.array([1.0, 0.0])] * len(texts))
+    index = store_chroma.notes_index("notes", False)
+    monkeypatch.setattr(ingest, "STORE", index)
+    monkeypatch.setattr(pdfworker, "PAGE_SECONDS", 6)
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "n.md").write_text("# Title\n" + "A note. " * 30)
+    for name, blob in (("a.pdf", _pdf()), ("stuck.pdf", _stuck()), ("z.pdf", _pdf(5))):
+        (notes / name).write_bytes(blob)
+    with caplog.at_level("INFO", "ml_researcher.ingest"):
+        out = ingest.build_ingest_graph().invoke({"roots": [str(notes)]}, {"max_concurrency": 2})
+    assert {Path(r["path"]).name: r["status"] for r in out["results"]} == {
+        "a.pdf": "ok", "stuck.pdf": "failed", "z.pdf": "ok", "n.md": "ok"}
+    [failed] = [r.json_fields for r in caplog.records if r.json_fields["status"] == "failed"]
+    assert failed["path"] == str(notes / "stuck.pdf") and "got stuck on this file" in failed["error"]
+    assert {Path(f).name for f in index.indexed_files()} == {"a.pdf", "z.pdf", "n.md"}
+    todo = ingest.plan(ingest.discover({"roots": [str(notes)]}) | {"roots": [str(notes)]})["todo"]
+    assert [Path(f["path"]).name for f in todo] == ["stuck.pdf"]    # not marked as indexed: tried again next time
