@@ -142,6 +142,80 @@ def test_every_file_is_on_the_disk_before_current_points_at_it(tmp_path, monkeyp
     assert when_replaced == [{*bm25.FILES, "current"}]
 
 
+def _save(folder, key: str, word: str = "a"):
+    bm25.save(folder, key, bm25.Bm25Arrays.build([[word]]), [word], ["md"])
+
+
+def _full_disk(m, step: str):
+    """The disk is full from this step of a save on."""
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+    if step == "second array":
+        real, calls = np.save, []
+        m.setattr(np, "save", lambda f, a: full() if calls else (calls.append(1), f.write(b"half"), real(f, a)))
+    else:
+        m.setattr(*{"checksums": (bm25, "_sha256"), "current": (os, "replace")}[step], full)
+
+
+@pytest.mark.parametrize("step", ["second array", "checksums", "current"])
+def test_a_failed_save_leaves_nothing_behind_and_keeps_the_last_good_copy(step, tmp_path, monkeypatch):
+    _save(tmp_path, "k1")
+    before = sorted(tmp_path.iterdir())
+    for _ in range(3):
+        with monkeypatch.context() as m, pytest.raises(OSError, match="No space left"):
+            _full_disk(m, step)
+            _save(tmp_path, "k2")
+        assert sorted(tmp_path.iterdir()) == before
+    assert bm25.load(tmp_path, "k1")[1] == ["a"]
+
+
+def test_ctrl_c_during_a_save_never_deletes_the_copy_in_use(tmp_path, monkeypatch):
+    replace = os.replace
+    for key, before in (("k1", True), ("k2", False)):
+        def interrupted(new, old, before=before):
+            if not before:
+                replace(new, old)
+            raise KeyboardInterrupt
+        with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+            m.setattr(os, "replace", interrupted)
+            _save(tmp_path, key)
+        assert len(list(tmp_path.glob("v*"))) == (0 if before else 1)
+    assert bm25.load(tmp_path, "k2")[1] == ["a"]
+
+
+def test_abandoned_folders_go_but_not_the_copy_in_use_or_one_being_written(tmp_path, monkeypatch):
+    """Even if the save after them fails too: it needs the space they take."""
+    _save(tmp_path, "k1")
+    [good] = tmp_path.glob("v*")
+    hours_ago = bm25.time.time() - 2 * bm25.ABANDONED_SECS
+    for name in ("v_abandoned", "v_slow", "v_new", "other"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "terms.npy").write_bytes(b"x")
+    for old in (good, *good.iterdir(), *(p for n in ("v_abandoned", "v_slow", "other") for p in
+                                         (tmp_path / n / "terms.npy", tmp_path / n))):
+        os.utime(old, (hours_ago, hours_ago))
+    os.utime(tmp_path / "v_slow" / "terms.npy")                     # still being written to
+    with monkeypatch.context() as m, pytest.raises(OSError, match="No space left"):
+        _full_disk(m, "second array")
+        _save(tmp_path, "k2")
+    assert {p.name for p in tmp_path.iterdir()} == {"current", good.name, "v_slow", "v_new", "other"}
+    assert bm25.load(tmp_path, "k1")[1] == ["a"]
+
+
+def test_a_save_does_not_disturb_one_in_another_process(tmp_path, monkeypatch):
+    _save(tmp_path, "k1")
+    checksum, other = bm25._sha256, iter(["k2"])
+
+    def other_first(path):
+        if key := next(other, None):
+            _save(tmp_path, key, "b")                               # starts and ends while ours is being written
+            assert bm25.load(tmp_path, "k2")[1] == ["b"]
+        return checksum(path)
+    monkeypatch.setattr(bm25, "_sha256", other_first)
+    _save(tmp_path, "k3", "c")
+    assert bm25.load(tmp_path, "k3")[1] == ["c"] and len(list(tmp_path.glob("v*"))) == 1
+
+
 def test_empty_index():
     assert hybrid.KeywordIndex([], []).top("anything", 5) == []
 

@@ -8,8 +8,10 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import tempfile
+import time
 from array import array
 from pathlib import Path
 
@@ -17,6 +19,7 @@ import numpy as np
 
 K1, B, EPSILON = 1.5, 0.75, 0.25            # rank_bm25's defaults
 FORMAT = 2                                  # 2: `current` also holds a checksum of every other file
+ABANDONED_SECS = 3600                       # a save takes seconds: a folder this old is left over from one cut off
 
 
 class Bm25Arrays:
@@ -129,24 +132,59 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def _version_in_use(folder: Path) -> Path | None:
+    """The folder that `current` points at. None if there is none, or if load() could never use it."""
+    try:
+        return _version(folder, json.loads((folder / "current").read_text())["dir"])
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _version(folder: Path, name: str) -> Path:
+    """The version folder of this name. Only a plain name that save() can have made, never a path to somewhere else."""
+    if not re.fullmatch(r"v\w+", name, re.ASCII) or (folder / name).is_symlink():
+        raise ValueError(f"not a version folder: {name!r}")
+    return folder / name
+
+
+def _remove_abandoned(folder: Path) -> None:
+    """What saves left behind that were cut off, or failed before save() cleaned up. A folder that changed lately may
+    be another process's, still being written."""
+    with contextlib.suppress(OSError):                      # `current` can't be read right now: delete nothing
+        in_use = _version_in_use(folder)
+        for d in folder.glob("v*"):
+            with contextlib.suppress(OSError):
+                changed = max(p.stat().st_mtime for p in (d, *d.iterdir()))
+                if d != in_use and time.time() - changed > ABANDONED_SECS:
+                    shutil.rmtree(d, ignore_errors=True)
+
+
 def save(folder: Path, key: str, arrays: Bm25Arrays, ids: list, exts: list) -> None:
     """Write one .npy per array into a fresh folder, then point `current`, which also holds the checksum of each
-    file, at it (atomic: readers see old or new)."""
+    file, at it (atomic: readers see old or new). If that fails, the fresh folder is deleted and the old one stays."""
     folder.mkdir(parents=True, exist_ok=True)
+    _remove_abandoned(folder)                     # first: this save may need the space
     new = Path(tempfile.mkdtemp(prefix="v", dir=folder))
-    for n in Bm25Arrays.NAMES:
-        with _synced(new / f"{n}.npy") as f:
-            np.save(f, getattr(arrays, n))
-    with _synced(new / "ids.json") as f:
-        f.write(json.dumps({"ids": ids, "exts": exts}).encode())
-    current = {"format": FORMAT, "key": key, "dir": new.name, "sha256": {name: _sha256(new / name) for name in FILES}}
-    tmp = new / "current"
-    with _synced(tmp) as f:
-        f.write(json.dumps(current).encode())
-    os.replace(tmp, folder / "current")
-    for old in folder.glob("v*"):                 # a process that still maps an old version keeps it until it exits
-        if old != new:
-            shutil.rmtree(old, ignore_errors=True)
+    try:
+        for n in Bm25Arrays.NAMES:
+            with _synced(new / f"{n}.npy") as f:
+                np.save(f, getattr(arrays, n))
+        with _synced(new / "ids.json") as f:
+            f.write(json.dumps({"ids": ids, "exts": exts}).encode())
+        current = {"format": FORMAT, "key": key, "dir": new.name,
+                   "sha256": {name: _sha256(new / name) for name in FILES}}
+        tmp = new / "current"
+        with _synced(tmp) as f:
+            f.write(json.dumps(current).encode())
+        old = _version_in_use(folder)
+        os.replace(tmp, folder / "current")
+    except BaseException:                         # also Ctrl+C, which can come just after `current` was replaced
+        with contextlib.suppress(OSError):
+            if _version_in_use(folder) != new:
+                shutil.rmtree(new, ignore_errors=True)
+        raise
+    if old and old != new:                        # a process that still maps the old version keeps it until it exits
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def load(folder: Path, key: str):
