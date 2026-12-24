@@ -9,6 +9,7 @@ import numpy as np
 from . import ratelimit
 from .config import EMBED_BATCH, EMBED_DIM, EMBED_MODEL, EMBED_WORKERS, LOCATION, require_gcp_project
 from .lazy import lazy
+from .llm import google_credentials
 
 genai, errors = lazy("google.genai"), lazy("google.genai.errors")
 
@@ -32,7 +33,8 @@ def client() -> "genai.Client":
     if _client is None:
         with _client_lock:
             if _client is None:
-                _client = genai.Client(vertexai=True, project=require_gcp_project(), location=LOCATION)
+                _client = genai.Client(vertexai=True, project=require_gcp_project(), location=LOCATION,
+                                       credentials=google_credentials())
     return _client
 
 

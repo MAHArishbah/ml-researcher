@@ -8,7 +8,9 @@ Supported providers: google_genai (Gemini on Vertex AI) and anthropic (Claude, n
 Provider-specific extras live behind their own small interfaces: sandbox.py (hosted Python) and cache.py
 (prompt caching).
 """
+import contextlib
 import threading
+import time
 
 import httpx
 from langchain_core.language_models import BaseChatModel
@@ -27,10 +29,143 @@ from .ratelimit import PACER
 
 PROVIDERS = ("google_genai", "anthropic")
 SERVER_DEADLINE = 600              # s: Google-side limit for a whole request (a long answer must never hit it)
+AUTH_TIMEOUT = 10.0                # s: max wait per Google sign-in token attempt (default google-auth is 120 s)
+AUTH_RETRIES = 3                   # token refresh attempts before failing
+_AUTH_SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
 # Close pooled connections idle for over 20 s instead of reusing them. WSL's NAT silently drops idle TCP
 # connections; a request sent on one is never delivered and just waits out the silence timeout (then the
 # retry, on a new connection, answers in seconds). A fresh connection costs ~50 ms.
 FRESH_CONNECTIONS = httpx.Limits(keepalive_expiry=20)
+_creds = None
+_creds_lock = threading.Lock()
+_auth_local = threading.local()
+
+
+def auth_wait_s() -> float:
+    """Cumulative seconds the current thread has spent inside Google sign-in token refresh (incl. lock wait)."""
+    return getattr(_auth_local, "wait_s", 0.0)
+
+
+def _bounded_request(limit: float):
+    """Fresh google-auth Request session whose every HTTP call is capped at `limit` seconds."""
+    from google.auth.transport.requests import Request
+    req = Request()
+
+    def send(url, method="GET", body=None, headers=None, timeout=limit, **kwargs):
+        cap = limit if timeout is None else min(timeout, limit)
+        return req(url, method=method, body=body, headers=headers, timeout=cap, **kwargs)
+    return req, send
+
+
+def _make_shared_credentials():
+    import google.auth
+    from google.auth.credentials import Credentials
+    from google.auth.exceptions import TransportError
+
+    class _SharedGoogleCredentials(Credentials):
+        """One thread-safe Google credentials object shared by every Gemini, Vertex and embedding client.
+
+        Loads ADC lazily on first refresh (so offline client construction still works), serializes refreshes with
+        a lock, skips refresh when the token is already valid, and caps each try at AUTH_TIMEOUT (up to
+        AUTH_RETRIES tries). Never logs or saves tokens or credentials.
+        """
+
+        def __init__(self):
+            self._inner = None
+            self._lock = threading.RLock()
+            self._token = None
+            self._expiry = None
+            super().__init__()
+
+        @property
+        def token(self):
+            return self._inner.token if self._inner is not None else self._token
+
+        @token.setter
+        def token(self, value):
+            self._token = value
+            if self._inner is not None:
+                self._inner.token = value
+
+        @property
+        def expiry(self):
+            return self._inner.expiry if self._inner is not None else self._expiry
+
+        @expiry.setter
+        def expiry(self, value):
+            self._expiry = value
+            if self._inner is not None:
+                self._inner.expiry = value
+
+        @property
+        def expired(self):
+            return self._inner.expired if self._inner is not None else super().expired
+
+        @property
+        def valid(self):
+            return self._inner.valid if self._inner is not None else False
+
+        @property
+        def token_state(self):
+            return self._inner.token_state if self._inner is not None else super().token_state
+
+        @property
+        def quota_project_id(self):
+            return self._inner.quota_project_id if self._inner is not None else self._quota_project_id
+
+        @property
+        def universe_domain(self):
+            return self._inner.universe_domain if self._inner is not None else self._universe_domain
+
+        def get_cred_info(self):
+            return self._inner.get_cred_info() if self._inner is not None else None
+
+        def apply(self, headers, token=None):
+            if self._inner is not None:
+                self._inner.apply(headers, token=token)
+            else:
+                super().apply(headers, token=token)
+
+        def refresh(self, request=None):
+            t0 = time.monotonic()
+            try:
+                with self._lock:
+                    if self._inner is not None and self._inner.valid:
+                        return
+                    last_err = None
+                    tries = max(1, int(AUTH_RETRIES))
+                    for _ in range(tries):
+                        limit = float(AUTH_TIMEOUT)
+                        req, send = _bounded_request(limit)
+                        try:
+                            if self._inner is None:
+                                self._inner, _ = google.auth.default(scopes=list(_AUTH_SCOPES))
+                                if self._inner.valid:
+                                    return
+                            self._inner.refresh(send)
+                            return
+                        except TransportError as e:
+                            last_err = e
+                        finally:
+                            with contextlib.suppress(Exception):
+                                req.session.close()
+                    raise TransportError(
+                        f"Google sign-in timed out or failed after {tries} tries ({AUTH_TIMEOUT:g} s each)"
+                    ) from last_err
+            finally:
+                _auth_local.wait_s = getattr(_auth_local, "wait_s", 0.0) + (time.monotonic() - t0)
+
+    return _SharedGoogleCredentials()
+
+
+def google_credentials():
+    """Shared Google ADC credentials (one per process) used by all Vertex / Gemini / embedding clients."""
+    global _creds
+    if _creds is None:
+        with _creds_lock:
+            if _creds is None:
+                _creds = _make_shared_credentials()
+    return _creds
 
 
 def _pace_request(request: httpx.Request) -> None:
@@ -46,6 +181,7 @@ def _provider_kwargs(provider: str, effort: str | None) -> dict:
         # cut long streamed answers. Setting the header ourselves keeps Google's deadline generous while `timeout`
         # still limits silence on the connection locally.
         kw = {"vertexai": True, "project": require_gcp_project(), "location": LOCATION,
+              "credentials": google_credentials(),
               "additional_headers": {"X-Server-Timeout": str(SERVER_DEADLINE)},
               "client_args": {"limits": FRESH_CONNECTIONS, "event_hooks": {"request": [_pace_request]}}}
         return {**kw, "thinking_level": effort} if effort else kw
@@ -76,6 +212,7 @@ def genai_client(timeout: float = LLM_TIMEOUT, retry_attempts: int = 1):
         vertexai=True,
         project=require_gcp_project(),
         location=LOCATION,
+        credentials=google_credentials(),
         http_options=genai.types.HttpOptions(
             timeout=int(timeout * 1000),
             client_args={"limits": FRESH_CONNECTIONS, "event_hooks": {"request": [_pace_request]}},
