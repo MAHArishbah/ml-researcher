@@ -39,6 +39,7 @@ FIND_CHARS = 11000                          # find_text: most characters of hits
 FIND_LINE_CHARS = 300                       # ... of one line (minified code, data literals)
 FIND_CONTEXT = 2                            # ... lines shown either side of a match
 FILE_LIST_SECS = 600                        # ... how long the list of files (never their text) is reused
+FILE_LIST_RETRY_SECS = 60                   # ... and how long if a search finds nothing or a listed file is gone
 OUTPUT_CHARS = 300                          # notebook output kept per cell
 LANG = {".py": "python", ".ipynb": "python", ".js": "javascript", ".jsx": "javascript", ".ts": "typescript",
         ".tsx": "typescript", ".sh": "shell", ".md": "markdown", ".yaml": "yaml", ".yml": "yaml", ".toml": "toml"}
@@ -253,11 +254,11 @@ def pieces(p: Path) -> list:
 _files, _files_lock = {"at": 0.0, "paths": []}, threading.Lock()
 
 
-def _code_files() -> list:
-    """Every file under CODE_DIRS. The list is reused for FILE_LIST_SECS, since listing the folders is the slow
+def _code_files(max_age: float = FILE_LIST_SECS) -> list:
+    """Every file under CODE_DIRS. The list is reused for max_age seconds, since listing the folders is the slow
     part; the files themselves are read on every search, so an edit is always seen."""
     with _files_lock:
-        if not _files["paths"] or time.monotonic() - _files["at"] > FILE_LIST_SECS:
+        if not _files["paths"] or time.monotonic() - _files["at"] > max_age:
             paths = list(dict.fromkeys(p for root in CODE_DIRS for p in walk(root)))      # roots may overlap
             _files.update(at=time.monotonic(), paths=paths)
         return _files["paths"]
@@ -279,10 +280,13 @@ def _symbols(src: str) -> list:
     return out
 
 
-def _find_in_file(p: Path, text: str, pattern: re.Pattern) -> list:
-    """[{hit fields, "lines", "at"}] for each matching line of one file, secrets redacted before matching."""
+def _find_in_file(p: Path, text: str, pattern: re.Pattern) -> list | None:
+    """[{hit fields, "lines", "at"}] for each matching line of one file, secrets redacted before matching. None if the
+    file is gone."""
     try:
         raw = p.read_text(encoding="utf-8", errors="ignore")
+    except (FileNotFoundError, NotADirectoryError):
+        return None
     except OSError:
         return []
     notebook = p.suffix.lower() == ".ipynb"
@@ -323,7 +327,8 @@ def _clip(line: str, pattern: re.Pattern) -> str:
 
 
 def find_text(text: str, whole_word: bool = True, max_results: int = 30) -> dict:
-    """Every line holding `text` in the files on disk now: {"hits", "total_matches"}, definitions first.
+    """Every line holding `text` in the user's code files: {"hits", "total_matches"}, definitions first. The files are
+    read now, but one created, renamed or moved after the list of files was made can be missing (see _code_files).
     `text` is matched literally, so a model-written pattern can't hang the search. When many hits don't fit, they
     all get less context instead of some being dropped: the point is to see every use."""
     if not text.strip() or "\n" in text:
@@ -332,8 +337,17 @@ def find_text(text: str, whole_word: bool = True, max_results: int = 30) -> dict
     if whole_word:                       # only at ends that are word characters, so ".fit(" still works
         word = (r"(?<!\w)" if re.match(r"\w", text) else "") + word + (r"(?!\w)" if re.search(r"\w$", text) else "")
     pattern, defines = re.compile(word), re.compile(rf"\b(?:def|class)\s+{word}")
-    with ThreadPoolExecutor(WALK_THREADS) as ex:
-        found = [m for ms in ex.map(lambda p: _find_in_file(p, text, pattern), _code_files()) for m in ms]
+
+    def search(paths: list) -> list:
+        with ThreadPoolExecutor(WALK_THREADS) as ex:
+            return list(ex.map(lambda p: _find_in_file(p, text, pattern), paths))
+    paths = _code_files()
+    found = search(paths)
+    if paths and (None in found or not any(found)):          # is the list out of date?
+        newer = _code_files(FILE_LIST_RETRY_SECS)
+        if newer is not paths:
+            found = search(newer)
+    found = [m for ms in found for m in ms or ()]
     found.sort(key=lambda m: (not defines.search(m["lines"][m["at"]]), m["hit"]["rel_path"],
                               m["hit"].get("chunk", 0), m["at"]))
     shown = found[:max(1, min(int(max_results), 30))]

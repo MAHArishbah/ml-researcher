@@ -38,6 +38,50 @@ def test_finds_an_edit_made_after_the_last_search(project):
     assert _found("new_name") == [("app/model.py", "new_name", 3)] and _found("old_name") == []
 
 
+@pytest.fixture
+def listings(monkeypatch):
+    """The folders listed so far; age(seconds) makes the saved list of files that much older."""
+    walked, walk = [], codeindex.walk
+    monkeypatch.setattr(codeindex, "walk", lambda root: walked.append(root) or walk(root))
+
+    def age(seconds: float) -> list:
+        codeindex._files["at"] = codeindex.time.monotonic() - seconds
+        return walked
+    return age
+
+
+def test_a_file_created_after_the_list_was_made_is_found(project, listings):
+    project("a.py", "x = 1\n")
+    assert _found("x") == [("a.py", "<module>", 1)]
+    project("rope.py", "def apply_rope(x):\n    return x\n")
+    assert _found("apply_rope") == [] and len(listings(59)) == 1    # a list this new isn't made again
+    assert _found("apply_rope") == [] and len(listings(61)) == 1
+    assert _found("apply_rope") == [("rope.py", "apply_rope", 1)] and len(listings(61)) == 2
+    assert _found("not_there") == [] and _found("not_there") == [] and len(listings(0)) == 3    # once a minute at most
+
+
+@pytest.mark.parametrize("new", ["helpers.py", "lib/utils.py"], ids=["renamed", "moved"])
+def test_a_renamed_or_moved_file_is_found_at_its_new_place(new, project, listings, tmp_path):
+    """Also when another file matches: the missing one shows that the list is out of date."""
+    old = project("utils.py", "def clip(x):\n    return x\n")
+    project("use.py", "clip(1)\n")
+    want = [("utils.py", "clip", 1), ("use.py", "<module>", 1)]
+    assert _found("clip") == want
+    (tmp_path / new).parent.mkdir(exist_ok=True)
+    old.rename(tmp_path / new)
+    assert _found("clip") == want[1:] and len(listings(61)) == 1
+    assert _found("clip") == [(new, "clip", 1), want[1]] and len(listings(61)) == 2
+
+
+def test_the_list_is_kept_for_ten_minutes_while_searches_find_something(project, listings):
+    project("a.py", "x = 1\n")
+    _found("x")
+    project("b.py", "x = 2\n")
+    assert len(listings(599)) == 1
+    assert _found("x") == [("a.py", "<module>", 1)] and len(listings(601)) == 1
+    assert _found("x") == [("a.py", "<module>", 1), ("b.py", "<module>", 1)] and len(listings(0)) == 2
+
+
 def test_hits_carry_path_symbol_and_two_lines_of_context_with_definitions_first(project):
     project("a/use.py", "import m\n\nclass Net:\n    size = 1\n\n    def run(self):\n        a = 1\n"
                         "        return m.apply_rope(a)\n\n\nprint(1)\napply_rope(2)\n")

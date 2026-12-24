@@ -372,8 +372,9 @@ def search_my_code(query: str, top_k: int = 5, language: str = "") -> dict:
 
 
 def find_in_my_code(text: str, whole_word: bool = True, max_results: int = 30) -> dict:
-    """Find every line that contains an exact name or text in the user's own code, as the files are on disk now.
-    Use it for where a name is defined, called or used; use search_my_code to search by meaning.
+    """Find every line that contains an exact name or text in the user's own code. Use it for where a name is defined,
+    called or used; use search_my_code to search by meaning. Files are read as they are now, but one that was created,
+    renamed or moved in the last 10 minutes can be missing (in the last minute, if there are no matches at all).
 
     Args:
         text: the exact text, matched literally and case-sensitively, e.g. 'apply_rope' or 'optimizer.step('.
