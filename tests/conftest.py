@@ -25,7 +25,8 @@ def no_network(monkeypatch):
         raise RuntimeError("tests must not use the network (mock the model call instead)")
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket, "create_connection", refuse)
-    from ml_researcher import logging_config  # in case config was imported before this file
+    from ml_researcher import logging_config, pdfworker  # in case config was imported before this file
+    monkeypatch.setattr(pdfworker, "use", lambda: None)  # a UI test must not switch it on for the tests after it
     monkeypatch.setattr(logging_config, "LOG_TO_GCP", False)
     monkeypatch.setattr(logging_config, "LOG_DIR", _TEST_LOG_DIR)
     monkeypatch.setattr(logging_config, "LOG_FILE", _TEST_LOG_DIR / "agent.jsonl")

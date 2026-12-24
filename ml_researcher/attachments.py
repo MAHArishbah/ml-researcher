@@ -26,7 +26,7 @@ from .config import DATA_DIR, DOCS_DIR, private_dir, read_json, write_json
 from .guards import suspicious
 from .lazy import lazy
 
-docx, pptx, pymupdf = lazy("docx"), lazy("pptx"), lazy("pymupdf")
+docx, pptx = lazy("docx"), lazy("pptx")
 
 log = logging.getLogger("ml_researcher.attachments")
 
@@ -109,11 +109,7 @@ def validate_document(blob: bytes, ext: str) -> None:
         raise ValueError(f"file is too large ({mb:.1f} MB; max {cap} MB)")
     if ext == "pdf":
         try:
-            with pymupdf.open(stream=blob, filetype="pdf") as doc:
-                if doc.is_encrypted and not doc.authenticate(""):
-                    raise ValueError("PDF is password-protected")
-                if len(doc) == 0:
-                    raise ValueError("PDF has no pages")
+            readers.check_pdf(blob)
         except ValueError:
             raise
         except Exception as e:

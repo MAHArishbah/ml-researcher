@@ -23,6 +23,7 @@ from ml_researcher import (
     export,
     llm,
     memory,
+    pdfworker,
     readers,
     sources,
     stt,
@@ -40,6 +41,7 @@ from ml_researcher.runner import REPLY_NODES, TurnCancelled, run_turn
 from ml_researcher.vision import save_upload
 
 setup_logging(app="ui")
+pdfworker.use()                              # read PDFs outside this process: they leave ~170 MB behind
 
 STEP_LABELS = {
     "vision": "Read the attached image",

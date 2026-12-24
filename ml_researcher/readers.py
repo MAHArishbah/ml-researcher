@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .lazy import lazy
+from .pdfworker import in_helper
 from .vision import caption, prepare
 
 docx, pymupdf = lazy("docx"), lazy("pymupdf")       # ~5 s to import: loaded when the first document is read
@@ -278,6 +279,7 @@ def _give_memory_back() -> None:
         ctypes.CDLL(None).malloc_trim(0)
 
 
+@in_helper(lambda sections: [tuple(s) for s in sections])
 def _pdf_sections(p: Path, max_vision_pages: int | None = None,
                   repair_garbled: bool = False) -> list[tuple[str, str]]:
     try:
@@ -287,6 +289,7 @@ def _pdf_sections(p: Path, max_vision_pages: int | None = None,
         _give_memory_back()
 
 
+@in_helper(lambda r: (r[0], [tuple(s) for s in r[1]]))
 def pdf_bytes_sections(blob: bytes, max_vision_pages: int | None = 0) -> tuple[str, list[tuple[str, str]]]:
     """Parse PDF bytes into (metadata_title, [(section_breadcrumb, text)]) for /read and arXiv PDF fallback."""
     try:
@@ -297,11 +300,24 @@ def pdf_bytes_sections(blob: bytes, max_vision_pages: int | None = 0) -> tuple[s
         _give_memory_back()
 
 
+@in_helper()
+def check_pdf(blob: bytes) -> None:
+    """Raises ValueError for a PDF that needs a password or has no pages, the library's own error if it can't be
+    opened."""
+    with pymupdf.open(stream=blob, filetype="pdf") as doc:
+        if doc.is_encrypted and not doc.authenticate(""):
+            raise ValueError("PDF is password-protected")
+        if len(doc) == 0:
+            raise ValueError("PDF has no pages")
+
+
+@in_helper()
 def pdf_page_count(p: Path) -> int:
     with pymupdf.open(p) as doc:
         return len(doc)
 
 
+@in_helper()
 def pdf_page_png(p: Path, page_no: int, dpi: int = 140) -> bytes:
     """Render a 1-based PDF page to PNG bytes (clamped to valid range)."""
     with pymupdf.open(p) as doc:
@@ -311,6 +327,7 @@ def pdf_page_png(p: Path, page_no: int, dpi: int = 140) -> bytes:
         return doc[idx].get_pixmap(dpi=dpi).tobytes("png")
 
 
+@in_helper()
 def pdf_page_text(p: Path, page_no: int) -> str:
     """Extract text (+ Markdown tables) for a single 1-based PDF page."""
     with pymupdf.open(p) as doc:
@@ -323,6 +340,7 @@ def pdf_page_text(p: Path, page_no: int) -> str:
         return f"{text}\n\n{tbl}".strip() if tbl else text
 
 
+@in_helper()
 def pdf_interesting_pages(p: Path, limit: int = 4) -> list[int]:
     """1-based page numbers with garbled math glyphs, figures, or complex vector diagrams."""
     hits: list[tuple[int, int]] = []
