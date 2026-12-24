@@ -124,7 +124,7 @@ if not config.DIGEST_ENABLED:
     st.info("Nightly Digest is disabled (`DIGEST_ENABLED=false` in `.env`). You can still browse past digests below.")
 
 
-@st.fragment(run_every="5s")
+@st.fragment(run_every=5)              # seconds as a number: Streamlit loads pandas (~80 MB) to read "5s"
 def digest_run_panel():
     digest.reap_stale_runs(digest_conn)
     running = digest.active_run(digest_conn)

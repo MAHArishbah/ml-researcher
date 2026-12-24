@@ -8,8 +8,6 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-import altair as alt
-import pandas as pd
 import streamlit as st
 
 from ml_researcher import lab, lab_backlog, lab_sandbox, lab_targets, tools
@@ -374,7 +372,7 @@ with st.expander(exp_title, expanded=bool(staged_dirs)):
 st.divider()
 
 
-@st.fragment(run_every="5s")
+@st.fragment(run_every=5)              # seconds as a number: Streamlit loads pandas (~80 MB) to read "5s"
 def lab_live_panel(active_target_id: str):
     tgt = target_by_id.get(active_target_id) or lab_targets.load_target(active_target_id)
     exps = lab.list_experiments(lab_conn, limit=50, target_id=tgt.id)
@@ -413,6 +411,7 @@ def lab_live_panel(active_target_id: str):
                 tgt.throughput_label: round(e["variant_tok_s"], 0) if e["variant_tok_s"] is not None else None,
                 "Branch": e["branch"] or "—",
             })
+        import pandas as pd  # ~80 MB, only needed once there are experiments to list
         tbl_event = st.dataframe(
             pd.DataFrame(table_rows),
             width="stretch",
@@ -637,6 +636,8 @@ def lab_live_panel(active_target_id: str):
                 if pt.get(curve_key) is not None:
                     curve_rows.append({"step": pt["step"], "value": pt[curve_key], "run": f"Variant ({exp['slug']})"})
             if curve_rows:
+                import altair as alt
+                import pandas as pd
                 df_curve = pd.DataFrame(curve_rows)
                 chart = (
                     alt.Chart(df_curve)

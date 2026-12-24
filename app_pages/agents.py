@@ -393,7 +393,7 @@ def _fmt_duration(job: dict) -> str:
     return f"{secs // 60}m {secs % 60}s" if secs >= 60 else f"{secs}s"
 
 
-@st.fragment(run_every="5s")
+@st.fragment(run_every=5)              # seconds as a number: Streamlit loads pandas (~80 MB) to read "5s"
 def runs_panel():
     jobs.reap_stale_jobs(jobs_conn)
     all_jobs = jobs.list_jobs(jobs_conn, limit=25)
