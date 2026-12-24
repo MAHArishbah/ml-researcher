@@ -16,6 +16,7 @@ import pytest
 from ml_researcher import attachments, chat, ingest, jobs, pdfworker, readers, store_chroma
 
 ROOT = Path(__file__).resolve().parent.parent
+real_use = pdfworker.use                                            # conftest.py replaces it during a test
 
 
 def _pdf(pages=3, text="1 Fisher metric\nNatural gradient text. " * 12, toc=True, picture=False) -> bytes:
@@ -204,6 +205,27 @@ def test_a_stuck_page_ends_only_its_own_helper(helper, monkeypatch, tmp_path):
         other.close()
 
 
+def test_a_pdf_that_needs_too_much_memory_ends_only_its_own_helper(helper, monkeypatch, tmp_path):
+    ok, big = tmp_path / "ok.pdf", tmp_path / "big.pdf"
+    ok.write_bytes(_pdf(1))
+    big.write_bytes(_pdf(1, "much more memory", toc=False))
+    want = _here(monkeypatch, readers.read_sections, ok, 0)
+    # 3 GB of addresses that nothing is written to don't count. "big" takes 0.8 GB (once), if nobody stops it
+    _helpers_first_run(monkeypatch, "import mmap, pymupdf, time; unused = mmap.mmap(-1, 3 << 30); taken = []; "
+                                    "read = pymupdf.Page.get_text; take = lambda: [(taken.append(b'x' * 10**7), "
+                                    "time.sleep(.01)) for _ in range(80)]; pymupdf.Page.get_text = lambda *a, **k: "
+                                    "(t := read(*a, **k), 'much more memory' in str(t) and not taken and take())[0]")
+    monkeypatch.setattr(pdfworker.config, "PDF_MEMORY_MB", 550)
+    assert readers.read_sections(ok, 0) == want
+    first = helper._free[0].proc
+    with pytest.raises(pdfworker.HelperDied, match=r"^the PDF reader needed over 550 MB of memory for this file"):
+        readers.read_sections(big, 0)
+    assert first.returncode == -signal.SIGKILL and not helper._free and not helper._busy     # no second try
+    assert readers.read_sections(ok, 0) == want                     # straight after it, in a new helper
+    monkeypatch.setattr(pdfworker.config, "PDF_MEMORY_MB", 0)       # no limit
+    assert "much more memory" in str(readers.read_sections(big, 0))
+
+
 def test_a_slow_pdf_is_read_to_the_end(helper, monkeypatch, tmp_path):
     """Every page has the full time: 4 pages of 1.2 s pass a limit of 3 s."""
     doc = pymupdf.open()
@@ -256,6 +278,13 @@ def test_the_upload_check_says_that_the_reader_got_stuck(monkeypatch):
     monkeypatch.setattr(readers, "check_pdf", check)
     with pytest.raises(ValueError, match=r"^the PDF reader got stuck on this file$"):
         attachments.validate_document(b"%PDF", "pdf")
+
+
+def test_stays_off_on_windows(monkeypatch):
+    monkeypatch.setattr(pdfworker, "_on", False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    real_use()
+    assert not pdfworker._on
 
 
 def test_jobs_switch_the_helper_on(monkeypatch, tmp_path):

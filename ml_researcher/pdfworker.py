@@ -6,7 +6,8 @@ IDLE_SECONDS, then exits and all of it goes back to the system. A PDF that crash
 the app. Off until use() is called: the UI, the terminal chat, agent jobs and ingest do.
 
 A PDF can also keep the library busy for ever. It holds Python's lock meanwhile, so no code of ours runs in the helper:
-the operating system ends it, after PAGE_SECONDS on one page or as soon as the app has ended.
+the operating system ends it, after PAGE_SECONDS on one page or as soon as the app has ended. And it can make the
+library take more and more memory: the app watches that while it waits, and ends the helper above config.PDF_MEMORY_MB.
 
 The helper makes no model calls: when a page needs a caption it asks the app, whose vision.caption() does it with the
 usual cache and pacing. Messages are JSON + raw bytes, never pickle: a PDF is untrusted input."""
@@ -15,6 +16,7 @@ import contextlib
 import functools
 import json
 import os
+import re
 import select
 import signal
 import struct
@@ -22,6 +24,8 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+
+from . import config
 
 IDLE_SECONDS = 120
 PAGE_SECONDS = 180                           # for one page: each page starts the clock again, so long PDFs finish
@@ -32,12 +36,14 @@ _lock = threading.Lock()
 
 
 class HelperDied(RuntimeError):
-    """The helper ended in the middle of a call: it was stuck, the PDF library crashed, or memory ran out."""
+    """The helper ended in the middle of a call: it was stuck, needed too much memory, or the PDF library crashed."""
 
 
 def use() -> None:
-    """From now on, functions marked @in_helper run in a helper process."""
+    """From now on, functions marked @in_helper run in a helper process. Not on Windows: it lacks what ends a helper."""
     global _on
+    if sys.platform == "win32":
+        return
     if not _on:
         # Exit functions run in reverse order. This import registers the one that waits for the worker threads, so
         # ours must be registered after it.
@@ -114,6 +120,23 @@ class _Helper:
             with contextlib.suppress(OSError):
                 pipe.close()
 
+    def _memory_mb(self) -> float:
+        """What it really uses, swapped-out parts included. (Not the address space: that is far larger and harmless.)"""
+        with contextlib.suppress(OSError):   # it has just ended, or this system has no /proc
+            status = Path(f"/proc/{self.proc.pid}/status").read_text()
+            return sum(map(int, re.findall(r"^Vm(?:RSS|Swap):\s*(\d+) kB", status, re.M))) / 1024
+        return 0
+
+    def _wait(self) -> None:
+        """Until it says something or ends, but never let it take more memory than allowed."""
+        said = select.poll()
+        said.register(self.proc.stdout, select.POLLIN)
+        while not said.poll(100):            # ms: a page can add several hundred MB per second
+            if 0 < config.PDF_MEMORY_MB < self._memory_mb():
+                self.proc.kill()             # it would need as much again: don't try another helper
+                raise HelperDied(f"the PDF reader needed over {config.PDF_MEMORY_MB:,} MB of memory for this file "
+                                 "(PDF_MEMORY_MB in .env sets this limit)")
+
     def _was_stuck(self) -> bool:
         with contextlib.suppress(subprocess.TimeoutExpired):
             return self.proc.wait(5) == -signal.SIGALRM
@@ -125,6 +148,7 @@ class _Helper:
         try:
             _send(self.proc.stdin, [name, args, kwargs])
             while True:
+                self._wait()
                 kind, *rest = _receive(self.proc.stdout)
                 heard = True
                 if kind == "caption":

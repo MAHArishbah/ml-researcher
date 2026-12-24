@@ -47,6 +47,7 @@ EMBED_DIM = int(os.getenv("EMBED_DIM", "768"))
 EMBED_BATCH = int(os.getenv("EMBED_BATCH", "64"))                        # chunks sent per embed_content call
 EMBED_WORKERS = int(os.getenv("EMBED_WORKERS", "4"))
 FILE_WORKERS = int(os.getenv("FILE_WORKERS", "2"))
+PDF_MEMORY_MB = int(os.getenv("PDF_MEMORY_MB", "2048"))     # one PDF reader may use this much (0 = no limit)
 HYBRID = os.getenv("HYBRID_SEARCH", "true").lower() == "true"
 HNSW_EF_SEARCH = int(os.getenv("HNSW_EF_SEARCH", "100"))
 # Retrieval upgrades (see README "Retrieval upgrades"):
