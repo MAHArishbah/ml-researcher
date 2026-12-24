@@ -1,9 +1,11 @@
 """Better logs: redacted researcher errors and per-stage timing for notes searches."""
+import json
 import time
 from types import SimpleNamespace
 
 import chromadb
 import numpy as np
+import pytest
 
 from ml_researcher import graph, llm, store_chroma
 
@@ -32,6 +34,19 @@ def test_researcher_failure_logs_error_type_and_redacted_short_text(caplog, monk
     assert api_key not in fields["error"] and api_key not in rec[0].getMessage()
     assert bearer not in fields["error"] and bearer not in rec[0].getMessage()
     assert "<redacted>" in fields["error"]
+
+
+@pytest.mark.parametrize("secret", ["abc.DEF-123_x/y+z==", "x7"])
+@pytest.mark.parametrize("header", ["Authorization: Bearer {}", "Authorization: Basic {}", "Authorization: Token {}",
+                                    "Bearer {}", "bearer: {}", "bearer={}"])
+def test_no_form_of_an_authorization_header_leaves_its_token(header, secret):
+    header = header.format(secret)
+    name, _, value = header.partition(": ")
+    headers = {name: value} if value else {"Authorization": header}
+    for text in (header, str(headers), json.dumps(headers), json.dumps(headers, separators=(",", ":"))):
+        cleaned = graph._clean_error(RuntimeError(f"HTTP 401 for {text}, retry later"))
+        assert secret not in cleaned and cleaned.count("<redacted>") == 1, cleaned
+        assert cleaned.startswith("HTTP 401 for ") and cleaned.endswith(", retry later")
 
 
 def test_notes_search_logs_stage_timings(tmp_path, monkeypatch, caplog):

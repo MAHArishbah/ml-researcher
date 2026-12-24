@@ -683,14 +683,15 @@ def _source_hits(result) -> list:
     return out
 
 
-_BEARER_RE = re.compile(r"(?i)\b(bearer|authorization)\s*[:=]?\s*[^\s,;\"']{6,}")
+_BEARER_RE = re.compile(r"""(?i)\b(authorization["']?\s*[:=]?\s*["']?(?:(?:bearer|basic|token|digest|apikey)\s+)?|"""
+                        r"""bearer["']?\s*[:=]?\s*["']?)[^\s,;"']+""")
 
 
 def _clean_error(e: Exception, limit: int = 300) -> str:
     """Shortened error text with secrets and bearer tokens removed, safe for logs."""
     from .codeindex import redact
     text, _ = redact(str(e))
-    text = _BEARER_RE.sub(lambda m: f"{m[1]} <redacted>", text)
+    text = _BEARER_RE.sub(r"\1<redacted>", text)
     return " ".join(text.split())[:limit]
 
 
