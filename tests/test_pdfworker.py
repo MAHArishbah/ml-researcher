@@ -458,6 +458,29 @@ def test_crashing_pdf_on_used_helper_is_tried_only_once(helper, monkeypatch, tmp
     assert len(starts) == 1 and not helper._free and not helper._busy
 
 
+def test_a_crashing_pdf_is_read_once_and_the_other_idle_helpers_survive(helper, monkeypatch, tmp_path):
+    ok, crash, tries = tmp_path / "ok.pdf", tmp_path / "crash.pdf", tmp_path / "tries"
+    ok.write_bytes(_pdf(1))
+    crash.write_bytes(_pdf(1) + b"\n%crash")
+    _helpers_first_run(monkeypatch, "import os, pymupdf; read = pymupdf.open; pymupdf.open = lambda p, *a, **k: "
+                                    f"(open({str(tries)!r}, 'a').write('x'), os.kill(os.getpid(), 11)) "
+                                    "if (isinstance(p, (str, os.PathLike)) and b'%crash' in open(p, 'rb').read()) "
+                                    "else read(p, *a, **k)")
+    idle = []
+    for _ in range(3):                                              # as after three files read at once
+        assert readers.pdf_page_count(ok) == 1
+        idle.append(helper._free.pop())
+    helper._free.extend(idle)
+    with pytest.raises(pdfworker.HelperDied, match=r"^the PDF reader stopped unexpectedly$"):
+        readers.pdf_page_count(crash)
+    assert tries.read_text() == "x" and idle[2].proc.returncode == -signal.SIGSEGV
+    assert helper._free == idle[:2] and [h.proc.poll() for h in idle[:2]] == [None, None]
+
+    idle[1].proc.kill()                                             # the next one to be used, while it is idle
+    idle[1].proc.wait(timeout=10)
+    assert readers.pdf_page_count(ok) == 1 and helper._free == idle[:1] and not helper._busy
+
+
 def test_helper_killed_while_idle_then_good_pdf_reads_normally(helper, tmp_path):
     p = tmp_path / "ok.pdf"
     p.write_bytes(_pdf(2))
