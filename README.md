@@ -157,7 +157,7 @@ LOG_TO_GCP=true                          # optional, see Monitoring
 | `DASHBOARD_TZ` | `UTC` | time zone for the dashboard page, e.g. `Asia/Kolkata` |
 | `RAG_LOCATION`, `RAG_CORPUS_NAME` | `europe-west4`, `ml-notes` | only used with `rag_engine` |
 | `DIGEST_ENABLED`, `DIGEST_MAX_ITEMS` | `true`, `12` | enable the Nightly Digest page/worker and default morning shortlist size (0 = unlimited) |
-| `IMAGE_GEN`, `IMAGE_MODEL` | `false`, (empty) | opt-in `/imagine <description>` AI illustrations (e.g. `gemini-3.1-flash-image` on Vertex AI `global`) |
+| `IMAGE_GEN`, `IMAGE_MODEL` | `false`, (empty) | opt-in `/imagine <description>` AI illustrations (`gemini-3-pro-image` or the cheaper `gemini-3.1-flash-image`, on Vertex AI `global`) |
 | `IMAGE_DAILY_CAP`, `IMAGE_MAX_PROMPT_CHARS`, `IMAGE_TIMEOUT` | `10`, `1000`, `180` | cross-process daily cap (1–50), max prompt chars, and per-request timeout (s) for `/imagine` |
 
 </details>
@@ -272,7 +272,14 @@ Attach images with **+** in the chat box (it opens **Add attachments**, which li
 
 ### AI illustrations (`/imagine`)
 
-Optional and off by default (`IMAGE_GEN=false`). When enabled with an explicit `IMAGE_MODEL` (for example `gemini-3.1-flash-image` on Vertex AI `global`, \$0.067 per 1K image — worst-case \$0.67/day at the default cap of 10), typing `/imagine <description>` in Researcher generates **one** illustration and displays it under the reply with the caption *"AI-generated illustration — may be inaccurate; not a source"*.
+Optional and off by default (`IMAGE_GEN=false`). When enabled with an explicit `IMAGE_MODEL` (on Vertex AI `global`; prices below), typing `/imagine <description>` in Researcher generates **one** illustration and displays it under the reply with the caption *"AI-generated illustration — may be inaccurate; not a source"*.
+
+| `IMAGE_MODEL` | Per 1K image | 10 images (default daily cap) |
+|---|---|---|
+| `gemini-3-pro-image` | \$0.134 | \$1.34 |
+| `gemini-3.1-flash-image` | \$0.067 | \$0.67 |
+
+These are [Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/pricing) image-output prices, checked 23 December 2026. Prompt and thinking tokens are billed on top. `IMAGE_DAILY_CAP` limits the number of images, not the spend.
 
 - **Explicit-only, start-of-message, before the router:** detected only when the user's literal typed message starts with `/imagine <description>` inside `runner.py` before the router runs (zero router, planner, research, or attachment calls; questions like `"how does the /imagine command work?"` never trigger a paid request). If files/images are attached with `/imagine`, the reply notes that they were not sent. The router, model, tools, background agents, Nightly Lab, Nightly Digest, and evals cannot import or trigger `imagegen`.
 - **Text-to-image only & follow-up safe:** sends solely the user's description (capped at `IMAGE_MAX_PROMPT_CHARS`, default 1,000) — never attachments, notes, memory, conversation history, or tool output. Follow-up turns see only the short text line and never send generated images back to the model.
