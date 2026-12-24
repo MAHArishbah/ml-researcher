@@ -69,6 +69,30 @@ def test_streamlit_without_the_function_keeps_its_own_check(monkeypatch):
     assert module_check.remember_loaded_modules() is False
 
 
+def test_two_sessions_starting_together_wrap_it_once(monkeypatch, plain):
+    import threading
+    import time
+    asked = []
+
+    class Slow:                                                         # both would find it not wrapped yet
+        def __call__(self, module):
+            return plain(module)
+
+        def __getattr__(self, name):
+            if name == "original":
+                asked.append(name)
+                time.sleep(0.3)
+            raise AttributeError(name)
+    look_up = Slow()
+    monkeypatch.setattr(watcher, "get_module_paths", look_up)
+    threads = [threading.Thread(target=module_check.remember_loaded_modules) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert asked == ["original"] and watcher.get_module_paths.original is look_up
+
+
 def test_lock_not_held_during_file_lookup_and_concurrent_access_is_safe(monkeypatch):
     import gc
     import threading

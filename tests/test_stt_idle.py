@@ -1,5 +1,7 @@
 """The voice model is dropped after a while without use, and never while a transcription runs."""
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,3 +46,21 @@ def test_a_failed_transcription_restarts_the_countdown_too():
         stt.transcribe(b"not a wav", "base.en")
     assert stt._idle_timer is not None and stt._lock.acquire(blocking=False)
     stt._lock.release()
+
+
+def test_a_timer_that_can_not_start_costs_neither_the_lock_nor_the_transcript(monkeypatch):
+    class Model:
+        def transcribe(self, audio, **kwargs):
+            return [SimpleNamespace(text="flow matching", no_speech_prob=0.0)], None
+
+    class NoThreadsLeft(threading.Timer):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(stt, "_model_cache", ("base.en", Model()))
+    monkeypatch.setattr(stt, "_load_whisper_model", lambda name: Model())
+    monkeypatch.setattr(stt, "_require_model_dir", lambda name: None)
+    monkeypatch.setattr(stt, "decode_wav", lambda data: [0.0] * stt.TARGET_SAMPLE_RATE)
+    monkeypatch.setattr(stt.threading, "Timer", NoThreadsLeft)
+    for _ in range(2):                                              # the second one would find it "already running"
+        assert stt.transcribe(b"wav", "base.en").text == "flow matching"
+    assert not stt._lock.locked()

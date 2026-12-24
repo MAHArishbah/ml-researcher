@@ -194,7 +194,7 @@ def load(folder: Path, key: str):
         cur = json.loads((folder / "current").read_text())
         if cur["format"] != FORMAT or cur["key"] != key:
             return None
-        d = folder / cur["dir"]
+        d = _version(folder, cur["dir"])
         if any(_sha256(d / name) != cur["sha256"][name] for name in FILES):
             return None
         arrays = {n: np.load(d / f"{n}.npy", mmap_mode="r", allow_pickle=False) for n in Bm25Arrays.NAMES}

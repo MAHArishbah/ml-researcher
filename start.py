@@ -34,13 +34,12 @@ def wait_for_server(seconds: float = 15):
     from streamlit import config as st_config
     from streamlit import runtime
     end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        time.sleep(0.02)
+    while (left := end - time.monotonic()) > 0:
         if runtime.exists():
             with contextlib.suppress(OSError, http.client.HTTPException):       # not listening yet
-                ask_server(st_config.get_option("server.port"), bool(st_config.get_option("server.sslCertFile")),
-                           seconds)
+                ask_server(st_config.get_option("server.port"), bool(st_config.get_option("server.sslCertFile")), left)
                 return
+        time.sleep(0.02)
 
 
 def load_first_page():

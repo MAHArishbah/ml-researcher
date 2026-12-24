@@ -9,6 +9,7 @@ Provider-specific extras live behind their own small interfaces: sandbox.py (hos
 (prompt caching).
 """
 import contextlib
+import copy
 import threading
 import time
 
@@ -68,6 +69,9 @@ def _make_shared_credentials():
         Loads ADC lazily on first refresh (so offline client construction still works), serializes refreshes with
         a lock, skips refresh when the token is already valid, and caps each try at AUTH_TIMEOUT (up to
         AUTH_RETRIES tries). Never logs or saves tokens or credentials.
+
+        Google's own refresh() sets the token and its expiry one after the other. So a copy is refreshed and takes the
+        place of _inner when it is complete: readers never wait, and each of them asks one object for both.
         """
 
         def __init__(self):
@@ -142,7 +146,9 @@ def _make_shared_credentials():
                                 self._inner, _ = google.auth.default(scopes=list(_AUTH_SCOPES))
                                 if self._inner.valid:
                                     return
-                            self._inner.refresh(send)
+                            new = copy.copy(self._inner)
+                            new.refresh(send)
+                            self._inner = new
                             return
                         except TransportError as e:
                             last_err = e

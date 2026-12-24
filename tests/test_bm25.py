@@ -142,6 +142,27 @@ def test_every_file_is_on_the_disk_before_current_points_at_it(tmp_path, monkeyp
     assert when_replaced == [{*bm25.FILES, "current"}]
 
 
+@pytest.mark.parametrize("name", ["../elsewhere", "{abs}", ".", "..", "", "v1/../../elsewhere", "v_link", "current",
+                                  None, 5, ["v1"]])
+def test_only_a_folder_inside_the_index_is_ever_read(name, tmp_path, monkeypatch):
+    """Even if its checksums are right."""
+    index, elsewhere = tmp_path / "index", tmp_path / "elsewhere"
+    for folder in (index, elsewhere):
+        _save(folder, "k")
+    [good] = elsewhere.glob("v*")
+    current = json.loads((elsewhere / "current").read_text())
+    for file in good.iterdir():
+        file.rename(elsewhere / file.name)                          # so that "../elsewhere" holds a valid copy
+    (index / "v_link").symlink_to(elsewhere)
+    name = str(elsewhere) if name == "{abs}" else name
+    (index / "current").write_text(json.dumps({**current, "dir": name}))
+    read, checksum = [], bm25._sha256
+    monkeypatch.setattr(bm25, "_sha256", lambda path: read.append(path) or checksum(path))
+    assert bm25.load(index, "k") is None and read == []
+    _save(index, "k")                                               # and saving again deletes nothing there
+    assert bm25.load(index, "k")[1] == ["a"] and (elsewhere / "ids.json").exists()
+
+
 def _save(folder, key: str, word: str = "a"):
     bm25.save(folder, key, bm25.Bm25Arrays.build([[word]]), [word], ["md"])
 

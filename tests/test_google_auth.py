@@ -1,9 +1,17 @@
 """Shared Google sign-in credentials: one lock, bounded timeout + retries, no leaked secrets."""
+import datetime
 import json
 import os
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import google.auth
+import pytest
+from google.auth.credentials import Credentials
+from google.auth.exceptions import TransportError
 
 from ml_researcher import embeddings, llm
 
@@ -165,6 +173,45 @@ def test_all_google_clients_share_one_credentials_object_and_anthropic_is_unchan
     assert llm.genai_client()._api_client._credentials is shared
     assert embeddings.client()._api_client._credentials is shared
     assert llm.AUTH_TIMEOUT == 10.0 and llm.AUTH_RETRIES == 3
+
+
+@pytest.mark.parametrize("answer", ["ok", "connection lost"])
+def test_a_token_is_never_seen_with_another_ones_expiry(answer, monkeypatch):
+    """While a refresh is half done, readers get the old pair, and get it at once."""
+    past, future = (datetime.datetime(year, 1, 1) for year in (2020, 2099))
+    half_done, go_on = threading.Event(), threading.Event()
+
+    class Slow(Credentials):
+        def refresh(self, request):
+            self.token = "new"
+            half_done.set()
+            assert go_on.wait(20)
+            if answer != "ok":
+                raise TransportError(answer)
+            self.expiry = future
+    loaded = Slow()
+    loaded.token, loaded.expiry = "old", past
+    monkeypatch.setattr(google.auth, "default", lambda scopes: (loaded, "project"))
+    creds = llm._make_shared_credentials()
+
+    def seen():
+        creds.apply(headers := {})
+        return creds.token, creds.expiry, creds.valid, creds.expired, headers["authorization"]
+    old = ("old", past, False, True, "Bearer old")
+    with ThreadPoolExecutor(2) as ex:
+        refreshing = ex.submit(creds.refresh)
+        try:
+            assert half_done.wait(20)
+            assert ex.submit(seen).result(timeout=5) == old         # a reader that waits for the lock would time out
+        finally:
+            go_on.set()
+        if answer == "ok":
+            refreshing.result(20)
+            assert seen() == ("new", future, True, False, "Bearer new")
+        else:
+            with pytest.raises(TransportError, match="3 tries"):
+                refreshing.result(20)
+            assert seen() == old
 
 
 def test_token_request_unanswered_once_then_works(tmp_path):

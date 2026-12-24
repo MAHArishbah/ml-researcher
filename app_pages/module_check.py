@@ -20,27 +20,31 @@ def _settled(module) -> bool:
             and not getattr(getattr(module, "__spec__", None), "_initializing", False))
 
 
+def _remembering(original):
+    """Streamlit's function, asked only once for each module."""
+    def look_up(module):
+        if not _settled(module):
+            return original(module)
+        with _lock:
+            paths = _known.get(module)
+        if paths is None:
+            paths = original(module)         # never hold _lock while looking up files on disk
+            with _lock:
+                _known[module] = paths
+        return paths
+    look_up.original = original
+    return look_up
+
+
 def remember_loaded_modules() -> bool:
     """Look up every module loaded so far now, instead of in the next click. Uses a private function of Streamlit
     (1.66): if an upgrade removes it, Streamlit's own check simply runs as before and this returns False."""
     try:
         from streamlit.watcher import local_sources_watcher as watcher
-        look_up = watcher.get_module_paths
-        if not hasattr(look_up, "original"):
-            original = look_up
-
-            def look_up(module):
-                if not _settled(module):
-                    return original(module)
-                with _lock:
-                    paths = _known.get(module)
-                if paths is None:
-                    paths = original(module)             # never hold _lock while looking up files on disk
-                    with _lock:
-                        _known[module] = paths
-                return paths
-            look_up.original = original
-            watcher.get_module_paths = look_up
+        with _lock:                          # two sessions can start at the same time: only one may wrap it
+            look_up = watcher.get_module_paths
+            if not hasattr(look_up, "original"):
+                look_up = watcher.get_module_paths = _remembering(look_up)
         for module in list(sys.modules.values()):
             look_up(module)
         return True

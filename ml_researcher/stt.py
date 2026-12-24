@@ -473,9 +473,13 @@ def transcribe(data: bytes, model_name: str | None = None) -> Transcript:
         )
         raise STTError(f"Local transcription failed ({type(e).__name__}).") from e
     finally:
-        if _model_cache is not None:
-            _unload_when_idle()
-        _lock.release()
+        try:
+            if _model_cache is not None:
+                _unload_when_idle()
+        except Exception as e:                  # e.g. no thread left for the timer: the next use tries again
+            log.warning("stt model stays loaded: %s", e)
+        finally:
+            _lock.release()
 
 
 def download_model(model_name: str | None = None) -> Path:

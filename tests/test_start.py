@@ -1,6 +1,7 @@
 """start.py must behave like `streamlit run ui.py`, with the first page's libraries loaded a little earlier."""
 import json
 import ssl
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,3 +59,23 @@ def test_waits_for_the_server_with_http_and_https(cert, monkeypatch):
     want = ("HTTPS", "127.0.0.1", 8501, (False, ssl.CERT_NONE)) if cert else ("HTTP", "127.0.0.1", 8501, None)
     assert asked == [want] * 4 + ["answered"]
     assert ssl._create_default_https_context is before and ssl.create_default_context().check_hostname
+
+
+def test_waiting_for_the_server_never_takes_longer_than_said(monkeypatch):
+    """Each try gets the time that is left, not all of it again."""
+    from streamlit import runtime
+    clock, given = SimpleNamespace(now=100.0), []
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    def no_answer(port, https, seconds):
+        given.append(seconds)
+        clock.now += min(seconds, 4)                                    # the server accepts, then says nothing
+        raise TimeoutError
+    monkeypatch.setattr(start, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    monkeypatch.setattr(start, "ask_server", no_answer)
+    monkeypatch.setattr(runtime, "exists", lambda: True)
+    start.wait_for_server(15)
+    assert len(given) == 4 and all(0 < left <= 15 - 4 * n for n, left in enumerate(given))
+    assert clock.now <= 115.1

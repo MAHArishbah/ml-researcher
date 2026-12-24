@@ -30,8 +30,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 from tqdm import tqdm
 
-from . import config, ratelimit, store_chroma
-from .evaluate import EVAL_DIR, MODES, _run_dir, _save, _use_index
+from . import config, ratelimit, rerank, store_chroma
+from .evaluate import EVAL_DIR, MODES, _counting_rerank, _rerank_failures, _run_dir, _save, _use_index
 from .llm import chat_model, structured
 from .prompts import prompt
 
@@ -206,12 +206,18 @@ def evaluate(args):
         raise SystemExit(f"no labelled queries in {LABELS}: run `python -m ml_researcher.realistic build` first")
     _use_index(args.index)
     modes = args.modes.split(",")
+    if any(MODES[m][1] for m in modes) and not rerank.available():
+        print("COHERE_API_KEY not set: skipping the rerank modes")
+        modes = [m for m in modes if not MODES[m][1]]
+        if not modes:
+            raise SystemExit("no modes left to evaluate")
+    rerank.rerank = _counting_rerank
     print(f"{len(rows)} labelled queries | modes {modes} | Cohere calls: "
           f"{len(rows) * sum(MODES[m][1] for m in modes)}")
     ratelimit.batch_mode()
     run, out, summary, cache = _run_dir("realistic"), [], {}, {}
     for mode in modes:
-        per = []
+        per, failures_before = [], _rerank_failures()
         for r in tqdm(rows, desc=mode, dynamic_ncols=True):
             hits = _search(r["query"], mode, 10, args.neighbors)
             if args.neighbors:                     # widened passages: score them as the agent sees them, cut to fit
@@ -220,7 +226,9 @@ def evaluate(args):
             per.append((r["source"], s))
             out.append({"qid": r["qid"], "source": r["source"], "mode": mode, **s,
                         "retrieved": [f"{h['name']}#{h['chunk']}" for h in hits]})
-        summary[mode] = {}
+        if failed := _rerank_failures() - failures_before:
+            print(f"WARNING: {failed} rerank call(s) failed in mode {mode}; those queries used the fused order")
+        summary[mode] = {"rerank_failures": failed}
         for group in ("all", "user", "tool"):
             sub = [s for src, s in per if group in ("all", src)]
             if sub:
