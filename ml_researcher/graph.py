@@ -694,7 +694,7 @@ def _clean_error(e: Exception, limit: int = 300) -> str:
     return " ".join(text.split())[:limit]
 
 
-def run_researcher(agent, topic: str, query: str, source: str = "") -> tuple[str, list, list, list, list]:
+def run_researcher(agent, topic: str, query: str) -> tuple[str, list, list, list, list]:
     """(report text, hashes of the non-empty raw tool results it saw, URLs those results contained,
     names of the tools it actually ran, note/code passages it saw)."""
     task = f"Topic: {topic}\nSuggested query: {query}"
@@ -702,9 +702,10 @@ def run_researcher(agent, topic: str, query: str, source: str = "") -> tuple[str
         out = agent.invoke({"messages": [HumanMessage(task)], "task": task, "attempts": [], "repeats": 0,
                             "stop": False}, {"recursion_limit": RESEARCHER_RECURSION})
     except Exception as e:                                         # incl. GraphRecursionError (backstop)
+        source = next((k for k, (a, _, _) in SOURCES.items() if a is agent), None)
         err_type, err_text = type(e).__name__, _clean_error(e)
         log.warning("researcher %s failed (%s): %s", source or "unknown", err_type, err_text,
-                    extra={"json_fields": {"event": "researcher_error", "source": source or None,
+                    extra={"json_fields": {"event": "researcher_error", "source": source,
                                            "error_type": err_type, "error": err_text}})
         return f"(no results: {e})", [], [], [], []
     attempts = out.get("attempts", [])
@@ -717,8 +718,7 @@ def researcher_node(source: str):
     agent, plan_key, out_key = SOURCES[source]
 
     def node(state: ResearchState) -> dict:
-        text, keys, urls, calls, hits = run_researcher(agent, state["topic"], state["search_plan"][plan_key],
-                                                       source=source)
+        text, keys, urls, calls, hits = run_researcher(agent, state["topic"], state["search_plan"][plan_key])
         return {out_key: text, "result_keys": keys, "allowed_urls": urls, "tool_calls": calls, "source_hits": hits}
     return node
 
@@ -890,8 +890,7 @@ def followup(task: dict) -> dict:
         _log_tool("python_check", {"task": task["query"]},
                   {"status": "error" if text.startswith("(no results") else "ok", "message": text[:300]}, t0)
     else:
-        text, keys, urls, calls, hits = run_researcher(SOURCES[task["source"]][0], task["topic"], task["query"],
-                                                       source=task["source"])
+        text, keys, urls, calls, hits = run_researcher(SOURCES[task["source"]][0], task["topic"], task["query"])
     entry = {k: task[k] for k in ("source", "query", "reason", "key", "round")}
     return {"followups": [{**entry, "text": text, "result_keys": keys}], "allowed_urls": urls, "tool_calls": calls,
             "source_hits": hits}

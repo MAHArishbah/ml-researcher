@@ -8,7 +8,7 @@ import numpy as np
 from ml_researcher import graph, llm, store_chroma
 
 
-def test_researcher_failure_logs_error_type_and_redacted_short_text(caplog):
+def test_researcher_failure_logs_error_type_and_redacted_short_text(caplog, monkeypatch):
     api_key = "AIzaSyA1234567890abcdefghijklmnopqrstuvwx"
     bearer = "ya29.super_secret_access_token_123456789"
     long_msg = f"HTTP 401 with key {api_key} and Bearer {bearer} " + ("x" * 500)
@@ -17,8 +17,10 @@ def test_researcher_failure_logs_error_type_and_redacted_short_text(caplog):
         def invoke(self, *a, **kw):
             raise TimeoutError(long_msg)
 
+    agent = BrokenAgent()
+    monkeypatch.setitem(graph.SOURCES, "notes", (agent, "local", "local_findings"))
     with caplog.at_level("WARNING", "ml_researcher.graph"):
-        text, keys, urls, calls, hits = graph.run_researcher(BrokenAgent(), "topic", "query", source="notes")
+        text, keys, urls, calls, hits = graph.run_researcher(agent, "topic", "query")
 
     assert text.startswith("(no results:") and (keys, urls, calls, hits) == ([], [], [], [])
     rec = [r for r in caplog.records if getattr(r, "json_fields", {}).get("event") == "researcher_error"]
