@@ -331,7 +331,7 @@ class JobContext:
         self.max_wall_secs = max_wall_secs
         self.max_llm_calls = max_llm_calls
         self.llm_calls = 0
-        self.left_out: list[str] = []        # uploaded files the agent had to do without, and why
+        self.left_out: list[str] = []        # papers the agent had to do without, and why
 
     def check_cancel(self) -> None:
         if is_cancelled(self.conn, self.job_id):
@@ -354,8 +354,8 @@ class JobContext:
         append_step(self.conn, self.job_id, label, status=status, detail=detail)
 
     def leave_out(self, problem: str) -> None:
-        """The agent goes on without an uploaded file. The steps show it, run_job() puts it on top of the report."""
-        self.step("Left out an attached file", status="error", detail=problem)
+        """The agent goes on without a paper. The steps show it, run_job() puts it on top of the report."""
+        self.step("Left out a paper", status="error", detail=problem)
         self.left_out.append(problem)
 
 

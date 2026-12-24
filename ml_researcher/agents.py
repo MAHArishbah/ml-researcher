@@ -143,16 +143,35 @@ def _pick_paper(papers: list[dict], topic: str) -> int:
     return 0
 
 
+def _paper_missing(ctx, problem: str, enough: bool, error: Exception | None = None) -> None:
+    """A paper could not be read. With enough others the job goes on, and its steps and report name the missing one.
+    Otherwise it fails now, with the reason for every paper that is missing."""
+    if enough:
+        ctx.leave_out(problem)
+    elif error and not ctx.left_out:
+        raise error
+    else:
+        raise RuntimeError(f"Too few papers could be read: {'; '.join([*ctx.left_out, problem])}") from error
+
+
 def _read_attached(ctx, file_meta: dict, idx: int, query: str, optional: bool) -> tuple[str, dict] | None:
-    """An uploaded file as (text block, metadata). None if the PDF reader had to be stopped on it and the agent can do
-    without it: the job then goes on with its other sources, and its steps and report say so."""
+    """An uploaded paper as (text block, metadata). None if it has no text or the PDF reader had to be stopped on it,
+    and the agent can do without it (see _paper_missing)."""
     try:
-        return attachments.prepare_document_block(file_meta, idx, query=query)
+        block, meta = attachments.prepare_document_block(file_meta, idx, query=query)
     except pdfworker.HelperDied as e:
-        if not optional:
-            raise
-        ctx.leave_out(str(e))
+        _paper_missing(ctx, str(e), optional, e)
         return None
+    if not meta["chars"]:
+        _paper_missing(ctx, f"'{meta['name']}': no text could be read from this file", optional)
+        return None
+    return block, meta
+
+
+def _arxiv_problem(arxiv_id: str, res: dict) -> str:
+    """Why arxiv_read_paper failed, with the paper's ID."""
+    why = " ".join(str(res.get("message") or "unknown error").split())[:200]
+    return why if arxiv_id in why else f"arXiv:{arxiv_id}: {why}"
 
 
 def _try_budget(ctx, reserve: int = 0) -> bool:
@@ -561,17 +580,24 @@ def run_paper_to_code(params: dict, ctx) -> dict:
                         for p in arx_s["papers"]
                     )
                 )
+            if not paper_id and (arx_s.get("status") != "ok" or not attached_files):
+                why = " ".join(str(arx_s.get("message") or "no paper found").split())[:200]
+                _paper_missing(ctx, f"arXiv search for '{' '.join(topic.split())[:80]}': {why}",
+                               enough=bool(attached_files))
 
     if paper_id:
         ctx.check_cancel()
         ctx.step(f"Reading full sections of arXiv:{paper_id}")
         read_res = tools.arxiv_read_paper(paper_id, query=focus or topic, max_sections=4)
         _collect_urls(allowed_urls, read_res)
-        if read_res.get("title"):
-            paper_title = read_res["title"]
-        arx_txt = _format_arxiv_sections(read_res)
-        _flag_untrusted("arxiv_paper", arx_txt)
-        sections.append(f"PAPER FULL SECTIONS:\n{arx_txt}")
+        if read_res.get("status") == "ok":
+            paper_title = read_res.get("title") or paper_title
+            arx_txt = _format_arxiv_sections(read_res)
+            _flag_untrusted("arxiv_paper", arx_txt)
+            sections.append(f"PAPER FULL SECTIONS:\n{arx_txt}")
+        else:
+            _paper_missing(ctx, _arxiv_problem(paper_id, read_res), enough=bool(attached_files))
+            paper_title = topic or attached_files[0]["name"]     # not the one that is missing
 
         ctx.check_cancel()
         ctx.step(f"Traversing citation graph for arXiv:{paper_id}")
@@ -992,10 +1018,16 @@ def run_paper_comparator(params: dict, ctx) -> dict:
     sections: list[str] = []
     titles: list[str] = []
 
-    for aid in parsed_ids:
+    def enough_with(still_to_read: int) -> bool:                    # titles: only the papers that were read
+        return len(titles) + still_to_read >= 2
+
+    for n, aid in enumerate(parsed_ids, 1):
         ctx.check_cancel()
         ctx.step(f"Reading full sections of arXiv:{aid}")
         read_res = tools.arxiv_read_paper(aid, query=axes, max_sections=3)
+        if read_res.get("status") != "ok":
+            _paper_missing(ctx, _arxiv_problem(aid, read_res), enough_with(len(parsed_ids) - n + len(files)))
+            continue
         _collect_urls(allowed_urls, read_res)
         cits = tools.arxiv_citations(aid, direction="both", max_results=2)
         _collect_urls(allowed_urls, cits)
@@ -1010,8 +1042,7 @@ def run_paper_comparator(params: dict, ctx) -> dict:
     for idx, fmeta in enumerate(files, 1):
         ctx.check_cancel()
         ctx.step(f"Reading attached paper {fmeta.get('name', 'document')}")
-        others = len(titles) + len(files) - idx                     # read so far + still to read
-        if read := _read_attached(ctx, fmeta, idx, axes, optional=others >= 2):
+        if read := _read_attached(ctx, fmeta, idx, axes, optional=enough_with(len(files) - idx)):
             block, meta = read
             attached_files.append(meta)
             titles.append(meta["name"])

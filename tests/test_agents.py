@@ -519,6 +519,105 @@ def test_agents_go_on_without_a_pdf_that_ends_the_reader(agent_env, monkeypatch)
     assert len(model.calls) == 3
 
 
+@pytest.fixture
+def papers(agent_env, monkeypatch):
+    """run(agent, params) -> (job, report or None, what the model was sent). arXiv answers 503 for the IDs in `down`; a
+    PDF called stuck.pdf ends the reader; pdf(name) is an uploaded one."""
+    down, model = set(), FakeLLM(AIMessage("## Report\nDone."))
+    real = readers.read_sections
+
+    def read(path, *args, **kwargs):
+        if Path(path).name in stuck:
+            raise pdfworker.HelperDied("the PDF reader got stuck on this file")
+        return real(path, *args, **kwargs)
+
+    def page(url):
+        aid = url.rsplit("/", 1)[1]
+        if aid in down:
+            raise tools.urlreader.ReadError("HTTP 503")
+        return {"url": url, "title": f"Paper {aid}", "text": f"The objective of {aid} is explained here. " * 5}
+    stuck = set()
+    monkeypatch.setattr(readers, "read_sections", read)
+    monkeypatch.setattr(tools.urlreader, "read", page)
+    monkeypatch.setattr(tools, "arxiv_citations", lambda aid, **k: {"status": "error"})
+    monkeypatch.setattr(tools, "arxiv_search", lambda q, **k: {"status": "error", "message": "HTTP 503"})
+    monkeypatch.setattr(agents, "_resolve_canonical_paper", lambda topic, urls: None)
+    monkeypatch.setattr(agents, "_fetch_top_github_implementation", lambda *a, **k: ("(none)", []))
+    for search in ("search_local_notes", "search_my_code"):
+        monkeypatch.setattr(tools, search, lambda q, top_k=4: {"status": "ok", "hits": []})
+    monkeypatch.setattr(g, "SANDBOX", None)
+    monkeypatch.setattr(agents, "MAIN_LLM", model)
+
+    def pdf(name):
+        meta = attachments.save_doc_upload(_pdf_bytes(f"What {name} says about the partition function."), name)
+        if name == "stuck.pdf":
+            stuck.add(Path(meta["path"]).name)
+        return meta
+
+    def run(agent, params):
+        model.calls.clear()
+        job = jobs.create_job(agent_env.jobs_conn, agent, "Title", params | {"verify_math": False})
+        job = jobs.run_job(job["id"], conn=agent_env.jobs_conn, saver=agent_env.saver, study_conn=agent_env.study_conn)
+        if job["status"] == "failed":
+            return job, None, model.calls
+        saved = g.build_graph(checkpointer=agent_env.saver).get_state(
+            {"configurable": {"thread_id": job["result_thread_id"]}}).values["messages"]
+        return job, saved[-1].content, str(model.calls)
+    return SimpleNamespace(run=run, pdf=pdf, down=down)
+
+
+NO_A, NO_B = ("Could not read arXiv paper 2210.02747: HTTP 503", "Could not read arXiv paper 2006.11239: HTTP 503")
+NO_PDF = "'stuck.pdf': the PDF reader got stuck on this file"
+NO_SEARCH = "arXiv search for 'flow matching': HTTP 503"
+TOO_FEW = "RuntimeError: Too few papers could be read: "
+A, B = "2210.02747", "2006.11239"
+
+
+@pytest.mark.parametrize("agent, params, files, why", [
+    ("paper_comparator", {"arxiv_ids": f"{A} {B}"}, ["stuck.pdf"], [NO_A, NO_B]),        # the PDF can't save it
+    ("paper_comparator", {"arxiv_ids": f"{A} {B}"}, ["good.pdf"], [NO_A, NO_B]),
+    ("paper_comparator", {"arxiv_ids": A}, ["good.pdf", "stuck.pdf"], [NO_A, NO_PDF]),
+    ("paper_to_code", {"topic": "flow matching"}, ["stuck.pdf"], [NO_PDF, NO_SEARCH]),
+    ("paper_to_code", {"topic": "flow matching"}, [], [NO_SEARCH]),
+    ("paper_to_code", {"arxiv_id": A}, ["stuck.pdf"], [NO_PDF, NO_A]),
+    ("paper_to_code", {"arxiv_id": A}, [], [NO_A]),
+])
+def test_too_few_papers_read_fails_the_job_with_every_reason(agent, params, files, why, papers):
+    papers.down.update((A, B))
+    metas = [papers.pdf(name) for name in files]
+    job, _, calls = papers.run(agent, params | ({"files": metas} if agent == "paper_comparator" else
+                                                {"file": metas[0]} if metas else {}))
+    assert (job["status"], job["error"]) == ("failed", TOO_FEW + "; ".join(why))
+    assert not calls                                                # no model call for a report without papers
+
+
+def test_a_report_names_and_does_not_count_the_papers_left_out(papers):
+    papers.down.add(A)
+    ok, stuck = papers.pdf("good.pdf"), papers.pdf("stuck.pdf")
+    job, report, sent = papers.run("paper_comparator", {"arxiv_ids": f"{A}, {B}", "files": [stuck, ok]})
+    assert job["result_summary"].startswith("Compared 2 papers across ")
+    assert report == f"> ⚠️ **Left out:** {NO_A}; {NO_PDF}\n\n## Report\nDone."
+    assert [s["detail"] for s in job["steps"] if s["status"] == "error"] == [NO_A, NO_PDF]
+    assert "Compare papers: Paper 2006.11239 vs good.pdf" in sent and A not in sent and "stuck" not in sent
+
+    job, report, sent = papers.run("paper_to_code", {"arxiv_id": A, "file": ok})
+    assert report == f"> ⚠️ **Left out:** {NO_A}\n\n## Report\nDone." and "could not read" not in sent.lower()
+    assert job["result_summary"] == "Paper-to-Code brief for good.pdf" and "partition function" in sent
+
+    job, report, sent = papers.run("paper_to_code", {"topic": "flow matching", "file": ok})
+    assert report.startswith(f"> ⚠️ **Left out:** {NO_SEARCH}\n\n")
+
+
+def test_a_paper_without_any_text_was_not_read(papers, monkeypatch):
+    """A scan, for example. An arXiv page can be empty as well."""
+    empty = papers.pdf("scan.pdf")
+    monkeypatch.setattr(attachments, "extract_document", lambda item: "")
+    _, report, _ = papers.run("paper_comparator", {"arxiv_ids": f"{A}, {B}", "files": [empty]})
+    assert report.startswith("> ⚠️ **Left out:** 'scan.pdf': no text could be read from this file\n\n")
+    job, *_ = papers.run("paper_to_code", {"file": empty})
+    assert job["error"] == TOO_FEW + "'scan.pdf': no text could be read from this file"
+
+
 def test_agent6_weak_spot_tutor_and_agent7_lecture_notes(agent_env, monkeypatch):
     # Seed a high-lapse weak card
     study.add_flashcards(
