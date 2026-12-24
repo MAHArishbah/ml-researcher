@@ -8,6 +8,8 @@ from .config import COHERE_API_KEY, COHERE_RPM, RERANK_MODEL
 log = logging.getLogger("ml_researcher.rerank")
 _client, _lock = None, threading.Lock()
 RETRIES = 4
+QUOTA_PAUSE_S = 900               # after "monthly limit reached", use the fused order this long before asking again
+_quota_until = 0.0
 
 
 def available() -> bool:
@@ -49,8 +51,16 @@ def _pace() -> None:
         time.sleep(start - now)
 
 
+def _monthly_limit(e: Exception) -> bool:
+    """The Trial key's calls for this month are used up: retrying can't help, unlike the per-minute limit."""
+    return getattr(e, "status_code", None) == 429 and "/ month" in str(getattr(e, "body", None) or e)
+
+
 def rerank(query: str, docs: list, top_n: int) -> list | None:
     """[(index into docs, relevance score)] best first, or None if reranking failed (caller keeps its order)."""
+    global _quota_until
+    if time.monotonic() < _quota_until:
+        return None
     last_err = None
     for attempt in range(RETRIES):
         _pace()                                     # every attempt, retries included
@@ -59,6 +69,9 @@ def rerank(query: str, docs: list, top_n: int) -> list | None:
             return [(r.index, round(r.relevance_score, 4)) for r in res.results]
         except Exception as e:
             last_err = e
+            if _monthly_limit(e):
+                _quota_until = time.monotonic() + QUOTA_PAUSE_S
+                break
             if not _is_retryable(e) or attempt == RETRIES - 1:
                 break
             time.sleep(2 ** attempt * (5 if getattr(e, "status_code", None) == 429 else 1))
