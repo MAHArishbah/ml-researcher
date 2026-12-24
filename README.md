@@ -2,7 +2,9 @@
 
 *Learn what's left.* An ML research and study assistant over your own notes, code and papers, with background research agents and a sandboxed paper-to-experiment lab.
 
-A personal research agent for machine-learning topics. You ask a question, and it searches **arXiv, your own notes, your own code, GitHub and YouTube** in parallel, plus the web when you ask with `/web`. It then writes a study brief that answers every part of your question, with math rendered as LaTeX. Follow-up questions are answered from the conversation, without searching again. A **Dashboard** page shows how the agent itself is behaving.
+A personal research agent for machine-learning topics. You ask a question, and it searches **arXiv, your own notes, your own code, GitHub and YouTube** in parallel, plus the web when you ask with `/web`. It then writes a study brief that answers every part of your question, with math rendered as LaTeX. Follow-up questions are answered from the conversation, without searching again.
+
+Other pages run nine **background agents**, collect a **morning digest** of new papers, test paper ideas in a sandboxed **nightly lab**, and quiz you on what you read (**Review**). A **Dashboard** page shows how the agent itself is behaving.
 
 It's built on LangGraph with Gemini (through Vertex AI). Your notes (PDF, Word, PowerPoint, Markdown) are indexed into a local Chroma database, and figures and diagrams are captioned by Gemini so they can be searched too.
 
@@ -23,7 +25,7 @@ router ─┬─> planner ──┬─> arxiv_researcher   ─┐
 
 - **Researchers** search first, then may take one deep read of something the search returned: arXiv (search, read paper sections, citation graph), GitHub (repo search, code search, read a file), YouTube (search, timestamped transcript), your notes, your code. `web_researcher` runs only with `/web`.
 - **followup** is what the reviewer sends back: search a source again, or a Python check in the hosted sandbox.
-- **math_check** re-derives the reply's key results with SymPy in the sandbox; it does nothing unless the reply has real derivations.
+- **math_check** re-derives the reply's key results with SymPy in the sandbox. In the web UI it runs only when you tick **Check math**; in the terminal chat `MATH_CHECK` decides (by default, only for replies with real derivations).
 - **Background agents** (the 🤖 Agents page) don't go through this graph: each runs as its own worker process with its own fixed steps, using the same tools and link guards, and saves its result as a conversation you can open in Researcher.
 
 After the first pass, a **reviewer** looks for gaps. For example, a video might use a term your notes weren't searched for, or a formula could be checked. It can then send follow-ups back to any source, or ask for a **Python check**. If the code findings describe a function without showing its code, or have nothing from a project you named, the follow-up searches for it by name; the code researcher itself may only explain code it actually got back, and lists the rest as "not retrieved". The brief gets a `## Checks` section when one runs. The review is optional: if its call fails (for example while Google is overloaded), the brief is written from the researchers' findings and `review_skipped` is logged, instead of the turn failing.
@@ -131,7 +133,7 @@ LOG_TO_GCP=true                          # optional, see Monitoring
 | `RERANK_MODEL` | `rerank-v5.0-pro` | Cohere rerank model |
 | `RERANK_CANDIDATES` | `15` | candidates from fused vector + keyword search that the reranker orders; the top 5 are returned |
 | `COHERE_RPM` | `9` | rerank calls per minute (a Cohere Trial key allows 10; past that, calls fail and search keeps the fused order); `0` = no limit |
-| `MAIN_MODEL`, `RESEARCHER_MODEL` | Gemini 3.8 Flash, 3.5 Flash | `provider:model` (`google_genai:…` or `anthropic:…`); a bare name means Gemini |
+| `MAIN_MODEL`, `RESEARCHER_MODEL` | Gemini 3.8 Flash, `MAIN_MODEL` | `provider:model` (`google_genai:…` or `anthropic:…`); a bare name means Gemini. Set `RESEARCHER_MODEL` to a faster model, as in the example above: without it the researchers use the main model. The older name `RESEARCH_MODEL` still works for `MAIN_MODEL` |
 | `RESEARCHER_EFFORT` | `low` | researchers' thinking level: `minimal` (3.5 Flash only; 3.7 Flash rejects it), `low`, `medium`, `high` |
 | `MATH_CHECK`, `MATH_CHECK_MAX` | `auto`, `12` | re-derive the key results of derivation-heavy replies with SymPy (see Math check): `auto`, `always` or `off`; results checked per reply. The mode applies to terminal chat only: in the web UI the **Check math** checkbox (off by default) overrides it |
 | `JUDGE_MODEL`, `VISION_MODEL` | `MAIN_MODEL`, `RESEARCHER_MODEL` | eval judge and question writer; image captions (any multimodal model) |
@@ -159,6 +161,12 @@ LOG_TO_GCP=true                          # optional, see Monitoring
 | `DIGEST_ENABLED`, `DIGEST_MAX_ITEMS` | `true`, `12` | enable the Nightly Digest page/worker and default morning shortlist size (0 = unlimited) |
 | `IMAGE_GEN`, `IMAGE_MODEL` | `false`, (empty) | opt-in `/imagine <description>` AI illustrations (`gemini-3-pro-image` or the cheaper `gemini-3.1-flash-image`, on Vertex AI `global`) |
 | `IMAGE_DAILY_CAP`, `IMAGE_MAX_PROMPT_CHARS`, `IMAGE_TIMEOUT` | `10`, `1000`, `180` | cross-process daily cap (1–50), max prompt chars, and per-request timeout (s) for `/imagine` |
+| `STT_ENABLED`, `STT_MODEL`, … | `false`, `base.en` | voice input; all five settings are listed under [Voice input](#voice-input-push-to-talk-local) |
+| `RESIDUAL_DEVELOPER` | set in `config.py` | the name Residual gives when asked who made it |
+| `LAB_VENV`, `LAB_REPO_DIR`, `LAB_REPORTS_DIR` | `lab_venv`, `lab_repo`, `lab_reports` in `~/.ml_researcher/` | Nightly Lab: Python environment for training, experiment repository, morning reports |
+| `LAB_USER_TARGETS_DIR`, `LAB_STAGED_TARGETS_DIR` | `lab_targets`, `lab_staged_targets` in `~/.ml_researcher/` | Nightly Lab: approved custom targets, and drafts waiting for approval |
+| `LAB_DATA_PATH`, `LAB_VIT_DATA_PATH` | from each target's manifest | Nightly Lab: dataset file for nanoGPT and for Tiny ViT (its SHA-256 must still match) |
+| `LAB_ALLOWED_DATA_DIRS` | (none) | Nightly Lab: extra folders datasets may be in, separated by `:` |
 
 </details>
 
@@ -171,6 +179,9 @@ python -m ml_researcher.ingest                                    # no argument:
 
 - **Incremental:** only new or changed files are indexed, judged by modification time. Files deleted from disk are removed from the index, so you can re-run it any time.
 - **Order:** small files go first, so your notes are searchable before the big books are done.
+- **A bad PDF fails alone:** PDFs are read in separate helper processes. One that crashes the PDF library, keeps it busy for over 180 s on one page, or needs more than `PDF_MEMORY_MB` is stopped, listed by name and tried again on the next run; the chunks it already had stay searchable, and all other files go on. (On native Windows PDFs are read in the main process, without these limits.)
+- **Stopping:** press Ctrl+C twice. After the first one, the run still finishes every file that is waiting; the second one stops it at once. What was indexed so far is kept.
+- **Running apps notice:** when a run ends, an open app picks up the changes with its next search. The run also refreshes the saved keyword index, so that search doesn't have to rebuild it.
 - **Images, tables & pages:** PDF pages are tagged with `[Page N]` markers, structured `>= 2×2` tables are extracted as Markdown tables (`[Table on page N]` via PyMuPDF `find_tables()`, run only on pages with a "Table N" caption or ruled lines: ~300 ms/page otherwise), text keeps the PDF's own reading order (two-column papers stay in column order), and pages with figures, diagrams or little text are rendered and captioned by Gemini. Pages whose math glyphs are garbled (`has_garbled_math`: at least 4 broken-font characters) are transcribed from the page image with equations as LaTeX, at most 4 such pages per document. Images in Word and PowerPoint files are captioned too. Captions are cached in `~/.ml_researcher/captions.json`, so re-indexing doesn't pay for them again.
 - **Chunking:** text is split into chunks of about 1,500 characters with 300 characters of overlap. Splits fall on paragraph and sentence boundaries. Display equations (`$$…$$`, `\[…\]`, `equation`/`align` environments) and fenced code blocks are never cut in the middle, even across blank lines.
 - **Section breadcrumbs:** each chunk records the headings it sits under (`3 Training > 3.2 Optimizers`), taken from Markdown headings, Word heading styles, a PDF's table of contents (or numbered headings like `2.1 Title` when it has none) and slide titles. The breadcrumb is embedded with the chunk (`title: file > section | text: …`) at no model cost, and stored as the chunk's `section` metadata.
@@ -219,7 +230,7 @@ python -m ml_researcher.ingest --code "/mnt/e/AI_ML/Prac/SCI"     # or specific 
 - **Split by code structure:** Python by function and class (large classes by method), notebooks by groups of cells with outputs trimmed, other files (`.md`, `.ts`, `.yaml` …) by blank-line blocks. Every chunk starts with `# <path> :: <symbol> (line N)`.
 - **Secrets never leave your machine:** `.env*`, keys, certificates and credential files are skipped, and before a chunk is embedded, values that look like API keys, tokens, private keys or passwords are replaced by `<redacted>` (logged as `code_redacted`). Normal code such as `pad_token = "<eos>"` is left alone.
 - **Skipped folders:** virtual environments, `site-packages`, `node_modules`, `.git` and caches.
-- **Incremental, like notes:** the daily re-index updates the code index too. About 280 files become about 1,700 chunks, roughly 30 minutes the first time.
+- **Incremental, like notes:** the daily re-index updates the code index too. The first run takes about one embedding request per chunk, so roughly 30 minutes per 1,700 chunks (December 2026: about 700 files, 5,700 chunks).
 
 **Live search.** The index is refreshed once a day and returns the closest few chunks. For exact names, the researcher also has `find_in_my_code`, which reads the files as they are now:
 
@@ -237,7 +248,13 @@ A fifth researcher searches your code (`search_my_code` by meaning, `find_in_my_
 streamlit run ui.py
 ```
 
-Or `python start.py`: the same app and the same options, but its libraries load while the browser is still opening the page, so the page is ready sooner.
+Or, for a faster start, with the same app and the same options:
+
+```bash
+python start.py                          # e.g. python start.py --server.port 8600
+```
+
+`start.py` loads the libraries while the browser is still opening the page, and starts with your saved Dark/Light theme. With either command, the rest is loaded in the background once the page is there (graph, Google sign-in), and the search indexes load while the planner runs, so your first question doesn't wait for them (timings under [Performance](#performance)).
 
 - Conversations are saved; switch between them or start new ones from the sidebar. A conversation's name is its id (`thread_id` in the logs), so **Start** with an existing name reopens that conversation instead of making a new one. **☆ Star** moves the current conversation to a separate **★ Starred** picker (and out of **Conversations**); **★ Starred** moves it back. Stars are kept in a `starred` table in `checkpoints.sqlite`.
 - **🔍 Search** (sidebar, or **Ctrl+K**) opens a search palette over the page. While the box is empty it lists recent conversations; as you type, it searches every message of every conversation (or only the current one), grouped by conversation, with the matching words in bold and an icon for your question or a reply. Plain words match word stems (*batch* finds *batching*); `"exact phrases"` and `prefix*` work too. Click a result to open that conversation scrolled to the message; Esc closes the palette. The index is a contentless SQLite FTS5 table (`message_search`) in `checkpoints.sqlite`: it holds only the word index, never a copy of the text, and snippets are cut from the conversation itself for the results shown. It is refreshed for any conversation that changed since the last search, with no model calls.
@@ -256,9 +273,10 @@ Or `python start.py`: the same app and the same options, but its libraries load 
 - You can download the last reply as Markdown, or the **whole conversation as one PDF**.
 - **↑ / ↓** in the chat box step through this conversation's earlier prompts (on the first / last line of the box).
 - Starting or switching a conversation puts the cursor in the chat box (not on touch screens, where it would pop up the keyboard).
-- The sidebar has six pages: **Researcher** (the chat), **Digest** (overnight ML paper & blog shortlist, below), **Agents** (background research & flashcard agents, below), **Nightly Lab** (sandboxed CPU nanoGPT A/B paper experiments, below), **Review** (spaced repetition, below) and **Dashboard** (the local log dashboard, see Monitoring).
-- **☀️ Light mode / 🌙 Dark mode** in the sidebar switches the entire app (all three pages, charts, dialogs and custom source links) between Dark and Light mode in one click and remembers your choice in `~/.ml_researcher/ui_prefs.json`.
+- The sidebar has six pages: **Researcher** (the chat), **Digest** (overnight ML paper & blog shortlist, below), **Agents** (background research & flashcard agents, below), **Nightly Lab** (sandboxed CPU A/B experiments from papers: nanoGPT, Tiny ViT or your own target, below), **Review** (spaced repetition, below) and **Dashboard** (the local log dashboard, see Monitoring).
+- **☀️ Light mode / 🌙 Dark mode** in the sidebar switches the entire app (all six pages, charts, dialogs and custom source links) between Dark and Light mode in one click and remembers your choice in `~/.ml_researcher/ui_prefs.json`.
 - **«** at the top of the sidebar collapses it; **»** at the top left opens it again.
+- **Ask it about itself.** Residual knows its name, who developed it (`RESIDUAL_DEVELOPER`), its pages and its background agents; the agent list is read from the code, so it stays current. It tells you where to start an agent, and never claims to have started one.
 
 ### Images in questions
 
@@ -293,7 +311,7 @@ The same **+** button (or drag and drop) takes **PDF** (`.pdf`), **Word** (`.doc
 
 How an attached file travels through a turn:
 1. **Checked and saved** (`attachments.save_any_upload`): allowed extension, not empty, not over 50 MB, and structurally readable (a real non-encrypted PDF, valid `.docx`/`.pptx`, OLE `.doc`/`.ppt`, valid `.ipynb`/`.json`, UTF-8 text). The name is cleaned (no paths, quotes or angle brackets) and the file is stored as `~/.ml_researcher/tmp_files/<content hash>.<ext>` (owner-only folder). Anything else is refused with a message naming the allowed types.
-2. **Read** at the start of the turn with the shared section readers (`readers.read_sections`): `[Page N]` markers, Markdown PDF tables, PowerPoint charts and speaker notes, headings from PDF TOCs, Word styles or LaTeX `\section` commands, notebook cells with trimmed outputs, and AST-split Python files. Secrets in `.ipynb`, `.py`, `.json`, `.yaml` and `.yml` attachments are automatically redacted (`codeindex.redact`). Scanned pages, large figures and garbled-math pages (at most 4 of those per file) go to the vision model (at most 12 per upload, cached by image). Legacy `.doc` uses `antiword` (falling back to LibreOffice), `.ppt` uses LibreOffice. The full extract is cached by SHA-256 in `doc_extracts.json`.
+2. **Read** at the start of the turn with the shared section readers (`readers.read_sections`): `[Page N]` markers, Markdown PDF tables, PowerPoint charts and speaker notes, headings from PDF TOCs, Word styles or LaTeX `\section` commands, notebook cells with trimmed outputs, and AST-split Python files. Secrets in `.ipynb`, `.py`, `.json`, `.yaml` and `.yml` attachments are automatically redacted (`codeindex.redact`). Scanned pages, large figures and garbled-math pages (at most 4 of those per file) go to the vision model (at most 12 per upload, cached by image). Legacy `.doc` uses `antiword` (falling back to LibreOffice), `.ppt` uses LibreOffice. The full extract is cached by SHA-256 in `doc_extracts.json`. PDFs are read in a separate helper process, in the web UI, the terminal chat and background agents: a PDF that crashes, gets stuck or needs too much memory fails with a message, the app keeps running, and the memory is returned afterwards.
 3. **Sized for the model (question-targeted retrieval for long files):** files up to 20,000 characters (~5k tokens) go in word for word. For longer documents, when your prompt asks about specific content, sections, theorems or page numbers, `retrieve_document_passages()` builds a `[Document outline]` and retrieves BM25 + page/section-boosted verbatim passages (with `±1` neighbor chunks) across the **entire** document at zero LLM cost. Broad summary prompts ("Explain and summarise…") fall back to multi-part condensing with quote verification. On later follow-up `answer` turns, `search_attached_files()` pulls fresh verbatim passages matching the new question from `doc_extracts.json` (even after temporary uploads are swept), but only when the question names a page or shares a distinctive word with the document (not a stopword, and found in at most half of its passages), so small talk adds nothing.
 4. **Multimodal PDF page snapshots:** when you attach a PDF and name specific pages, those pages are rendered; otherwise pages with garbled math glyphs or dense diagrams are sent only if you ask about figures, tables or derivations (or the math is garbled) AND the page shares a non-trivial word with your question (most shared first). `select_pdf_page_images()` renders up to 2 targeted page PNGs and passes them directly to image-capable `MAIN_LLM`s alongside the extracted text.
 5. **Added to the question** as `<attached_file name="…" type="…" coverage="…">…</attached_file>`. The router answers questions about the file directly (no search) and starts research when you ask to connect it to papers, repos, videos or your notes.
@@ -323,7 +341,7 @@ The PDF is built only when clicked (about 3 s) and cached. Raw LaTeX in a reply 
 Start dedicated background agents from the **Agents** page (`app_pages/agents.py`). Each run is stored in `~/.ml_researcher/jobs.sqlite` and executed by a detached worker (`python -m ml_researcher.jobs run <job_id>`) using `ratelimit.batch_mode()` (`BATCH_RPS=1`, sharing `pacer.slot` so interactive chat stays responsive). You can switch pages or close the tab while an agent runs, **⏹ Cancel** active runs (if the worker hasn't stopped 90 s after a cancel, it is stopped for you; a run past its time limit plus 2 minutes, e.g. a hung model call, is stopped and marked failed; a recycled PID is never mistaken for a worker or signalled), and open finished outputs straight in **Researcher** (with full Sources & Trace and PDF export).
 
 Nine background agents are built in (`ml_researcher/agents.py`):
-- **📄 Paper-to-Code Deep Dive:** takes an arXiv ID, topic, or attached PDF; reads full paper sections and citation graph, pulls the top GitHub repo's `README.md` + core Python file, cross-checks your notes and code, optionally verifies key derivations with SymPy, and writes an equation-to-code study brief.
+- **📄 Paper-to-Code Deep Dive:** takes an arXiv ID, topic, or attached PDF; reads full paper sections and citation graph, pulls the top GitHub repo's `README.md` + core Python file, cross-checks your notes and code, optionally verifies key derivations with SymPy, and writes an equation-to-code study brief. If one source can't be read but another can, it goes on and says so (see below).
 - **🔍 Code vs. Paper Auditor:** retrieves your implementation from the code index (or an uploaded `.py`/`.ipynb` file) and compares it line-by-line against the reference paper, your notes, and canonical GitHub code to flag ML discrepancies and produce a revision checklist.
 - **🃏 Flashcard Maker:** builds 3–25 atomic LaTeX Q&A flashcards from your **Notes & Code**, an **Existing Conversation**, an **Attached File**, or an **arXiv Paper**; inserts them directly into `~/.ml_researcher/study.sqlite` with pre-populated answers (zero extra LLM calls on **Review → Flip / Show answer**) and provides a one-click **⬇ Anki (.tsv)** export with MathJax delimiters.
 - **📡 Literature & Gap Radar:** scans recent arXiv papers, citing follow-ups, and allowlisted `/web` venues across 1–5 topics, diffing against your Chroma notes to highlight what's new and what's missing.
@@ -333,16 +351,18 @@ Nine background agents are built in (`ml_researcher/agents.py`):
 - **🔬 Deep Fact & Math Verifier:** decomposes a conversation brief, attached draft, or user-typed HTTPS URL (via DNS-pinned `urlreader`) into atomic claims, verifies them against arXiv, your notes, and SymPy, and outputs a claim-by-claim verdict table.
 - **🧪 Minimal Repro & Sanity-Check Blueprint:** reads paper equations and GitHub reference code, runs a deterministic NumPy/SymPy toy sanity test in the hosted sandbox, and produces a clean PyTorch blueprint + unit-test checklist.
 
+**When a paper can't be read** (arXiv is down, the PDF has no text), Paper Comparator and Paper-to-Code count only the papers they really read. If enough are left, the job goes on, and the report starts with **⚠️ Left out:** and the reason for each missing paper. If not, the job fails with `Too few papers could be read` and the same reasons.
+
 Each agent logs which paper, repository or video it chose (with the other candidates) as a visible step; with an arXiv ID, GitHub lookups first look for repositories whose README cites that ID. Every model call, including hosted-sandbox runs and grounded `/web` searches, counts toward the agent's call budget (optional steps are skipped, not failed, when it runs out), and the gathered material is split fairly so no paper, note set or code block is cut off by an earlier long one. All agents inherit the same strict URL/SSRF/redaction guards: arbitrary URLs are refused, GitHub reads are limited to search-returned repos and secret-redacted, YouTube links are restricted to `youtube.com`/`youtu.be`, and every output report and flashcard passes through `guards.filter_urls`.
 
 ### Nightly Architecture Lab (🧪 Nightly Lab page)
 
 Runs autonomous nightly A/B architecture experiments on local CPU (\$0) across trusted, manifest-driven targets under `ml_researcher/lab_targets/<id>/`:
 
-- **`nanogpt_shakespeare` (default):** ~1.8M-param LLaMA-style char-level decoder-only Transformer (RMSNorm, RoPE, SwiGLU, SDPA causal attention) trained on Shakespeare (`val_loss`, lower is better, `win_threshold = 0.01`, `seeds = 1`, strict causality smoke check).
-- **`tiny_vit_cifar`:** ~1.5M-param pure-PyTorch Vision Transformer (`PatchEmbed` 4×4 + CLS/pos_embed + bidirectional Pre-LN encoder + linear head) trained on a balanced 32×32 CIFAR-10 subset (`val_acc` in %, higher is better, `win_threshold = +0.5` percentage points across `seeds = 3` mean, `(B, 10)` output-shape + gradient smoke checks, no causality check).
+- **`nanogpt_shakespeare` (default):** ~1.8M-param LLaMA-style char-level decoder-only Transformer (RMSNorm, RoPE, SwiGLU, SDPA causal attention) trained on Shakespeare (`val_loss`, lower is better, `win_threshold = 0.01`, `seeds = 3`, strict causality smoke check).
+- **`tiny_vit_cifar`:** ~1.5M-param pure-PyTorch Vision Transformer (`PatchEmbed` 4×4 + CLS/pos_embed + bidirectional Pre-LN encoder + linear head) trained on a balanced 32×32 CIFAR-10 subset (`val_acc` in %, higher is better, `win_threshold = 1.5` percentage points, `seeds = 3`, `(B, 10)` output-shape + gradient smoke checks, no causality check).
 
-Each target is defined by a `lab_target.toml` manifest (loaded via stdlib `tomllib`) with fields: `id`, `description`, `editable_files` (`["model.py"]`), `harness` (`train.py`) + `harness_sha256`, `data` + `data_sha256`, `metric` + `direction` (`lower`/`higher`), `win_threshold`, `seeds`, `smoke_checks`, `param_range`, `scout_queries`, `scout_categories`, `title_reject_terms`, `shortlist_rules`, `contract`, and optional `venv`. Per-target state (seen papers, cached baselines, runs, and leaderboard experiments) is stored by `target_id` in `~/.ml_researcher/lab.sqlite`.
+Each target is defined by a `lab_target.toml` manifest (loaded via stdlib `tomllib`) with fields: `id`, `description`, `editable_files` (`["model.py"]`), `harness` (`train.py`) + `harness_sha256`, `data` + `data_sha256`, `metric` + `direction` (`lower`/`higher`), `win_threshold`, `min_t_stat` (default 2.5), `seeds`, `smoke_checks`, `param_range`, `scout_queries`, `scout_categories`, `title_reject_terms`, `shortlist_rules`, `contract`, and optional `venv`. Per-target state (seen papers, cached baselines, runs, and leaderboard experiments) is stored by `target_id` in `~/.ml_researcher/lab.sqlite`.
 
 1. **Scout, hard pre-filter & classic backlog:** searches recent arXiv papers using the target's `scout_queries` (paced via `tools._pace`), dropping candidates in code when none of their arXiv categories are in `scout_categories` or when their title matches `title_reject_terms` (e.g. ViT/vision/JEPA/diffusion/contrastive for nanoGPT; language-only/diffusion/detection/segmentation/SSL for Tiny ViT) BEFORE calling `LAB_SHORTLIST`. Explicit `--arxiv-id` runs also pass both the hard pre-filter and shortlist check; rejected papers raise `LabRefused` and are recorded with neutral grey status `refused` (**⛔ Refused: not applicable**) plus a copyable `--force` override command on the Lab page (and CLI exit code `3` with a single clean line, no traceback; historical `'ValueError: Refused arXiv:…'` failures are idempotently migrated on startup). When a nightly run finds no new qualifying paper, it pulls **at most 1** unseen paper from `lab_targets/<id>/backlog.txt` (nanoGPT ships with 21 verified classic & recent papers including GQA, MQA, QK-Norm, ALiBi, ReZero, DeepNorm, Hyper-Connections, DenseFormer, Value Residual, nGPT, Switch, DeepSeekMoE, MLA, DyT, Gated Attention, FoX, MTA, NormFormer, Primer, and MoD; Tiny ViT ships with 12 verified ViT papers including LayerScale, ConvStem, CCT, ViT-22B, Registers, SPT+LSA, RoPE-ViT, DyT, ConViT, CvT, CoAtNet, and CAFormer).
 2. **Branch & Implement:** reads the paper's architecture sections (`arxiv_read_paper`), fills `LAB_IMPLEMENT` from the target's `description` and `contract`, streams a full `model.py` edit via a 240 s-timeout coder model (`LAB_CODER_LLM`) with Lab-only transient network retries (up to 2 retries at 30 s and 90 s on `TransportError`/`httpx`/`requests`/transient `OSError` drops, sleeping in <=2 s cancel-aware slices, discarding partial streamed chunks, and counting retries against the LLM budget while failing fast on `RefreshError`/4xx/parse errors), and runs the AST sanity check + target-defined smoke test (capped at `MAX_REPAIRS = 2`, with immediate abort on no-op, duplicate code, or repeated normalized traceback).
@@ -353,7 +373,18 @@ Each target is defined by a `lab_target.toml` manifest (loaded via stdlib `tomll
    - **Safe host output read:** the host opens `/out/{smoke,metrics}.json` with `O_RDONLY | O_NOFOLLOW`, verifies a regular file <= 1 MB via `fstat`, and strips all keys outside the target's expected numeric/status schema (so a malicious symlink inside `/out` can never exfiltrate host files).
    - **Disk, RAM & process caps:** `--size 256M` on `/tmp` tmpfs, `RLIMIT_AS` (3.5 GB) + `RLIMIT_FSIZE` (64 MB) applied in `train.py` before importing `model.py`, `systemd-run --user --scope -p TasksMax=64` when user systemd is available, and hard wall-clock timeouts.
    - **Minimal CPU-only venv** (`~/.ml_researcher/lab_venv`, containing only `torch+cpu` + `numpy` — no `requests`, cloud SDKs, or app packages; custom per-target `venv` environments created with `python3 -m venv` or `conda create -p` must live inside `~/.ml_researcher/`, e.g. `~/.ml_researcher/lab_venv_*`, and are never auto-installed by the app).
-4. **Fair A/B training & morning report:** trains Baseline (cached per `(target, model, harness, data, steps, seeds)` fingerprint) and Variant on identical splits and seeds (`train.py` computes validation metrics directly from `logits`), requires the multi-seed mean to beat the baseline mean by `win_threshold` (with all seeds succeeding), labels every `WIN` as **WIN (needs diff review)** (branches are never auto-merged), commits each variant onto `exp/YYYYMMDD-<arxiv_id>-<slug>` via an isolated `git worktree` (`~/.ml_researcher/lab_repo` for `nanogpt_shakespeare`; `~/.ml_researcher/lab_repos/<id>` for other targets), writes local Markdown reports to `~/.ml_researcher/lab_reports/` (`YYYY-MM-DD_<target>_<run_id>.md`, `latest_<target>.md`, `latest.md`), and saves a finished conversation in **Researcher**.
+4. **Fair A/B training & morning report:** trains Baseline (cached per `(target, model, harness, data, steps, seeds)` fingerprint) and Variant on identical splits and seeds (`train.py` computes validation metrics directly from `logits`), judges the result (see **The verdict** below), labels every `WIN` as **WIN (needs diff review)** (branches are never auto-merged), commits each variant onto `exp/YYYYMMDD-<arxiv_id>-<slug>` via an isolated `git worktree` (`~/.ml_researcher/lab_repo` for `nanogpt_shakespeare`; `~/.ml_researcher/lab_repos/<id>` for other targets), writes local Markdown reports to `~/.ml_researcher/lab_reports/` (`YYYY-MM-DD_<target>_<run_id>.md`, `latest_<target>.md`, `latest.md`), and saves a finished conversation in **Researcher**.
+
+**The verdict** needs a big enough difference that is also unlikely to be chance:
+
+| Verdict | Rule |
+|---|---|
+| `WIN` | the mean over all seeds is better than the baseline's by at least `win_threshold`, **and** Welch's t-statistic is at least `min_t_stat` (2.5) |
+| `LOSS` | the same in the other direction |
+| `TIE` | everything in between |
+| `FAILED` | training or a check failed, or a seed gave no result |
+
+With fewer than 2 seeds, or no spread between them, only the threshold is used and the result is marked **unconfirmed**. The leaderboard shows t for each experiment. `lab rejudge` applies the current rule to experiments already stored, without training again.
 
 **One-time setup (shared minimal venv + optional Tiny ViT CIFAR-10 dataset):**
 
@@ -378,6 +409,13 @@ python -m ml_researcher.lab run --target nanogpt_shakespeare --max-papers 2 --st
 python -m ml_researcher.lab run --target tiny_vit_cifar --max-papers 1 --steps 200
 python -m ml_researcher.lab run --target nanogpt_shakespeare --arxiv-id 2305.13245
 python -m ml_researcher.lab run --target nanogpt_shakespeare --arxiv-id 2305.13245 --force
+
+# Train the baseline ahead of time, or show the saved one (--force trains it again; `run --retrain-baseline` does so within a run)
+python -m ml_researcher.lab baseline --target tiny_vit_cifar
+
+# Recompute the verdicts of stored experiments from their saved seed values (only prints them; --apply saves)
+python -m ml_researcher.lab rejudge --target nanogpt_shakespeare
+python -m ml_researcher.lab rejudge --target nanogpt_shakespeare --apply
 
 # Discover past architecture papers from a GitHub repo (auto-matches an existing target, or stages a new reviewable target if unmatched)
 python -m ml_researcher.lab discover-backlog --target nanogpt_shakespeare --repo https://github.com/MAHArishbah/nanoGPT_Project --limit 8
@@ -441,6 +479,7 @@ Optional, off by default (`STT_ENABLED=false`). Click the microphone icon inside
   - `small.en` — measured **6.5 s**, **765 MB RAM** on the same clip (selectable via `STT_MODEL=small.en`).
 - **Repetition-loop & hallucination guard:** drops `no_speech_prob > 0.6` segments, filters silence hallucinations, and detects/collapses degenerate 2–6-word Whisper n-gram loops (raising a clean retry message if fewer than 3 words remain; logs `repetition_collapsed` metadata only, never text).
 - **Human confirmation always required:** transcripts land in an editable draft box (**Send** / **Discard**); voice never auto-sends or triggers slash commands/agents on its own.
+- **Memory is returned:** the model is unloaded after 5 minutes without use (`base.en` holds about 175 MB) and loaded again with the next recording.
 - **Lab coexistence:** shows a small notice under the chat box when a Nightly Lab run is active (strictly read-only SQLite check — never modifies the DB or pauses/kills Lab runs).
 
 **Setup & CLI:**
@@ -516,6 +555,7 @@ Every turn writes JSON log lines to `~/.ml_researcher/logs/agent.jsonl`:
 - one `step` event per graph node
 - one `tool_call` event per tool call: tool, status (ok, empty, error, duplicate, budget), hits, duration and the query sent, tagged with the turn's `request_id`
 - one `request` event per turn, with status, error code, route, turn number, main and researcher model, latency, time to first token (TTFT), time per output token (TPOT) and token counts
+- one `notes_search` or `index_search` (code) event per index search, with the time spent on Google sign-in, embedding the query, loading the index, keyword search and reranking
 
 Every other line written during a turn (cache, guards, rerank, SDK retries, ...) carries the same `request_id` and `thread_id` (the conversation), so `grep '"request_id": "<id>"'` shows a whole turn. Indexing also writes an `ingest_file` event per file. To summarize the local log:
 
@@ -525,11 +565,12 @@ grep '"event": "tool_call"' ~/.ml_researcher/logs/agent.jsonl | grep search_my_c
 grep '"request_id": "<id>"' ~/.ml_researcher/logs/agent.jsonl                                # everything in one turn
 grep '"event": "request"' ~/.ml_researcher/logs/agent.jsonl | tail -1 | grep -o '"request_id": "[^"]*"'   # id of the last finished turn
 grep '"thread_id": "RAG"' ~/.ml_researcher/logs/agent.jsonl                                  # one conversation
+grep '"event": "notes_search"' ~/.ml_researcher/logs/agent.jsonl | tail -3                   # why was a search slow?
 ```
 
 Fields are written as `"key": "value"`, with a space after the colon; a pattern without the space matches nothing. Each turn has its own `request_id`, so a follow-up never shares one with the turn before it.
 
-Warnings worth grepping for (`"event": "..."`): `router_fallback`, `review_skipped`, `model_backoff`, `cache_error`, `rerank_error`, `url_read_failed`, `article_condense_failed`, `injection_suspect`, `url_removed` (a link no tool returned was stripped from a reply) and `code_redacted`. SDK retries have no event field: `grep Retrying`.
+Warnings worth grepping for (`"event": "..."`): `researcher_error` (a researcher failed; the error text is logged with secrets and sign-in tokens removed), `router_fallback`, `review_skipped`, `history_summary_failed`, `model_backoff`, `cache_error`, `rerank_error`, `url_read_failed`, `article_condense_failed`, `injection_suspect`, `url_removed` (a link no tool returned was stripped from a reply) and `code_redacted`. SDK retries have no event field: `grep Retrying`.
 
 **Local dashboard.** The **Dashboard** page in the web UI's sidebar reads the same log and refreshes every 30 s. It doesn't repeat the Cloud dashboard's p50/p95 trends; it breaks them down instead:
 
@@ -589,7 +630,7 @@ The set is reproducible with `--seed`, and it won't overwrite an existing set un
 
 Reasons for every score are saved in `per_query.jsonl`, so you can see why a question failed. For example, an answer can be fully faithful but still wrong, because retrieval missed the passage and the model correctly said the notes don't cover it.
 
-Run evaluations after an ingest has finished. While an ingest is running, every search rebuilds the BM25 keyword index, which takes about 13 s for 44k chunks, so runs are slow, and the index keeps changing under the evaluation.
+Run evaluations after an ingest has finished. While an ingest is running, searches keep rebuilding the keyword index (about 5 s for 44k chunks), so runs are slow, and the index keeps changing under the evaluation.
 
 **Request budget.** Every eval command runs in batch mode: model and embedding calls at `BATCH_RPS` (1/s), plus the shared limit across processes. Each command prints how many requests it will make before it starts. Rough costs:
 
@@ -620,7 +661,7 @@ python -m ml_researcher.realistic eval [--modes vector,hybrid,rerank] [--index m
 
 - **Labels by pooling:** for each query, the top 10 of vector, keyword, hybrid and reranked search are merged, and the judge (`JUDGE_MODEL`, prompt `REALISTIC_JUDGE`) grades each passage (2 = answers the request or one part of it, 1 = supporting) and copies its most relevant sentence verbatim. Quotes that aren't verbatim are dropped.
 - **Labels are quotes, not chunk ids:** a retrieved passage counts as finding a label when it contains the quote (at least 80% of its word 3-grams), so the same set scores any chunking, embedding or context-header change.
-- **Metrics:** `hit@k` and `mrr` on the grade-2 labels, `recall@k` over all labels (each counted once), graded `ndcg@10`; reported for all queries, your own wording (`user`) and researcher queries (`tool`).
+- **Metrics:** `hit@k` and `mrr` on the grade-2 labels, `recall@k` over all labels (each counted once), graded `ndcg@10`; reported for all queries, your own wording (`user`) and researcher queries (`tool`). Without a Cohere key the rerank modes are left out, and searches where reranking failed are counted in the results.
 - **Review:** pooling only sees what today's retrievers find. The labels in this repo's run were reviewed by independent agents (each label re-read, the notes searched for missed passages, every change checked by a second agent before it was applied, every added quote checked mechanically); the judge's original labels are kept in `evals/realistic.judge.jsonl`. Fix a label by setting its `grade` to 0 in `evals/realistic.jsonl`.
 - The query and label files contain your own chat messages, so they are kept out of git (`.gitignore`); only the code and the run summaries are committed.
 
@@ -642,7 +683,11 @@ python -m ml_researcher.code_eval eval [--modes rerank,hybrid,live]
 
 **Brief audit:** `python -m ml_researcher.evaluate audit [--thread NAME]` checks every saved conversation's latest brief (the only one whose findings are kept) the same way as the sidebar button, and reports the share of supported source claims.
 
-**Tests:** `python -m pytest` (346 tests, about 115 s) runs the unit, security and Streamlit `AppTest` UI integration tests in `tests/`: AI illustrations (`tests/test_imagegen.py`: off-by-default & empty-model zero-call checks, start-of-message explicit-only `/imagine` parsing & package-wide AST import boundary, text-to-image-only with attachment notice & no follow-up image resend, dedicated `IMAGE_TIMEOUT` & non-retryable 504, static sanitized errors without raw provider details, Stop-button cancellation before slot/during retry/in-flight, shared `_pace_request` hook + ≤1 retry on 429/503 + cross-process file-locked daily cap race, untrusted PNG/JPEG/WEBP validation + bomb/dimension/size/metadata/trailing-junk tests, `_in_generated` path safety across UI/delete/sweep/PDF export, link-free escaped captions, no-code-exec/no-HTTP AST test, and `LOG_PROMPTS` + `request_id`/`thread_id` correlated logging), Nightly Digest (`tests/test_digest.py`: fixed-source & off-host redirect refusal, SSRF private/loopback/link-local blocks, no-code-execution AST check & launcher validation, HTML/PDF content-type rejection, `defusedxml` billion-laughs/XXE/DTD rejection & 2 MB/1 MB size caps, unsafe item-link dropping, no-tools model triage/write-up ID validation & URL scrubbing, prompt-injection quarantine, hard model/embedding budgets, `/read` default regression, BM25 pre-filter, TOML validation, `estimate`/`--dry-run` CLI, `render.plain()`, stale-run reaper/cancel, Agents prefill without auto-start, and Digest UI `AppTest`), assistant identity (`tests/test_about.py`: Residual name, developer and agent list read from the code), Residual branding & SVG asset safety (`tests/test_branding.py`: light/dark/icon SVG safety, browser tab titles, and `AppTest` rendering of `ui.py` and all 5 pages), local push-to-talk speech-to-text (`tests/test_stt.py`: untrusted WAV validation/downmix/resampling, fake-model transcription, silence-hallucination & repetition-loop guards, non-blocking lock, SHA-pinned download CLI, zero-content privacy logging, read-only Lab-active notice, missing-package fallback, and Researcher UI voice-draft review/discard without auto-send), Nightly Architecture Lab (target TOML manifest validation, harness & dataset SHA-256 verification, venv & dataset path allow-list guards blocking `/`, `$HOME`, `/usr`, non-venvs and hidden files/folders, symlink-exfiltration & `O_NOFOLLOW` regression probe, output schema sanitization, `bwrap` kernel isolation, `--size` tmpfs & `TasksMax` limits, nanoGPT causality-leak detection & Tiny ViT shape/grad smoke contract, hard applicability pre-filter, explicit-ID `LabRefused` grey status / CLI exit 3 / idempotent migration & `--force`, Lab-only transient network retries with cancel-aware waits and fresh-stream restarts, classic-paper backlog fallback, GitHub repo matcher & staged custom-target approval gates for mandatory smoke test, harness template integrity and overwrite confirmation, SQLite per-target migration, multi-seed statistical Welch t-stat WIN rule & `rejudge`, AST sanity check, anti-repetition loop breakers, budget caps, git worktree branch isolation, baseline caching, morning reports and Lab UI target picker), document & code attachments (PDF/Word/PowerPoint/LaTeX/Markdown/Jupyter/Python/JSON/YAML validation, secret redaction, question-targeted retrieval on long PDFs and follow-ups, stratified long-document summaries, multimodal PDF page snapshots, condensing, router/runner integration, cleanup, export, and Save-to-Notes promotion), PDF `[Page N]` tags and Markdown tables, `/read` arXiv HTML/PDF full-text with LaTeX preservation, extended researcher tools (`arxiv_read_paper`, `arxiv_citations`, `github_code_search`, `github_read_file`, `youtube_transcript`, `/web` venue reading) with strict URL/SSRF/allow-list guards, interactive `+N more` sources, persistent **Sources & Research Trace** UI and inline PDF page preview, the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, study scheduling, conversation search, section breadcrumbs, whole-equation chunking, batched embeddings, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, and atomic JSON writes. They never touch the network: a fixture makes every socket connection fail, and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
+**Tests:** `python -m pytest` (521 tests; about 2 minutes with `-n 6`, which runs six at a time) runs the unit, security and Streamlit `AppTest` UI integration tests in `tests/`: AI illustrations (`tests/test_imagegen.py`: off-by-default & empty-model zero-call checks, start-of-message explicit-only `/imagine` parsing & package-wide AST import boundary, text-to-image-only with attachment notice & no follow-up image resend, dedicated `IMAGE_TIMEOUT` & non-retryable 504, static sanitized errors without raw provider details, Stop-button cancellation before slot/during retry/in-flight, shared `_pace_request` hook + ≤1 retry on 429/503 + cross-process file-locked daily cap race, untrusted PNG/JPEG/WEBP validation + bomb/dimension/size/metadata/trailing-junk tests, `_in_generated` path safety across UI/delete/sweep/PDF export, link-free escaped captions, no-code-exec/no-HTTP AST test, and `LOG_PROMPTS` + `request_id`/`thread_id` correlated logging), Nightly Digest (`tests/test_digest.py`: fixed-source & off-host redirect refusal, SSRF private/loopback/link-local blocks, no-code-execution AST check & launcher validation, HTML/PDF content-type rejection, `defusedxml` billion-laughs/XXE/DTD rejection & 2 MB/1 MB size caps, unsafe item-link dropping, no-tools model triage/write-up ID validation & URL scrubbing, prompt-injection quarantine, hard model/embedding budgets, `/read` default regression, BM25 pre-filter, TOML validation, `estimate`/`--dry-run` CLI, `render.plain()`, stale-run reaper/cancel, Agents prefill without auto-start, and Digest UI `AppTest`), assistant identity (`tests/test_about.py`: Residual name, developer and agent list read from the code), Residual branding & SVG asset safety (`tests/test_branding.py`: light/dark/icon SVG safety, browser tab titles, and `AppTest` rendering of `ui.py` and five of its pages; the sixth, Digest, has its own `AppTest`), local push-to-talk speech-to-text (`tests/test_stt.py`: untrusted WAV validation/downmix/resampling, fake-model transcription, silence-hallucination & repetition-loop guards, non-blocking lock, SHA-pinned download CLI, zero-content privacy logging, read-only Lab-active notice, missing-package fallback, and Researcher UI voice-draft review/discard without auto-send), Nightly Architecture Lab (target TOML manifest validation, harness & dataset SHA-256 verification, venv & dataset path allow-list guards blocking `/`, `$HOME`, `/usr`, non-venvs and hidden files/folders, symlink-exfiltration & `O_NOFOLLOW` regression probe, output schema sanitization, `bwrap` kernel isolation, `--size` tmpfs & `TasksMax` limits, nanoGPT causality-leak detection & Tiny ViT shape/grad smoke contract, hard applicability pre-filter, explicit-ID `LabRefused` grey status / CLI exit 3 / idempotent migration & `--force`, Lab-only transient network retries with cancel-aware waits and fresh-stream restarts, classic-paper backlog fallback, GitHub repo matcher & staged custom-target approval gates for mandatory smoke test, harness template integrity and overwrite confirmation, SQLite per-target migration, multi-seed statistical Welch t-stat WIN rule & `rejudge`, AST sanity check, anti-repetition loop breakers, budget caps, git worktree branch isolation, baseline caching, morning reports and Lab UI target picker), document & code attachments (PDF/Word/PowerPoint/LaTeX/Markdown/Jupyter/Python/JSON/YAML validation, secret redaction, question-targeted retrieval on long PDFs and follow-ups, stratified long-document summaries, multimodal PDF page snapshots, condensing, router/runner integration, cleanup, export, and Save-to-Notes promotion), PDF `[Page N]` tags and Markdown tables, `/read` arXiv HTML/PDF full-text with LaTeX preservation, extended researcher tools (`arxiv_read_paper`, `arxiv_citations`, `github_code_search`, `github_read_file`, `youtube_transcript`, `/web` venue reading) with strict URL/SSRF/allow-list guards, interactive `+N more` sources, persistent **Sources & Research Trace** UI and inline PDF page preview, the realistic eval's quote matching and scoring, rendering, link guards, retrieval helpers, image saving and cleanup, PDF export, study scheduling, conversation search, section breadcrumbs, whole-equation chunking, batched embeddings, keyword-index caching, prompt-cache failures, eval resume, incremental log loading, and atomic JSON writes.
+
+The speed and reliability work of December 2026 has its own tests: starting with `start.py`, also over HTTPS (`test_start.py`), what is loaded when (`test_fast_start.py`, `test_first_load.py`, `test_light_imports.py`, `test_module_check.py`, `test_warm_up.py`), memory (`test_page_memory.py`, `test_pdf_memory.py`, `test_stt_idle.py`), stuck, crashing and memory-hungry PDFs (`test_pdfworker.py`), the saved keyword index and its checksums (`test_bm25.py`), reading Chroma's file from a separate process (`test_chroma_peek.py`), which files an ingest picks (`test_ingest_plan.py`, `test_notes_walk.py`), Google sign-in (`test_google_auth.py`), Cohere's monthly limit (`test_rerank_quota.py`), and redacted errors and search timings in the log (`test_better_logs.py`).
+
+Tests never touch the internet: a fixture makes every socket connection fail (a few start their own server on `127.0.0.1` in a separate process), and model calls are replaced by fakes. Models and the Google client are created on first use, so the tests (and non-Google setups) import without `GOOGLE_CLOUD_PROJECT`.
 
 **Eval robustness:** the golden-set writer, the answerer and the DeepEval judge back off on 429s like the app does, and a judge that is out of quota fails the metric instead of sending a second request. `generation --resume <run folder>` keeps finished questions and re-measures only the metrics that failed, reusing the saved answer.
 
@@ -746,6 +791,58 @@ The 10 golden-set files the new chunking changes most were rebuilt in a copy of 
 
 Run: `evals/runs/20261206-163801-realistic/`.
 
+### Results (22 December 2026): code search
+
+90 queries over the author's own projects: 40 "where is X defined", 30 "where is X called", 20 intent queries.
+
+| Mode | defined: hit@1 / hit@5 / MRR | called: hit@5 / recall@5 / recall@10 | intent: hit@1 / hit@5 / MRR |
+|---|---|---|---|
+| `live` (`find_in_my_code`) | 0.75 / **0.975** / **0.852** | **0.533** / **0.483** / **0.663** | not measured (exact names only) |
+| `hybrid` | 0.75 / 0.85 / 0.801 | 0.467 / 0.313 / 0.415 | 0.50 / 0.80 / 0.640 |
+| `vector` | **0.775** / 0.90 / 0.832 | 0.267 / 0.148 / 0.204 | **0.65** / **0.95** / **0.797** |
+
+- **Exact search finds more of the callers:** 66% of all call sites are in its first 10 matches, against 42% for the index, and 93% are in its first 30 (the index was only asked for 10). That is why the code researcher has both tools.
+- **Its first match is the definition,** by design, so its hit@1 for "where is X called" is 0.
+- **For questions by meaning, vector search alone did better than hybrid** (20 queries, so a rough guide). The reranked mode the app uses with a Cohere key has not been measured yet.
+
+Runs: `evals/runs/20261222-182602-code/` (live), `evals/runs/20261222-183909-code/` (hybrid, vector).
+
+### Changes on 24 December 2026
+
+Mostly speed, memory and reliability. Prompts, models, how search results are ranked, and the pacing of Gemini, embedding and Cohere calls are unchanged. Timings are under [Performance](#performance).
+
+- **Faster start:** `python start.py` loads the libraries while the browser opens the page. Heavy libraries load on first use, large parts that are never used are skipped (`lazy.py`, `light_imports.py`), and the rest warms up in the background.
+- **Faster clicks:** Streamlit's check for edited files remembers what it has already looked up (`module_check.py`), and Python's garbage collector no longer goes through all loaded libraries after every click.
+- **Faster search, less memory:** the keyword index is much smaller, is saved next to the database and is checked against SHA-256 checksums before use (`bm25.py`). Chunk counts and file lists are read without loading the vector index, by a small separate process (`chroma_peek.py`), which also removed a possible freeze between database reads and writes.
+- **PDFs are read in helper processes** (`pdfworker.py`) in the web UI, terminal chat, background agents and ingest. A PDF that crashes, gets stuck for 180 s on a page or needs over `PDF_MEMORY_MB` fails alone. Not on native Windows; the Nightly Lab and the evaluation scripts still read PDFs in their own process.
+- **Ingest:** notes folders are listed in parallel, and unchanged files are no longer embedded again because of rounding in their stored modification times.
+- **Google sign-in** is shared by all model and embedding clients, waits at most 10 s per try (3 tries), and starts right after launch.
+- **Cohere's monthly limit:** once it is used up, searches keep the fused order for 15 minutes before asking again, instead of retrying every time.
+- **Paper Comparator and Paper-to-Code** count only the papers they really read, and name the ones left out.
+- **Exact code search** lists the folders again when it finds nothing or a listed file is gone.
+- **Voice:** the model is unloaded after 5 minutes without use.
+- **Logs:** errors of a failed researcher (`researcher_error`, with secrets and sign-in tokens removed) and the time each part of a search took (`notes_search`, `index_search`).
+
+### Changes on 22–23 December 2026
+
+- **Nightly Digest (`📰 Digest` page):** a morning shortlist from arXiv, Hugging Face Daily Papers and 10 blogs (see [Nightly Digest](#nightly-digest--digest-page)).
+- **AI illustrations:** `/imagine <description>`, off by default, with a daily cap (see [AI illustrations](#ai-illustrations-imagine)).
+- **Check math** is now a checkbox in the web UI, off by default, instead of running by itself after replies with derivations.
+- **Live code search:** the code researcher can look up exact names in the files as they are now (`find_in_my_code`), and [code search has its own eval](#results-22-december-2026-code-search).
+- **A second research turn builds on the previous brief:** planner, reviewer and brief writer get its headings and links.
+- **Fewer things get lost:** Python checks always see the latest follow-up findings; long search results are shortened hit by hit instead of being cut in the middle; if summarising a long conversation fails, the turn still answers.
+- **A running app notices when an ingest has finished** and refreshes its keyword index.
+
+### Changes on 17–18 December 2026
+
+- **The app is now called Residual,** with a logo, tab titles per page, and answers about itself. The Python package (`ml_researcher`) and the data folder keep their names.
+- **Voice input:** push-to-talk, transcribed on your own CPU (see [Voice input](#voice-input-push-to-talk-local)).
+- **Nightly Lab:**
+  - WIN and LOSS now need a statistical test as well as the threshold, with 3 seeds per variant for both built-in targets; `lab rejudge` applies the rule to older results.
+  - A GitHub repo can suggest past papers for a target's backlog, or become a new target of your own after a smoke test and your approval.
+  - Papers that don't fit a target get the status `refused` instead of looking like a failure, and short network errors are retried.
+- **Long PDFs:** summaries of long attached documents cover all of their parts.
+
 ### Changes on 16 December 2026
 
 - **Nightly Architecture Lab (`🧪 Nightly Lab` page, `ml_researcher/lab.py`, `ml_researcher/lab_sandbox.py`, `ml_researcher/lab_targets/`, `scripts/nightly_lab.sh`):** autonomous local-CPU (\$0) multi-target nightly A/B paper experimentation pipeline (`nanogpt_shakespeare` + `tiny_vit_cifar` manifests loaded via stdlib `tomllib`), with per-target SQLite state & migration, hard applicability pre-filtering + explicit `--arxiv-id` refusal (`--force` override), per-target classic-paper backlogs (`backlog.txt`, max 1/night when scouting finds 0 new papers), multi-seed mean WIN evaluation, mandatory harness & dataset SHA-256 verification, Linux Bubblewrap (`bwrap --unshare-all --new-session --clearenv --size 256M --tmpfs /tmp`), `systemd-run --user --scope -p TasksMax=64`, `RLIMIT_AS` + `RLIMIT_FSIZE`, minimal CPU PyTorch venv, `O_NOFOLLOW` + 1 MB regular-file + strict schema sanitization on host output reads (blocking symlink exfiltration), early AST sanity checks, streaming 240 s-timeout code generation, anti-repetition loop breakers, isolated `git worktree` experiment branches, local Markdown morning reports, saved Chat summaries, and a Streamlit UI with target picker, live progress, experiment leaderboard (`WIN (needs diff review)`), learning curves, and unified diff viewer.
@@ -794,7 +891,22 @@ Run: `evals/runs/20261206-163801-realistic/`.
 
 ## Performance
 
-Measured on 29 October 2026 with `log_report`, on a WSL2 laptop, with `gemini-3.8-flash` as the main model and `gemini-3.5-flash-lite` for the researchers. These are small samples, so treat them as rough guides, not benchmarks.
+**The app itself** (24 December 2026, WSL2 laptop, project on the Linux drive, 3 runs each, 44k note chunks, without model or network calls). "Before" is the version of 23 December:
+
+| | Before | Now |
+|---|---|---|
+| Launch until the page is ready, `streamlit run ui.py` | 15.4–21.9 s | 3.6–5.0 s |
+| Launch until the page is ready, `python start.py` | – | 2.9–3.6 s |
+| One click (median) | 2.75 s | 0.25–0.28 s |
+| First notes search | 10.0–15.9 s | 5.4–6.1 s |
+| Later notes searches | 76–98 ms | 14–23 ms |
+| Memory with the page open | about 835 MB | about 200 MB |
+| Memory of a process that has searched the notes | about 1,550 MB | about 600 MB |
+| Ingest of 14 test PDFs (`FILE_WORKERS=3`) | 55–57 s | 34–41 s |
+
+The app grows once you ask questions, to about 1 GB. A project folder on a Windows drive (`/mnt/…`) starts more slowly; that wasn't measured.
+
+The rest of this section was measured on 29 October 2026 with `log_report`, on the same kind of setup, with `gemini-3.8-flash` as the main model and `gemini-3.5-flash-lite` for the researchers. These are small samples, so treat them as rough guides, not benchmarks.
 
 **Chat turns** (latency is the whole turn; TTFT is time to the first token of the reply; TPOT is time per reply token after that):
 
@@ -825,7 +937,7 @@ The researchers run in parallel (four at the time of measuring; the code and web
 
 Files are processed smallest first, so the files left at the end take longest. Daily incremental runs only touch changed files and usually finish in about a minute.
 
-**Keyword index (BM25):** built in memory from every stored chunk, about 13 s for the 44k-chunk notes index, then reused. A process rebuilds it only when the chunk count changes, it wrote to that index itself, or an ingest run (`ingest`, also one stopped with Ctrl-C) has ended since; writes to other collections in the same Chroma database (long-term memory updates on every turn) don't trigger a rebuild. Each run updates a small marker file per collection (`<collection>.ingested.json` in `CHROMA_DIR`) once, at its end, so a running app picks up edits that leave the chunk count unchanged without rebuilding for every file. The first search after a run is therefore about 13 s slower. A run that is killed outright leaves no mark; the next run does.
+**Keyword index (BM25):** built from every stored chunk (about 5 s for the 44k-chunk notes index) and saved next to the database (`<collection>.bm25/` in `CHROMA_DIR`), so a restart loads it in about 0.1 s. A saved copy is used only if it matches the database and its SHA-256 checksums; otherwise it is built again. A process looks for a newer one only when the chunk count changes, it wrote to that index itself, or an ingest run (`ingest`, also one stopped with Ctrl-C) has ended since; writes to other collections in the same Chroma database (long-term memory updates on every turn) don't count. Each run updates a small marker file per collection (`<collection>.ingested.json` in `CHROMA_DIR`) once, at its end, so a running app picks up edits that leave the chunk count unchanged without rebuilding for every file. The run then saves the new keyword index, so the next search only has to load it. A run that is killed outright leaves no mark; the next run does.
 
 ## Linting
 
@@ -844,16 +956,20 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | Path | What it does |
 |---|---|
 | `ui.py` | Streamlit entry point (`streamlit run ui.py`): registers the six pages and keeps the sidebar's collapse button visible |
+| `start.py` | faster start (`python start.py [Streamlit options]`): the same app, but its libraries load while the browser opens the page |
 | `app_pages/researcher.py` | the **Researcher** page: streaming replies, ⏹ Stop, copy/PDF buttons, ↑/↓ prompt history, LaTeX rendering, conversations and Ctrl+K search in the sidebar, image/document/code attachments, inline PDF page preview, Save to Notes, persistent **Sources & Research Trace**, and the brief audit |
 | `app_pages/digest.py` | the **Digest** page: morning shortlist of ML papers & verified lab blogs, date picker, Saved for later tab, feedback toggles, escaped `render.plain()` cards, arXiv-only Deep dive / Flashcards prefills, and detached Run now / Cancel controls |
 | `app_pages/agents.py` | the **Agents** page: launch any of the 9 background research & flashcard agents, monitor/cancel live jobs, preview flashcards, export Anki TSV, and open reports in Researcher |
-| `app_pages/lab.py` | the **Nightly Lab** page: launch sandboxed CPU nanoGPT A/B paper experiments, track live runs, view the leaderboard, compare Baseline vs Variant learning curves & `model.py` diffs, and download morning reports |
+| `app_pages/lab.py` | the **Nightly Lab** page: launch sandboxed CPU A/B paper experiments on the built-in or your own targets, import targets from GitHub, track live runs, view the leaderboard, compare Baseline vs Variant learning curves & `model.py` diffs, and download morning reports |
 | `app_pages/review.py` | the **Review** page: spaced repetition over the briefs' Self-test questions and generated flashcards |
 | `app_pages/shared.py` | the conversation store + graph shared by the pages (one per app process) |
+| `app_pages/first_load.py`, `module_check.py` | loading the first page's libraries once, with garbage collection paused; a cheaper version of Streamlit's check for edited files |
 | `ml_researcher/chat.py` | terminal chat |
 | `ml_researcher/memory.py` | long-term memory (Generative Agents): memories in Chroma, the key-value profile, recall by recency + importance + relevance, extraction after each turn, reflection, `/remember` |
 | `ml_researcher/conversations.py` | conversation storage: pruning checkpoint history, deleting a conversation, message search (contentless SQLite FTS5 index), finding and removing unanswered questions; `--compact` for the one-time shrink |
 | `ml_researcher/runner.py` | runs one turn: streaming, cancellation, telemetry (latency, TTFT, TPOT, tokens) |
+| `ml_researcher/stt.py` | voice input: local speech-to-text on the CPU, model download and checks |
+| `ml_researcher/lazy.py`, `light_imports.py` | import heavy libraries on first use; leave out large library parts the app never uses |
 
 **Agent**
 
@@ -875,7 +991,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 
 | Path | What it does |
 |---|---|
-| `ml_researcher/llm.py` | chat models: `chat_model("provider:model", effort)` for Gemini (Vertex AI) or Claude, plus `genai_client()` for paced Vertex `google-genai` calls; one `effort` setting mapped to each provider; silence timeouts, retries, idle connections closed after 20 s, every Gemini HTTP attempt (retries too) paced through an httpx request hook |
+| `ml_researcher/llm.py` | chat models: `chat_model("provider:model", effort)` for Gemini (Vertex AI) or Claude, plus `genai_client()` for paced Vertex `google-genai` calls; one `effort` setting mapped to each provider; one shared Google sign-in; silence timeouts, retries, idle connections closed after 20 s, every Gemini HTTP attempt (retries too) paced through an httpx request hook |
 | `ml_researcher/imagegen.py` | opt-in `/imagine <description>` AI illustrations via Vertex Gemini: cross-process file-locked daily cap, ≤1 retry on 429/503, Pillow bomb/dimension/MIME validation + clean PNG re-encode into `~/.ml_researcher/generated/`, `_in_generated` path guard, and link-free captions |
 | `ml_researcher/sandbox.py` | `CodeSandbox` interface for Python checks: Gemini or Claude **hosted** code execution, or none; code never runs locally |
 | `ml_researcher/cache.py` | prompt caching per provider: Gemini explicit caches (only above Vertex's 4,096-token minimum) or Claude `cache_control` breakpoints |
@@ -889,6 +1005,7 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `ml_researcher/ingest.py` | indexing pipeline (LangGraph map-reduce over files), incremental by modification time; `--code` indexes your code |
 | `ml_researcher/codeindex.py` | your code as a separate index: structure-aware chunks, secret-file skipping and redaction; live exact-text search of the files on disk |
 | `ml_researcher/readers.py` | PDF (`[Page N]`, Markdown tables, garbled-math detection, page PNG rendering), DOCX, PPTX, Markdown, LaTeX, Jupyter, Python and JSON/YAML readers with section breadcrumbs; whole-equation/code chunking |
+| `ml_researcher/pdfworker.py` | reads PDFs in helper processes with a time and memory limit, so a bad PDF can't take the app down |
 | `ml_researcher/attachments.py` | documents & code attached to questions: upload checks, temporary storage, cached extraction, question-targeted passage retrieval, multimodal PDF page snapshots, condensing, Save-to-Notes promotion, cleanup |
 | `ml_researcher/realistic.py` | realistic retrieval eval: real queries, pooled judge labels as verbatim quotes, chunking-agnostic scoring |
 | `ml_researcher/code_eval.py` | code search eval: definition and call-site queries from the AST, hand-written intent queries, path + symbol labels |
@@ -901,7 +1018,9 @@ ruff format --diff .  # preview formatting changes (ruff format . applies them)
 | `ml_researcher/expand.py` | query rewrites for multi-query search (`MULTI_QUERY`) |
 | `ml_researcher/embeddings.py` | Gemini embeddings, with retry, batching (with fallback) and a query-vector cache |
 | `ml_researcher/store_chroma.py`, `hybrid.py` | local vector store; BM25 keyword search (with small-corpus overlap fallback) and rank fusion |
-| `ml_researcher/rerank.py` | Cohere reranker: 15 fused candidates down to the top 5 |
+| `ml_researcher/bm25.py` | the compact keyword index, saved to disk with checksums; same scores as `rank_bm25` |
+| `ml_researcher/chroma_peek.py`, `chroma_peek_helper.py` | chunk counts and file lists straight from Chroma's file, read-only and in a separate process, without loading the vector index |
+| `ml_researcher/rerank.py` | Cohere reranker: 15 fused candidates down to the top 5; pauses for 15 minutes when the monthly limit is used up |
 | `ml_researcher/store_rag.py`, `vectordb.py` | Vertex AI RAG Engine backend (optional); backend switch |
 | `ml_researcher/render.py` | converts model Markdown and LaTeX into what Streamlit renders, `render.plain()` literal Markdown/HTML escaper, plus escaped HTML expandable `+N more` researcher source rows |
 
@@ -931,7 +1050,20 @@ python -m ml_researcher.conversations --compact   # prune every conversation, VA
 
 It checks that every conversation's messages, summary and latest brief are unchanged before shrinking (57 MB → about 2 MB here), switches the file to incremental auto-vacuum so later prunes give space back, and deletes old `checkpoints.backup-*.sqlite` copies.
 
-All runtime data lives in `~/.ml_researcher/`: the vector database, saved conversations (and their stars), the caption cache, logs, and `pacer.slot` (the shared rate-limit clock). The only exception is evaluation output, which is written to `evals/` in the project so it can be versioned.
+All runtime data lives in `~/.ml_researcher/`. The only exception is evaluation output, which is written to `evals/` in the project so it can be versioned.
+
+| Path in `~/.ml_researcher/` | Holds |
+|---|---|
+| `chroma/` | the vector database (notes, code, memories) and the saved keyword indexes |
+| `checkpoints.sqlite` | conversations and their stars |
+| `study.sqlite`, `jobs.sqlite`, `digest.sqlite`, `lab.sqlite` | review cards, background agent runs, digests, Lab runs and results |
+| `memory.json`, `ui_prefs.json`, `digest_interests.toml` | memory profile, Dark/Light choice, your Digest interests |
+| `uploads/`, `tmp_files/`, `generated/` | images and documents attached to questions, `/imagine` pictures |
+| `captions.json`, `doc_extracts.json`, `doc_context.json` | caches: image captions, text of attached documents, document summaries |
+| `digests/`, `lab_reports/` | the digests and Lab reports as Markdown |
+| `lab_repo/`, `lab_repos/`, `lab_targets/`, `lab_staged_targets/`, `lab_data/`, `lab_venv/` | Nightly Lab: experiment repositories, your own targets, drafts, datasets, Python environment |
+| `models/` | the voice input model |
+| `logs/`, `pacer.slot`, `imagegen_usage.json` | logs, the shared rate-limit clock, today's `/imagine` count |
 
 ## Troubleshooting
 
@@ -951,14 +1083,17 @@ All runtime data lives in `~/.ml_researcher/`: the vector database, saved conver
 - **`403 PERMISSION_DENIED: Access requires an eligible paid billing account in a supported region`.** The model is gated: on 5 December 2026 `gemini-4-neon` returned this for a project on promotional credits, even though Model Garden lists it. Upgrading the billing account may move charges off your credits (Google's free-trial credit doesn't cover the Gemini platform for accounts that sign up or upgrade on or after 16 November 2026), so check **Billing → Credits** first. Switch `MAIN_MODEL` back to a Flash model.
 - **Every turn fails with `429 RESOURCE_EXHAUSTED` on a newly released model.** New models often start with very little capacity for a project: on 5 December 2026 `gemini-4-hydrogen` refused most calls of each turn. Don't keep resending (each turn is several refused requests); switch back to a Flash model and try again in a few days, or check **IAM & Admin → Quotas** for the model's per-minute limit.
 - **`Network is unreachable` (Errno 101) or `ConnectError` in the log.** The machine briefly had no route out; this comes from the Linux kernel, not from Google. If it keeps happening, restart WSL's network with `wsl --shutdown` in PowerShell.
-- **`oauth2.googleapis.com ... Read timed out`** or "network error during authentication". The hourly renewal of your gcloud access token got no reply. The router falls back to routing in code; resend if a later step failed.
-
+- **`oauth2.googleapis.com ... Read timed out`** or "network error during authentication". The hourly renewal of your gcloud access token got no reply. Each try now waits at most 10 s, with 3 tries; after that the step fails with `Google sign-in timed out or failed after 3 tries`. The router falls back to routing in code; resend if a later step failed.
 - **The first request after the app has been idle stalls for 60 or 120 s (WSL).** The stall happens while connecting over IPv6. Make the system prefer IPv4:
   ```bash
   echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf
   ```
 - **`403 PERMISSION_DENIED`:** check `GOOGLE_CLOUD_PROJECT` and that the Vertex AI API is enabled.
 - **Indexing is slow or runs out of memory:** close VS Code; its language server can use several GB of WSL's memory. Lower `FILE_WORKERS` if you see many `429` (rate limit) errors.
+- **An ingest or attachment error mentions "the PDF reader".** Only that PDF failed:
+  - *got stuck on this file (over 180 s on one page)* or *stopped unexpectedly*: the PDF library can't cope with the file. Saving a new copy from a PDF viewer (print to PDF) often helps.
+  - *needed over 2,048 MB of memory for this file*: raise `PDF_MEMORY_MB` in `.env`. The limit is per helper, and ingest runs `FILE_WORKERS` of them at once.
+- **Search results are ordered worse than usual and the log shows `rerank_error`.** The Cohere call failed, so search kept the fused order. If the monthly limit of a Trial key is used up, this lasts until the limit resets or you use another key.
 - **`chroma browse` shows nothing:** it can't read the database while an ingest is writing to it. Use `inspect_db.py`, or wait for the ingest to finish.
 
 ## License
