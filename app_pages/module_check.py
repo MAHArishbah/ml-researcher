@@ -6,10 +6,12 @@ this remembers them. What is watched, and how edits are noticed, stays the same.
 """
 import logging
 import sys
+import threading
 import weakref
 from types import ModuleType
 
 _known = weakref.WeakKeyDictionary()         # module -> its files; a module that is reloaded after an edit is a new key
+_lock = threading.Lock()
 
 
 def _settled(module) -> bool:
@@ -30,8 +32,12 @@ def remember_loaded_modules() -> bool:
             def look_up(module):
                 if not _settled(module):
                     return original(module)
-                if (paths := _known.get(module)) is None:
-                    paths = _known[module] = original(module)
+                with _lock:
+                    paths = _known.get(module)
+                if paths is None:
+                    paths = original(module)             # never hold _lock while looking up files on disk
+                    with _lock:
+                        _known[module] = paths
                 return paths
             look_up.original = original
             watcher.get_module_paths = look_up

@@ -67,3 +67,63 @@ def test_unfinished_and_namespace_modules_are_looked_up_every_time(tmp_path, pla
 def test_streamlit_without_the_function_keeps_its_own_check(monkeypatch):
     monkeypatch.delattr(watcher, "get_module_paths")
     assert module_check.remember_loaded_modules() is False
+
+
+def test_lock_not_held_during_file_lookup_and_concurrent_access_is_safe(monkeypatch):
+    import gc
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    real = getattr(watcher.get_module_paths, "original", watcher.get_module_paths)
+    lock_states = []
+
+    def spy(module):
+        lock_states.append(module_check._lock.locked())
+        return real(module)
+
+    monkeypatch.setattr(watcher, "get_module_paths", spy)
+    assert module_check.remember_loaded_modules()
+    assert lock_states and not any(lock_states)
+
+    mods = [types.ModuleType(f"conc_mod_{i}") for i in range(60)]
+    for i, m in enumerate(mods):
+        m.__file__ = f"/tmp/conc_mod_{i}.py"
+
+    def worker(idx):
+        for m in mods:
+            assert watcher.get_module_paths(m) == real(m)
+        temp = types.ModuleType(f"ephemeral_{idx}")
+        temp.__file__ = f"/tmp/ephemeral_{idx}.py"
+        assert watcher.get_module_paths(temp) == real(temp)
+        del temp
+        if idx % 4 == 0:
+            gc.collect()
+
+    with ThreadPoolExecutor(8) as ex:
+        list(ex.map(worker, range(32)))
+
+    # Verify a slow lookup never blocks another thread's read of _known
+    entered, release = threading.Event(), threading.Event()
+    slow_mod = types.ModuleType("slow_mod_x")
+    slow_mod.__file__ = "/tmp/slow_mod_x.py"
+    cached_mod = mods[0]
+    real_spy = watcher.get_module_paths.original
+
+    def slow_lookup(m):
+        if m is slow_mod:
+            entered.set()
+            release.wait(5)
+        return real_spy(m)
+
+    monkeypatch.setattr(watcher, "get_module_paths", slow_lookup)
+    module_check._known.clear()
+    assert module_check.remember_loaded_modules()
+    watcher.get_module_paths(cached_mod)
+    t = threading.Thread(target=watcher.get_module_paths, args=(slow_mod,), daemon=True)
+    t.start()
+    assert entered.wait(5)
+    assert watcher.get_module_paths(cached_mod) == real(cached_mod)
+    release.set()
+    t.join(5)
+    assert not t.is_alive()
+
