@@ -9,16 +9,10 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-import docx
-import pymupdf
-from docx.table import Table
-from pptx import Presentation
-from pptx.shapes.autoshape import Shape
-from pptx.shapes.graphfrm import GraphicFrame
-from pptx.shapes.group import GroupShape
-from pptx.shapes.picture import Picture
-
+from .lazy import lazy
 from .vision import caption, prepare
+
+docx, pymupdf = lazy("docx"), lazy("pymupdf")       # ~5 s to import: loaded when the first document is read
 
 EXTS = {".pdf", ".docx", ".doc", ".md", ".pptx", ".ppt"}
 SKIP_DIRS = {"venv", "env", "site-packages", "node_modules", "__pycache__",
@@ -314,6 +308,10 @@ def _read_pdf(p: Path) -> str:
 
 
 def _pptx_shapes(shapes, texts: list, imgs: list):
+    from pptx.shapes.autoshape import Shape
+    from pptx.shapes.graphfrm import GraphicFrame
+    from pptx.shapes.group import GroupShape
+    from pptx.shapes.picture import Picture
     for sh in shapes:
         if isinstance(sh, GroupShape):
             _pptx_shapes(sh.shapes, texts, imgs)
@@ -333,6 +331,7 @@ def _pptx_shapes(shapes, texts: list, imgs: list):
 
 
 def _pptx_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
+    from pptx import Presentation
     slides = []
     for slide in Presentation(str(p)).slides:
         title = ""
@@ -368,6 +367,7 @@ def _read_pptx(p: Path) -> str:
 
 
 def _docx_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
+    from docx.table import Table
     d = docx.Document(str(p))
     out: list[tuple[str, str]] = []
     stack: list[tuple[int, str]] = []

@@ -8,10 +8,8 @@ import time
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
-import arxiv
 import lxml.etree
 import requests
-from googleapiclient.discovery import build
 
 try:
     from youtube_transcript_api import YouTubeTranscriptApi as _YouTubeTranscriptApi
@@ -20,6 +18,9 @@ except ImportError:
 
 from . import codeindex, expand, hybrid, urlreader, vectordb
 from .config import GITHUB_TOKEN, MULTI_QUERY, NEIGHBOR_HITS, VECTOR_BACKEND, YOUTUBE_API_KEY
+from .lazy import lazy
+
+arxiv = lazy("arxiv")
 
 _CLEAN_ARXIV_ID = re.compile(r"^(?:arxiv:)?((?:\d{4}\.\d{4,5}|[a-z-]+/\d{7})(?:v\d+)?)$", re.IGNORECASE)
 _ARXIV_URL_ID = re.compile(r"arxiv\.org/(?:abs|pdf|html)/((?:\d{4}\.\d{4,5}|[a-z-]+/\d{7})(?:v\d+)?)", re.IGNORECASE)
@@ -553,6 +554,7 @@ def youtube_search(query: str, max_results: int = 5) -> dict:
         max_results: number of videos to return (1-10).
     """
     try:
+        from googleapiclient.discovery import build
         yt = build("youtube", "v3", developerKey=YOUTUBE_API_KEY, cache_discovery=False)
         res = yt.search().list(q=query, part="snippet", type="video",
                                maxResults=min(max_results, 10),

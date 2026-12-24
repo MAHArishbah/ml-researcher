@@ -5,11 +5,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import numpy as np
-from google import genai
-from google.genai import errors
 
 from . import ratelimit
 from .config import EMBED_BATCH, EMBED_DIM, EMBED_MODEL, EMBED_WORKERS, LOCATION, require_gcp_project
+from .lazy import lazy
+
+genai, errors = lazy("google.genai"), lazy("google.genai.errors")
 
 EMBED_BATCH_CHARS = 48_000        # ~12k tokens/request, safely under Vertex AI's 20k-token embed_content cap
 QUERY_CACHE_MAX = 2048
@@ -25,7 +26,7 @@ _cache_lock = threading.Lock()
 _query_cache: dict[str, np.ndarray] = {}   # query text -> vector: repeated searches cost no request
 
 
-def client() -> genai.Client:
+def client() -> "genai.Client":
     """Shared Vertex AI genai.Client (embeddings + explicit context caches), created on first use."""
     global _client
     if _client is None:

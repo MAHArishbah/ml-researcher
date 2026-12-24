@@ -11,7 +11,6 @@ Provider-specific extras live behind their own small interfaces: sandbox.py (hos
 import threading
 
 import httpx
-from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
 
 from .config import (
@@ -61,6 +60,7 @@ def chat_model(spec: str, effort: str | None = None, timeout: float = LLM_TIMEOU
     timeout = longest silence on the connection (s); a call that gets no reply for that long is abandoned
     and retried by the provider SDK (3 attempts in all), instead of hanging for minutes.
     Gemini is paced per HTTP attempt by _pace_request, so it skips LangChain's per-call rate_limiter."""
+    from langchain.chat_models import init_chat_model
     provider, name = spec.split(":", 1)
     limiter = None if provider == "google_genai" else PACER
     return init_chat_model(name, model_provider=provider, max_retries=3, rate_limiter=limiter, timeout=timeout,
@@ -100,7 +100,14 @@ class LazyChatModel:
                     self._real = chat_model(self._spec_fn(), effort=self._effort, timeout=self._timeout)
         return self._real
 
+    def invoke(self, *args, **kwargs):
+        """Spelled out because langgraph looks up `<name>.invoke` on everything a node's function mentions when a
+        graph is compiled; through __getattr__ that built the model (and imported its SDK) at app start."""
+        return self.bound.invoke(*args, **kwargs)
+
     def __getattr__(self, name: str):
+        if name.startswith("__"):                # introspection (copy, inspect, langgraph): not a reason to build it
+            raise AttributeError(name)
         return getattr(self.bound, name)
 
 

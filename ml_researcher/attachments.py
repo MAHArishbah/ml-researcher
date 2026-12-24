@@ -21,13 +21,12 @@ import shutil
 import threading
 from pathlib import Path
 
-import docx
-import pymupdf
-from pptx import Presentation
-
 from . import hybrid, readers, vision
 from .config import DATA_DIR, DOCS_DIR, private_dir, read_json, write_json
 from .guards import suspicious
+from .lazy import lazy
+
+docx, pptx, pymupdf = lazy("docx"), lazy("pptx"), lazy("pymupdf")
 
 log = logging.getLogger("ml_researcher.attachments")
 
@@ -126,7 +125,7 @@ def validate_document(blob: bytes, ext: str) -> None:
             raise ValueError(f"not a readable Word .docx file ({type(e).__name__})") from e
     elif ext == "pptx":
         try:
-            Presentation(io.BytesIO(blob))
+            pptx.Presentation(io.BytesIO(blob))
         except Exception as e:
             raise ValueError(f"not a readable PowerPoint .pptx file ({type(e).__name__})") from e
     elif ext == "doc":

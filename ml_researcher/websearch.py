@@ -17,14 +17,16 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, urlparse
 
-import arxiv
 import requests
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from . import urlreader
 from .config import MAIN_MODEL, WEB_SEARCH
 from .guards import suspicious
+from .lazy import lazy
 from .prompts import prompt
+
+arxiv = lazy("arxiv")
 
 log = logging.getLogger("ml_researcher.websearch")
 WEB_MAX_SOURCES = 8

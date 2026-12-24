@@ -15,12 +15,14 @@ import logging
 import threading
 import time
 
-from google.genai import types
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from . import embeddings, ratelimit
 from .guards import digest
+from .lazy import lazy
 from .llm import provider_of, structured, text_of
+
+types = lazy("google.genai.types")
 
 log = logging.getLogger("ml_researcher.cache")
 MIN_CACHE_CHARS = 4096 * 4        # Vertex rejects explicit caches under 4096 tokens (~4 chars/token)
@@ -51,7 +53,7 @@ def _evict_expired(now: float) -> None:
 
 
 # ---------- Gemini: explicit context caches ----------
-def _content(msg) -> types.Content:
+def _content(msg) -> "types.Content":
     return types.Content(role="model" if isinstance(msg, AIMessage) else "user",
                          parts=[types.Part(text=text_of(msg))])
 

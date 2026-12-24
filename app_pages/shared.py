@@ -4,7 +4,6 @@ import sqlite3
 import threading
 
 import streamlit as st
-from langgraph.checkpoint.sqlite import SqliteSaver
 
 from ml_researcher.config import (
     CHECKPOINT_DB,
@@ -15,7 +14,6 @@ from ml_researcher.config import (
     read_json,
     write_json,
 )
-from ml_researcher.graph import build_graph
 
 PREFS_FILE = DATA_DIR / "ui_prefs.json"
 VALID_THEMES = ("dark", "light")
@@ -24,6 +22,10 @@ VALID_THEMES = ("dark", "light")
 @st.cache_resource
 def backend():
     """One SQLite saver + compiled graph shared by all browser sessions and pages."""
+    # ~5 s of imports: here, so ui.py can draw the logo and sidebar before they load
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from ml_researcher.graph import build_graph
     private_dir(CHECKPOINT_DB.parent)
     saver = SqliteSaver(concurrent_pragmas(sqlite3.connect(str(CHECKPOINT_DB), check_same_thread=False,
                                                            timeout=SQLITE_TIMEOUT_S)))

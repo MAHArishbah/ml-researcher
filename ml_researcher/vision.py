@@ -13,7 +13,17 @@ from .prompts import prompt
 
 _cache_lock = threading.Lock()
 CACHE = Path.home() / ".ml_researcher" / "captions.json"
-_cache: dict[str, str] = read_json(CACHE)
+_cache: dict[str, str] | None = None          # captions.json (13 MB), read when the first image needs it
+
+
+def _captions() -> dict:
+    """The caption cache (caller holds _cache_lock)."""
+    global _cache
+    if _cache is None:
+        _cache = read_json(CACHE)
+    return _cache
+
+
 _OK_MIME={"image/png","image/jpeg","image/webp"}
 MIN_PX=120  # skip icons/bullets smaller than this on either side
 
@@ -50,16 +60,16 @@ def _vision_llm():
 def caption(img:bytes,mime:str,ctx:str="",ocr:bool=False)->str:
     key=hashlib.sha256(img).hexdigest()+(":ocr" if ocr else "")   # provider-independent: cache survives a switch
     with _cache_lock:
-        if key in _cache:
-            return _cache[key]
+        if key in _captions():
+            return _captions()[key]
     instruction=OCR if ocr else prompt("VISION_DESCRIBE",ctx=ctx[:1500])
     msg=HumanMessage(content=[{"type":"image","base64":base64.b64encode(img).decode(),"mime_type":mime},
                               {"type":"text","text":instruction}])
     text=text_of(_vision_llm().invoke([msg])).strip()
     text="" if text=="SKIP" else text
     with _cache_lock:
-        _cache[key]=text
-        write_json(CACHE, _cache)
+        _captions()[key]=text
+        write_json(CACHE, _captions())
     return text
 
 
@@ -118,13 +128,13 @@ def describe_image(path: str | Path) -> str:
     img = Path(path).read_bytes()
     key = _upload_key(img) + CHAT_KEY
     with _cache_lock:
-        if key in _cache:
-            return _cache[key]
+        if key in _captions():
+            return _captions()[key]
     msg = HumanMessage(content=[image_block(path), {"type": "text", "text": prompt("VISION_QUESTION")}])
     text = text_of(_vision_llm().invoke([msg])).strip()
     with _cache_lock:
-        _cache[key] = text
-        write_json(CACHE, _cache)
+        _captions()[key] = text
+        write_json(CACHE, _captions())
     return text
 
 
@@ -148,12 +158,12 @@ def delete_uploads(paths) -> int:
         gone += 1
     if shas:
         with _cache_lock:
-            stale = [k for k in _cache
+            stale = [k for k in _captions()
                      if (k.endswith(CHAT_KEY) or ":q:" in k) and k.split(":", 1)[0] in shas]
             for k in stale:
-                del _cache[k]
+                del _captions()[k]
             if stale:
-                write_json(CACHE, _cache)
+                write_json(CACHE, _captions())
     return gone
 
 
