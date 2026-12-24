@@ -280,6 +280,31 @@ def test_the_upload_check_says_that_the_reader_got_stuck(monkeypatch):
         attachments.validate_document(b"%PDF", "pdf")
 
 
+def test_the_table_model_does_not_keep_the_cores_busy_while_it_waits():
+    """Its threads did, so three files read at once took twice as long. Asks the sessions PyMuPDF itself makes."""
+    code = ("import sys\n"
+            "from ml_researcher import pdfworker\n"
+            "sys.argv[1] == 'helper' and pdfworker._threads_sleep_while_waiting()\n"
+            "import onnxruntime as ort\n"
+            "made, real = [], ort.InferenceSession\n"
+            "def session(*args, **kwargs):\n"
+            "    made.append(real(*args, **kwargs)); return made[-1]\n"
+            "ort.InferenceSession = session\n"
+            "import pymupdf\n"
+            "page = pymupdf.open().new_page()\n"
+            "for i in range(5):\n"
+            "    page.draw_line((50, 50 + 20 * i), (250, 50 + 20 * i))\n"
+            "    page.draw_line((50 + 50 * i, 50), (50 + 50 * i, 130))\n"
+            "page.find_tables()\n"
+            "def spins(s):\n"
+            "    try: return s.get_session_options().get_session_config_entry('session.intra_op.allow_spinning')\n"
+            "    except RuntimeError: return 'default'\n"
+            "print(len(made) > 0, {spins(s) for s in made})\n")
+    for how, want in (("helper", "True {'0'}"), ("as before", "True {'default'}")):
+        done = subprocess.run([sys.executable, "-c", code, how], capture_output=True, text=True, timeout=60)
+        assert done.stdout.splitlines()[-1:] == [want], done.stdout + done.stderr
+
+
 def test_stays_off_on_windows(monkeypatch):
     monkeypatch.setattr(pdfworker, "_on", False)
     monkeypatch.setattr(sys, "platform", "win32")

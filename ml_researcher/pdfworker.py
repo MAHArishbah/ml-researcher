@@ -255,6 +255,19 @@ def _end_with_app(pipe: int) -> None:
         os._exit(0)
 
 
+def _threads_sleep_while_waiting() -> None:
+    """PyMuPDF's table model runs one thread per core, and by default they keep the cores busy while they wait for work.
+    Several helpers at once (ingest) then slow each other down: three took twice as long. Same threads, same results."""
+    with contextlib.suppress(Exception):                 # another version of the libraries: slower, but it works
+        import onnxruntime
+
+        class SessionOptions(onnxruntime.SessionOptions):
+            def __init__(self):
+                super().__init__()
+                self.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        onnxruntime.SessionOptions = SessionOptions      # PyMuPDF makes its options with this name
+
+
 def main() -> None:
     global _page_seconds
     ends_us = (signal.SIGALRM, signal.SIGIO)
@@ -267,6 +280,7 @@ def main() -> None:
     working()                                            # loading the libraries must end as well
     inp, out = sys.stdin.buffer, os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)                                        # anything a library prints must not end up in the messages
+    _threads_sleep_while_waiting()                       # before PyMuPDF is loaded
 
     def tell(message):
         signal.setitimer(signal.ITIMER_REAL, 0)          # the app may take minutes, e.g. waiting for its model
