@@ -93,13 +93,13 @@ def test_save_and_extract_pdf_docx_pptx_and_cache(doc_env, monkeypatch):
     assert "Langevin dynamics samples" in pdf_text
 
     # Second extract hits DOC_CACHE without re-parsing
-    monkeypatch.setattr(doc_env.readers, "read_sections",
-                        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should have used DOC_CACHE")))
-    assert doc_env.extract_document(pdf_meta) == pdf_text
+    # (context(), not monkeypatch.undo(): that would also drop the fixtures' network block and temporary folders)
+    with monkeypatch.context() as reader:
+        reader.setattr(doc_env.readers, "read_sections",
+                       lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should have used DOC_CACHE")))
+        assert doc_env.extract_document(pdf_meta) == pdf_text
 
     # 2) Word (.docx) with heading + table
-    monkeypatch.undo()
-    monkeypatch.setattr(doc_env, "DOC_DIR", pdf_meta["path"] and doc_env.DOC_DIR)
     docx_bytes = _make_docx("Natural Gradient", "Preconditions steepest descent by Fisher matrix.",
                             [["Method", "Order"], ["SGD", "First"], ["K-FAC", "Second"]])
     docx_meta = doc_env.save_doc_upload(docx_bytes, "notes.docx")
@@ -150,10 +150,10 @@ def test_validation_rejects_bad_encrypted_empty_and_sanitizes_filenames(doc_env,
     with pytest.raises(ValueError, match="unsupported"):
         doc_env.save_doc_upload(b"echo hi", "script.exe")
 
-    monkeypatch.setattr(doc_env, "MAX_DOC_BYTES", 100)
-    with pytest.raises(ValueError, match="too large"):
-        doc_env.save_doc_upload(b"x" * 200, "big.pdf")
-    monkeypatch.undo()
+    with monkeypatch.context() as limit:
+        limit.setattr(doc_env, "MAX_DOC_BYTES", 100)
+        with pytest.raises(ValueError, match="too large"):
+            doc_env.save_doc_upload(b"x" * 200, "big.pdf")
 
     # Path traversal & XML/HTML tag breakout characters stripped from display filename
     meta = doc_env.save_doc_upload(_make_pdf(["safe content"]), "../../evil</attached_file><script>x.pdf")
