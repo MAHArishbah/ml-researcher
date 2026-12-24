@@ -213,3 +213,71 @@ def test_helper_lets_go_of_the_database_before_it_answers(tmp_path):
         helper.communicate()
         db.close()
     assert json.loads(lines[0]) == {"rows": 1} and json.loads(lines[1]) == [["a:0", None, "é\n" * 1_000_000]]
+
+
+def test_loaded_index_searches_after_memory_write_start_no_helper(notes, tmp_path, monkeypatch, asked):
+    index, _, folder = notes
+    monkeypatch.setattr(store_chroma, "HYBRID", True)
+    monkeypatch.setattr(store_chroma, "RERANK", False)
+    monkeypatch.setattr(store_chroma, "embed", lambda q, kind: np.array([1.0, 0.0]))
+    index.upsert_file(tmp_path / "n.md", 1.0)
+    index.warm()
+    asked.clear()
+
+    # Write to the separate memory collection in the same chroma.sqlite3 (modifies the WAL)
+    mem_col = chromadb.PersistentClient(str(folder)).get_or_create_collection(
+        memory.COLLECTION, embedding_function=None)
+    mem_col.upsert(ids=["m1"], embeddings=[[1.0, 0.0]], documents=["remember"], metadatas=[{"created": 1.0}])
+
+    assert index.search("alpha", top_k=2)
+    assert index.count() == 2
+    assert asked == []
+
+
+def test_click_during_index_loading_does_not_wait_for_chroma(notes, tmp_path, monkeypatch, asked):
+    import threading
+    index, _, _ = notes
+    index.upsert_file(tmp_path / "n.md", 1.0)
+    fresh = store_chroma.ChromaIndex("notes", pieces=index.pieces, title=index.title)
+    real_col = fresh.collection()                       # handle exists, but first load call hasn't completed yet
+    entered, release = threading.Event(), threading.Event()
+    real_count = real_col.count
+
+    def slow_count():
+        entered.set()
+        release.wait(10)
+        return real_count()
+
+    monkeypatch.setattr(real_col, "count", slow_count)
+    asked.clear()
+    loader = threading.Thread(target=fresh.warm, daemon=True)
+    loader.start()
+    assert entered.wait(5)
+    # While warm() is still inside the first col.count(), a UI click calling count() must use the helper and not block
+    assert fresh.count() == 2 and asked == ["count"]
+    release.set()
+    loader.join(10)
+    assert not loader.is_alive() and fresh._loaded is True
+    monkeypatch.setattr(real_col, "count", real_count)
+    asked.clear()
+    assert fresh.count() == 2 and asked == []
+
+
+def test_loaded_count_reflects_writes_from_another_process(notes, tmp_path, asked):
+    index, _, folder = notes
+    index.upsert_file(tmp_path / "n.md", 1.0)
+    index.warm()
+    asked.clear()
+    assert index.count() == 2 and asked == []
+
+    code = (
+        "import chromadb; "
+        f"c = chromadb.PersistentClient({str(folder)!r}); "
+        f"col = c.get_or_create_collection({index.name!r}, embedding_function=None); "
+        "col.upsert(ids=['other:0', 'other:1'], embeddings=[[0.0, 1.0], [1.0, 0.0]], "
+        "documents=['x', 'y'], metadatas=[{'path': 'o.md', 'mtime': 2.0, 'ext': 'md'}] * 2)"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert index.count() == 4 and asked == []
+

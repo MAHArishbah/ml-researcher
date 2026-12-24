@@ -55,7 +55,7 @@ class ChromaIndex:
     def __init__(self, kind: str, pieces, title):
         self.name = f"ml_{kind}_{EMBED_MODEL}_{EMBED_DIM}"          # new model/dim -> new collection
         self.pieces, self.title = pieces, title
-        self._col, self._kw, self._gen = None, None, 0              # collection; (stamp, KeywordIndex, exts); writes
+        self._col, self._loaded, self._kw, self._gen = None, False, None, 0   # col; index loaded; kw; writes
         self._col_lock, self._kw_lock = threading.Lock(), threading.Lock()
 
     def collection(self):
@@ -71,8 +71,14 @@ class ChromaIndex:
         return self._col
 
     def count(self) -> int:
+        if self._loaded and self._col is not None:
+            return self._col.count()
         n = chroma_peek.count(CHROMA_DIR, self.name)
-        return self.collection().count() if n is None else n
+        if n is not None:
+            return n
+        n = self.collection().count()
+        self._loaded = True
+        return n
 
     def get_all(self, include: list) -> dict:
         """col.get() of every chunk, fetched in pages. Returns {"ids": [...], <field>: [...] for each include}."""
@@ -95,6 +101,7 @@ class ChromaIndex:
         paths = list(paths)
         if paths:
             self.collection().delete(where={"path": {"$in": paths}})
+            self._loaded = True
             with self._kw_lock:
                 self._gen += 1
                 self._kw = None
@@ -117,6 +124,7 @@ class ChromaIndex:
             documents=[t for t, _ in pieces],
             metadatas=[{"path": str(p), "name": p.name, "ext": p.suffix.lower().lstrip("."), "chunk": j,
                         "mtime": mtime, **extra} for j, (_, extra) in enumerate(pieces)])
+        self._loaded = True
         with self._kw_lock:                     # a search between delete and upsert may have cached the gap
             self._gen += 1
             self._kw = None
@@ -124,7 +132,9 @@ class ChromaIndex:
 
     def warm(self) -> None:
         """Load the vector and keyword indexes now, so the first search doesn't wait for them."""
-        if self.collection().count() and HYBRID:
+        n = self.collection().count()
+        self._loaded = True
+        if n and HYBRID:
             self.keyword_index()
 
     def _marker(self) -> Path:
@@ -181,7 +191,9 @@ class ChromaIndex:
         ext = file_type.lower().lstrip(".")
         use_rerank = RERANK and reranker.available()
         n_cands = max(top_k, RERANK_CANDIDATES) if use_rerank else top_k
-        pool = min(max(n_cands * 2, 20), col.count())              # candidates per retriever before fusion
+        n_items = col.count()
+        self._loaded = True
+        pool = min(max(n_cands * 2, 20), n_items)                   # candidates per retriever before fusion
         index_load_s += time.monotonic() - t0
         if pool == 0:
             self._log_search(0, auth_s, embed_s, index_load_s, keyword_s, rerank_s, time.monotonic() - t_total)
