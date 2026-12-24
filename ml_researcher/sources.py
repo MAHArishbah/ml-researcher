@@ -39,6 +39,8 @@ def cited(text: str, names: dict) -> list:
     "model.py" doesn't match inside "my_model.py"."""
     found = []
     for name, paths in names.items():
+        if name not in text:                 # plain search first: ~1,400 regexes per reply took ~0.5 s per redraw
+            continue
         m = re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", text)
         if m:
             found.append((m.start(), name, paths))
