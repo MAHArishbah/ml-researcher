@@ -11,6 +11,7 @@ Where a large prefix is re-sent several times:
   anything else no caching, plain call.
 Any cache problem falls back to the plain call.
 """
+import contextvars
 import logging
 import threading
 import time
@@ -131,16 +132,30 @@ def invoke(llm, system: str, prefix: list, tail: list, key: str, ttl: int, schem
     return _plain(llm, schema).invoke([SystemMessage(system), *prefix, *tail])
 
 
+def _delete_failed(key: str, e: Exception) -> None:
+    log.warning("cache delete failed: %s", str(e)[:200], extra={"json_fields": {
+        "event": "cache_error", "key": key, "error": f"{type(e).__name__}: {str(e)[:300]}"}})
+
+
+def _delete(key: str, name: str) -> None:
+    try:
+        ratelimit.wait()                             # a request like any other: counts against the shared pace
+        embeddings.client().caches.delete(name=name)
+    except Exception as e:
+        _delete_failed(key, e)
+
+
 def drop(key: str) -> None:
-    """Delete a Gemini cache early (best effort); it would expire on its own anyway. No-op for other providers."""
+    """Delete a Gemini cache early (best effort); it would expire on its own anyway. No-op for other providers.
+    The request runs in its own thread: the answer is finished by now and must not wait for a slow connection."""
     with _lock:
         hit = _caches.pop(key, None)
     if hit:
+        run = contextvars.copy_context().run         # keeps the turn's request_id on a warning (see TurnIds)
         try:
-            ratelimit.wait()                         # a request like any other: counts against the shared pace
-            embeddings.client().caches.delete(name=hit[0])
-        except Exception:
-            pass
+            threading.Thread(target=run, args=(_delete, key, hit[0]), daemon=True).start()
+        except RuntimeError as e:                    # no new thread possible, e.g. while the app closes
+            _delete_failed(key, e)
 
 
 def key_for(kind: str, system: str, prefix: list) -> str:

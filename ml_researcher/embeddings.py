@@ -9,12 +9,13 @@ import numpy as np
 from . import ratelimit
 from .config import EMBED_BATCH, EMBED_DIM, EMBED_MODEL, EMBED_WORKERS, LOCATION, require_gcp_project
 from .lazy import lazy
-from .llm import google_credentials
+from .llm import FRESH_CONNECTIONS, google_credentials
 
 genai, errors = lazy("google.genai"), lazy("google.genai.errors")
 
 EMBED_BATCH_CHARS = 48_000        # ~12k tokens/request, safely under Vertex AI's 20k-token embed_content cap
 QUERY_CACHE_MAX = 2048
+TIMEOUT = 30                      # s: longest wait for a connection or a reply (also sent to Google as deadline)
 
 log = logging.getLogger("ml_researcher.embeddings")
 # Some models (gemini-embedding-2 on Vertex) treat a list of texts as the parts of ONE input and return a single
@@ -28,13 +29,15 @@ _query_cache: dict[str, np.ndarray] = {}   # query text -> vector: repeated sear
 
 
 def client() -> "genai.Client":
-    """Shared Vertex AI genai.Client (embeddings + explicit context caches), created on first use."""
+    """Shared Vertex AI genai.Client (embeddings + explicit context caches), created on first use.
+    It neither paces nor retries by itself: callers call ratelimit.wait() before every request."""
     global _client
     if _client is None:
         with _client_lock:
             if _client is None:
                 _client = genai.Client(vertexai=True, project=require_gcp_project(), location=LOCATION,
-                                       credentials=google_credentials())
+                                       credentials=google_credentials(), http_options=genai.types.HttpOptions(
+                                           timeout=TIMEOUT * 1000, client_args={"limits": FRESH_CONNECTIONS}))
     return _client
 
 
