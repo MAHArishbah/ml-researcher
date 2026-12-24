@@ -82,6 +82,37 @@ _pdf_cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
 _pdf_cache_lock = threading.Lock()
 
 
+_MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
+
+
+def _stage_generated_images(md: str, tmp: Path) -> str:
+    """Copy ONLY local image references that pass `imagegen._in_generated()` into `tmp` so pandoc `--sandbox`
+    embeds them safely. Arbitrary local paths outside GENERATED_DIR become plain alt text; remote http(s) images
+    stay remote so pandoc `--sandbox` turns them into alt text as before."""
+    if "![" not in md:
+        return md
+    from .imagegen import _in_generated
+    idx = 0
+
+    def repl(m: re.Match) -> str:
+        nonlocal idx
+        alt, target = m.group(1), m.group(2)
+        low = target.lower()
+        if low.startswith(("http://", "https://")):
+            return m.group(0)                    # pandoc --sandbox refuses remote fetch -> alt text
+        if low.startswith(("data:", "javascript:", "file:")):
+            return alt
+        valid = _in_generated(target)
+        if valid is None:
+            return alt                           # outside GENERATED_DIR / symlink / .. -> never passed to XeLaTeX
+        staged = tmp / f"gen_{idx}.png"
+        idx += 1
+        shutil.copyfile(valid, staged)
+        return f"![{alt}]({staged.name})"
+
+    return _MD_IMAGE.sub(repl, md)
+
+
 def _render_pdf(markdown: str, title: str) -> tuple[bytes, bool]:
     """(PDF bytes, rendered_ok). Never raises: see the module docstring for the fallbacks."""
     if not AVAILABLE:
@@ -89,6 +120,7 @@ def _render_pdf(markdown: str, title: str) -> tuple[bytes, bool]:
     md = to_streamlit_md(markdown)
     with tempfile.TemporaryDirectory(prefix="mlr-pdf-") as d:
         tmp = Path(d)
+        md = _stage_generated_images(md, tmp)
         out = tmp / "reply.pdf"
         ok, err = _pandoc(md, title, out, tmp, math=True)
         if not ok:
@@ -165,6 +197,19 @@ def file_name(thread: str, n: int | None = None) -> str:
     return f"{_safe(thread)}-reply-{n}.pdf" if n is not None else f"{_safe(thread)}.pdf"
 
 
+def reply_markdown(text: str, generated_images: list | None = None) -> str:
+    """Reply text plus safe local image embeds for verified `_in_generated` illustrations."""
+    if not generated_images:
+        return text
+    from .imagegen import GENERATED_CAPTION, _in_generated
+    embeds = [
+        f"![{GENERATED_CAPTION}]({valid})"
+        for raw_p in generated_images
+        if (valid := _in_generated(raw_p)) is not None
+    ]
+    return f"{text}\n\n" + "\n\n".join(embeds) if embeds else text
+
+
 def conversation_markdown(messages: list) -> str:
     """A whole conversation as one markdown document: each question (typed text; attached images are noted, with
     what the model read from them) and each reply under its own heading. Headings inside replies are pushed down
@@ -194,7 +239,9 @@ def conversation_markdown(messages: list) -> str:
             parts.append(f"# Question {q}\n\n{body}")
         else:
             r += 1
+            extra = getattr(m, "additional_kwargs", None) or {}
             body = re.sub(r"^(#{1,4}) ", lambda h: "#" * min(len(h[1]) + 2, 6) + " ", text, flags=re.M)
+            body = reply_markdown(body, extra.get("generated_images"))
             parts.append(f"# Reply {r}\n\n{body}")
     return "\n\n".join(parts)
 

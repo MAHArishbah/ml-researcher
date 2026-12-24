@@ -113,6 +113,13 @@ STT_MODEL_DIR = Path(os.path.expanduser(os.getenv("STT_MODEL_DIR", "~/.ml_resear
 DIGEST_ENABLED = os.getenv("DIGEST_ENABLED", "true").lower() == "true"
 DIGEST_MAX_ITEMS = max(0, int(os.getenv("DIGEST_MAX_ITEMS", "12")))  # 0 = no limit
 
+# AI illustrations (/imagine <description> in Researcher chat; off by default, explicit-only)
+IMAGE_GEN = os.getenv("IMAGE_GEN", "false").lower() == "true"
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "").strip()
+IMAGE_DAILY_CAP = min(max(int(os.getenv("IMAGE_DAILY_CAP", "10")), 1), 50)
+IMAGE_MAX_PROMPT_CHARS = max(1, int(os.getenv("IMAGE_MAX_PROMPT_CHARS", "1000")))
+IMAGE_TIMEOUT = float(os.getenv("IMAGE_TIMEOUT", "180"))
+
 
 def private_dir(path: Path) -> Path:
     """Create `path` (and parents). Folders in the app's own DATA_DIR are made owner-only: conversations and logs

@@ -123,6 +123,7 @@ class ResearchState(TypedDict, total=False):
     page_findings: str                        # the article's text (untrusted data), or why it couldn't be read
     memory_context: str                       # /memory turns: profile + recalled memories, as a prompt block
     memory_used: list                         # the memories recalled this turn: id, text, score (for the UI)
+    check_math: bool | None                   # UI "Check math" checkbox: True=run, False=skip, None=use MATH_CHECK
 
 
 # ---------- structured outputs ----------
@@ -1109,13 +1110,18 @@ def math_section(checks: list) -> str:
 
 def math_check(state: ResearchState) -> dict:
     """Re-derive the reply's key results with SymPy in the hosted sandbox and append a '## Math check' section
-    (verified results, and corrections for wrong ones). Runs only for replies with real derivations; any
-    failure leaves the reply as it is."""
+    (verified results, and corrections for wrong ones). Runs only when the UI 'Check math' checkbox is checked
+    (check_math=True) or, when check_math is unset (None), according to MATH_CHECK. Any failure leaves the reply
+    as it is."""
     last = state["messages"][-1] if state["messages"] else None
     if SANDBOX is None or not isinstance(last, AIMessage):
         return {}
+    cm = state.get("check_math")
+    if cm is False:
+        return {}
     reply = text_of(last)
-    if not wants_math_check(reply, _request(state)):
+    mode = "always" if cm is True else MATH_CHECK
+    if not wants_math_check(reply, _request(state), mode=mode):
         return {}
     _notice("Checking the math (re-deriving key results with SymPy)…")
     t0 = time.monotonic()

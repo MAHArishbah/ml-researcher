@@ -33,8 +33,10 @@ def no_network(monkeypatch):
 
 @pytest.fixture
 def uploads(tmp_path, monkeypatch):
-    """vision.py and attachments.py pointed at empty folders under tmp_path (never touch real ~/.ml_researcher)."""
+    """vision.py, attachments.py and imagegen.py pointed at empty folders under tmp_path
+    (never touch real ~/.ml_researcher)."""
     import ml_researcher.attachments as att
+    import ml_researcher.imagegen as ig
     import ml_researcher.vision as v
     monkeypatch.setattr(v, "UPLOADS", tmp_path / "uploads")
     monkeypatch.setattr(v, "CACHE", tmp_path / "captions.json")
@@ -42,6 +44,7 @@ def uploads(tmp_path, monkeypatch):
     monkeypatch.setattr(att, "DOC_DIR", tmp_path / "tmp_files")
     monkeypatch.setattr(att, "DOC_CACHE", tmp_path / "doc_extracts.json")
     monkeypatch.setattr(att, "_cache", {})
+    monkeypatch.setattr(ig, "GENERATED_DIR", tmp_path / "generated")
     (tmp_path / "uploads").mkdir()
     return v
 

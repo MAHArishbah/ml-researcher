@@ -67,6 +67,23 @@ def chat_model(spec: str, effort: str | None = None, timeout: float = LLM_TIMEOU
                            **_provider_kwargs(provider, effort))
 
 
+def genai_client(timeout: float = LLM_TIMEOUT, retry_attempts: int = 1):
+    """Vertex AI google-genai Client sharing the exact `_pace_request` httpx hook and `FRESH_CONNECTIONS`
+    limits as `chat_model(...)`. With `retry_attempts=1`, the SDK performs no automatic retries so callers
+    (e.g. imagegen) control retries explicitly while every HTTP attempt still goes through the shared pacer."""
+    from google import genai
+    return genai.Client(
+        vertexai=True,
+        project=require_gcp_project(),
+        location=LOCATION,
+        http_options=genai.types.HttpOptions(
+            timeout=int(timeout * 1000),
+            client_args={"limits": FRESH_CONNECTIONS, "event_hooks": {"request": [_pace_request]}},
+            retry_options=genai.types.HttpRetryOptions(attempts=retry_attempts),
+        ),
+    )
+
+
 class LazyChatModel:
     """Defers init_chat_model() until first use, keeping CLI startup and unit-test imports fast and credential-free."""
 

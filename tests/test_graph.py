@@ -142,6 +142,75 @@ def test_math_check_replaces_the_reply_in_place(monkeypatch):
     assert g.math_check({"messages": [HumanMessage("explain"), reply], "brief": brief}) == {}   # nothing ran
 
 
+def test_math_check_opt_in_flag_and_ui_checkbox(tmp_path, monkeypatch):
+    """math_check skips when check_math=False, runs when check_math=True, and the UI checkbox defaults to False."""
+    from pathlib import Path
+
+    from streamlit.testing.v1 import AppTest
+
+    import app_pages.shared as shared
+    from ml_researcher import config, memory, runner, vectordb
+    from ml_researcher.sandbox import SandboxRun
+
+    calls = []
+    run = SandboxRun(code="import sympy", output="CHECK || VERIFIED || a = a\n", prose="")
+    monkeypatch.setattr(g, "SANDBOX", SimpleNamespace(run=lambda system, text: (calls.append(text), run)[1]))
+    monkeypatch.setattr(g, "_notice", lambda m: None)
+
+    brief = "## Core idea\n$$a$$\n$$b$$\n$$c$$"
+    reply = AIMessage(content=brief, id="r1")
+    # 1) check_math=False skips even a derivation-heavy reply (0 sandbox calls)
+    assert g.math_check({"messages": [HumanMessage("derive"), reply], "brief": brief, "check_math": False}) == {}
+    assert calls == []
+
+    # 2) check_math=True runs even on a short reply with <3 display equations
+    short = AIMessage(content="$$x = 1$$", id="r2")
+    out = g.math_check({"messages": [HumanMessage("explain"), short], "check_math": True})
+    assert "## Math check" in out["messages"][0].content and len(calls) == 1
+
+    # 3) Researcher UI checkbox defaults to False and passes its state into run_turn
+    db_path = tmp_path / "math_ui_cp.sqlite"
+    monkeypatch.setattr(shared, "CHECKPOINT_DB", db_path)
+    monkeypatch.setattr(config, "CHECKPOINT_DB", db_path)
+    monkeypatch.setattr(config, "STT_ENABLED", False)
+    monkeypatch.setattr(vectordb, "count", lambda: 5)
+    monkeypatch.setattr(vectordb, "indexed_files", lambda: {})
+    monkeypatch.setattr(memory, "profile", lambda: {})
+    monkeypatch.setattr(memory, "all_memories", lambda: [])
+    seen_flags: list[bool | None] = []
+
+    def fake_run_turn(turn_graph, thread_id, prompt, on_step=None, on_token=None, should_stop=None,
+                      on_notice=None, images=None, on_sources=None, files=None, check_math=None):
+        seen_flags.append(check_math)
+        turn_graph.update_state(
+            {"configurable": {"thread_id": thread_id}},
+            {"messages": [HumanMessage(prompt), AIMessage("ok")]},
+        )
+        return "ok"
+
+    monkeypatch.setattr(runner, "run_turn", fake_run_turn)
+    shared.backend.clear()
+    page = Path(__file__).resolve().parent.parent / "app_pages" / "researcher.py"
+    try:
+        at = AppTest.from_file(str(page), default_timeout=30).run()
+        assert not at.exception
+        cb = at.checkbox(key="check_math_opt")
+        assert cb.value is False
+
+        # Submit with checkbox unchecked -> check_math=False
+        at = at.chat_input[0].set_value("first question").run()
+        assert not at.exception
+        assert seen_flags[-1] is False
+
+        # Tick checkbox and submit -> check_math=True
+        at = at.checkbox(key="check_math_opt").check().run()
+        at = at.chat_input[0].set_value("second question").run()
+        assert not at.exception
+        assert seen_flags[-1] is True
+    finally:
+        shared.backend.clear()
+
+
 def test_verify_quotes_and_followup_guards():
     article = "The Fisher information matrix equals the covariance of the score function under regularity conditions."
     ctx = ('Claim 1. "Fisher information matrix equals ... under regularity conditions"\n'

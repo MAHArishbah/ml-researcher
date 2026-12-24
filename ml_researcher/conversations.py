@@ -24,7 +24,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from langchain_core.messages import HumanMessage, RemoveMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 
 from .llm import text_of
 
@@ -98,6 +98,14 @@ def doc_paths(saver, thread_id: str) -> set:
     return out
 
 
+def generated_image_paths(saver, thread_id: str) -> set:
+    """Paths of AI-generated illustrations stored on assistant replies (AIMessage additional_kwargs)."""
+    tup = saver.get_tuple({"configurable": {"thread_id": thread_id}})
+    messages = (tup.checkpoint.get("channel_values") or {}).get("messages", []) if tup else []
+    return {str(p) for m in messages if isinstance(m, AIMessage)
+            for p in (getattr(m, "additional_kwargs", None) or {}).get("generated_images", []) if p}
+
+
 def images_in_use(conn: sqlite3.Connection, saver, skip: str | None = None) -> set:
     """Every image path any conversation (except `skip`) still shows. Identical images share one file, so a
     file is only deleted when no conversation uses it."""
@@ -109,30 +117,37 @@ def docs_in_use(conn: sqlite3.Connection, saver, skip: str | None = None) -> set
     return set().union(*(doc_paths(saver, t) for t in _thread_ids(conn) if t != skip))
 
 
+def generated_images_in_use(conn: sqlite3.Connection, saver, skip: str | None = None) -> set:
+    """Every generated illustration path any conversation (except `skip`) still references."""
+    return set().union(*(generated_image_paths(saver, t) for t in _thread_ids(conn) if t != skip))
+
+
 def sweep_uploads(conn: sqlite3.Connection, saver, min_age_s: int = 86400) -> int:
-    """Delete attached images and temporary documents no conversation uses. Files newer than min_age_s waiting for
-    a Stop/retry resend are left alone. Documents a conversation still references are kept (like images): a long
-    document's question only stores the passages it matched, so follow-up questions, PDF Preview and Save to Notes
-    need the file (and its cached extract) for as long as the conversation exists. forget() removes them.
-    Returns total files deleted."""
+    """Delete attached images, temporary documents, and generated illustrations no conversation uses. Files newer
+    than min_age_s waiting for a Stop/retry resend are left alone. Returns total files deleted."""
     from .attachments import all_doc_uploads, delete_doc_uploads
+    from .imagegen import _in_generated, all_generated, delete_generated
     from .vision import all_uploads, delete_uploads
     used_imgs = {str(Path(p).resolve()) for p in images_in_use(conn, saver)}
     cutoff = time.time() - min_age_s
     old_imgs = [p for p in all_uploads() if str(p.resolve()) not in used_imgs and p.stat().st_mtime < cutoff]
     used_docs = {str(Path(p).resolve()) for p in docs_in_use(conn, saver)}
     old_docs = [p for p in all_doc_uploads() if str(p.resolve()) not in used_docs and p.stat().st_mtime < cutoff]
-    return delete_uploads(old_imgs) + delete_doc_uploads(old_docs)
+    used_gen = {str(valid) for p in generated_images_in_use(conn, saver) if (valid := _in_generated(p)) is not None}
+    old_gen = [p for p in all_generated() if str(p.resolve()) not in used_gen and p.stat().st_mtime < cutoff]
+    return delete_uploads(old_imgs) + delete_doc_uploads(old_docs) + delete_generated(old_gen)
 
 
 def forget(conn: sqlite3.Connection, saver, thread_id: str) -> int:
-    """Delete a conversation everywhere it is kept: checkpoints, search index, star, and its attached images
-    and temporary documents (files another conversation also references are kept). Returns files deleted."""
+    """Delete a conversation everywhere it is kept: checkpoints, search index, star, and its attached images,
+    temporary documents, and generated illustrations (files another conversation also references are kept).
+    Returns files deleted."""
     from .attachments import delete_doc_uploads
     from .vision import delete_uploads
     _setup(conn)
     mine_imgs = image_paths(saver, thread_id)
     mine_docs = doc_paths(saver, thread_id)
+    mine_gen = generated_image_paths(saver, thread_id)
     saver.delete_thread(thread_id)
     _unindex(conn, thread_id)
     conn.execute("DELETE FROM search_meta WHERE thread_id = ?", (thread_id,))
@@ -146,6 +161,15 @@ def forget(conn: sqlite3.Connection, saver, thread_id: str) -> int:
     if mine_docs:
         used_d = {str(Path(p).resolve()) for p in docs_in_use(conn, saver, skip=thread_id)}
         deleted += delete_doc_uploads(p for p in mine_docs if str(Path(p).resolve()) not in used_d)
+    if mine_gen:
+        from .imagegen import _in_generated, delete_generated
+        used_g = {
+            str(valid)
+            for p in generated_images_in_use(conn, saver, skip=thread_id)
+            if (valid := _in_generated(p)) is not None
+        }
+        to_delete = [valid for p in mine_gen if (valid := _in_generated(p)) is not None and str(valid) not in used_g]
+        deleted += delete_generated(to_delete)
     return deleted
 
 
