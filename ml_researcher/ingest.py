@@ -22,7 +22,7 @@ from langgraph.types import Send
 from tqdm import tqdm
 from typing_extensions import TypedDict
 
-from . import codeindex, ratelimit, vectordb
+from . import codeindex, pdfworker, ratelimit, vectordb
 from .config import CODE_DIRS, DOCS_DIR, FILE_WORKERS, VECTOR_BACKEND
 from .logging_config import setup_logging
 from .readers import WALK_THREADS, to_wsl_path, walk
@@ -109,6 +109,7 @@ def build_ingest_graph():
 def main():
     setup_logging(app="ingest")
     ratelimit.batch_mode()                       # long jobs: steady, low request rate
+    pdfworker.use()                              # a PDF that never ends or crashes the reader fails alone
     ap = argparse.ArgumentParser(description="Recursively index PDF/Word/Markdown files.")
     ap.add_argument("folders", nargs="*", help="folders to index (Linux or Windows paths)")
     ap.add_argument("--code", action="store_true", help="index code into the separate code index")

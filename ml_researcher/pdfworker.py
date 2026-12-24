@@ -3,7 +3,7 @@
 PyMuPDF, its table model and one paper leave ~170 MB in the process that read them, and a large paper needs several
 hundred MB while it is read. The app only needs the text. A helper does the reading, answers further calls for
 IDLE_SECONDS, then exits and all of it goes back to the system. A PDF that crashes the library ends the helper, not
-the app. Off by default: ingest and the agent workers end after their work anyway. The UI calls use().
+the app. Off until use() is called: the UI and ingest do.
 
 A PDF can also keep the library busy for ever. It holds Python's lock meanwhile, so no code of ours runs in the helper:
 the operating system ends it, after PAGE_SECONDS on one page or as soon as the app has ended.
@@ -141,6 +141,8 @@ class _Helper:
                     self.used = True
                     raise _Raised((ValueError if error == "ValueError" else type(error, (RuntimeError,), {}))(text))
         except (EOFError, OSError) as e:
+            if _closing:
+                raise RuntimeError("the app is closing") from e
             if self._was_stuck():            # it would be again: don't try another helper
                 raise HelperDied(f"the PDF reader got stuck on this file (over {PAGE_SECONDS} s on one page)") from e
             if self.used and not heard:
@@ -164,7 +166,7 @@ def _call(name: str, args: tuple, kwargs: dict, caption):
     while True:
         with _lock:
             if _closing:
-                raise HelperDied("the app is closing")
+                raise RuntimeError("the app is closing")
             try:
                 helper = _free.pop() if _free else _Helper()
             except OSError as e:             # e.g. too many processes: read it here instead, as without the helper
@@ -219,7 +221,7 @@ def working() -> None:
 
 def _end_with_app(pipe: int) -> None:
     """The system ends this process when the app's end of the pipe closes, also in the middle of a page."""
-    import fcntl  # not at the top: Windows doesn't have it, and ingest imports this file too
+    import fcntl  # not at the top: Windows doesn't have it, and the app imports this file too
     with contextlib.suppress(OSError):                   # a system that can't do this: PAGE_SECONDS still ends us
         fcntl.fcntl(pipe, fcntl.F_SETOWN, os.getpid())
         fcntl.fcntl(pipe, fcntl.F_SETFL, os.O_ASYNC)     # = send SIGIO

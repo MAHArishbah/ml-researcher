@@ -61,6 +61,14 @@ def _wait_until(done, seconds=20) -> bool:
     return done()
 
 
+def _helpers_first_run(monkeypatch, code):
+    """Every helper started from now on runs this code before its own."""
+    popen = subprocess.Popen
+    code += "; import runpy; runpy.run_module('ml_researcher.pdfworker', run_name='__main__')"
+    monkeypatch.setattr(pdfworker.subprocess, "Popen", lambda cmd, **k: popen(
+        [cmd[0], "-c", code, *cmd[3:]] if "ml_researcher.pdfworker" in cmd else cmd, **k))
+
+
 @pytest.fixture
 def helper(monkeypatch):
     monkeypatch.setattr(pdfworker, "_on", True)
@@ -204,12 +212,8 @@ def test_a_slow_pdf_is_read_to_the_end(helper, monkeypatch, tmp_path):
     p = tmp_path / "slow.pdf"
     p.write_bytes(doc.tobytes())
     want = _here(monkeypatch, readers.read_sections, p, 0)
-    slow_pages = ("import pymupdf, runpy, time; read = pymupdf.Page.get_text; "
-                  "pymupdf.Page.get_text = lambda *a, **k: time.sleep(1.2) or read(*a, **k); "
-                  "runpy.run_module('ml_researcher.pdfworker', run_name='__main__')")
-    popen = subprocess.Popen
-    monkeypatch.setattr(pdfworker.subprocess, "Popen",
-                        lambda cmd, **k: popen([cmd[0], "-c", slow_pages, *cmd[3:]], **k))
+    _helpers_first_run(monkeypatch, "import pymupdf, time; read = pymupdf.Page.get_text; "
+                                    "pymupdf.Page.get_text = lambda *a, **k: time.sleep(1.2) or read(*a, **k)")
     monkeypatch.setattr(pdfworker, "PAGE_SECONDS", 3)
     start = time.monotonic()
     assert readers.read_sections(p, 0) == want and "[Page 4]" in str(want)
@@ -255,7 +259,7 @@ def test_the_upload_check_says_that_the_reader_got_stuck(monkeypatch):
 
 
 def test_save_to_notes_does_not_leave_a_pdf_that_ends_the_reader(uploads, tmp_path):
-    """The next ingest reads the notes folder without a helper and would get stuck on it."""
+    """Every ingest run would lose up to 180 s on it and fail."""
     meta = attachments.save_doc_upload(_pdf(1), "paper.pdf")
     copy = tmp_path / "notes" / "Imported" / "paper.pdf"
 
@@ -273,26 +277,78 @@ def test_save_to_notes_does_not_leave_a_pdf_that_ends_the_reader(uploads, tmp_pa
     assert copy.exists()
 
 
-def test_ingest_with_a_helper_skips_a_stuck_pdf(helper, monkeypatch, tmp_path, caplog):
-    """Ingest reads PDFs itself today. With a helper, a stuck one is a failed file like any other."""
+def test_a_read_cut_off_by_closing_the_app_is_not_blamed_on_the_pdf(helper, monkeypatch, tmp_path):
+    """HelperDied would make "Save to Notes" delete its copy of a good PDF."""
+    p = tmp_path / "a.pdf"
+    p.write_bytes(_pdf(1, picture=True))
+    monkeypatch.setattr(pdfworker, "_closing", False)
+    monkeypatch.setattr(readers, "caption", lambda *a, **k: pdfworker._app_closes() or "x")
+    for _ in range(2):                                              # while it is read, and before the next one
+        with pytest.raises(RuntimeError, match=r"^the app is closing$") as e:
+            readers.read_sections(p, 1)
+        assert type(e.value) is RuntimeError and not helper._free
+
+
+def test_ingest_switches_the_helper_on(monkeypatch, tmp_path):
+    (tmp_path / "a.pdf").write_bytes(b"%PDF")
+    events = []
+    monkeypatch.setattr(pdfworker, "use", lambda: events.append("helper on"))
+    monkeypatch.setattr(ingest, "STORE", SimpleNamespace(
+        indexed_files=dict, upsert_file=lambda p, mtime: events.append(p.name) or 1, delete_paths=lambda paths: None,
+        count=lambda: 1, mark_ingested=lambda: None))
+    _run_ingest(monkeypatch, tmp_path)
+    assert events == ["helper on", "a.pdf"]
+
+
+def _run_ingest(monkeypatch, *args):
+    with monkeypatch.context() as m:
+        m.setattr(ingest, "setup_logging", lambda app: None)
+        m.setattr(ingest.ratelimit, "batch_mode", lambda: None)
+        m.setattr(sys, "argv", ["ingest", *map(str, args)])
+        ingest.main()
+
+
+def test_ingest_skips_a_stuck_or_crashing_pdf(helper, monkeypatch, tmp_path, caplog, capsys):
+    """It is a failed file like any other: named in the log, its older chunks stay, the next run tries it again. All
+    other PDFs get the same chunks as without a helper."""
     client = chromadb.PersistentClient(str(tmp_path / "chroma"))
     monkeypatch.setattr(store_chroma, "_chroma", lambda: client)
     monkeypatch.setattr(store_chroma, "CHROMA_DIR", tmp_path / "chroma")
     monkeypatch.setattr(store_chroma, "embed_batch", lambda texts, kind: [np.array([1.0, 0.0])] * len(texts))
     index = store_chroma.notes_index("notes", False)
     monkeypatch.setattr(ingest, "STORE", index)
-    monkeypatch.setattr(pdfworker, "PAGE_SECONDS", 6)
+    monkeypatch.setattr(readers, "caption", lambda png, *a, **k: f"A picture of {len(png)} bytes")
     notes = tmp_path / "notes"
     notes.mkdir()
     (notes / "n.md").write_text("# Title\n" + "A note. " * 30)
-    for name, blob in (("a.pdf", _pdf()), ("stuck.pdf", _stuck()), ("z.pdf", _pdf(5))):
+    for name, pages in (("a.pdf", 1), ("crash.pdf", 1), ("stuck.pdf", 2), ("z.pdf", 7)):
+        (notes / name).write_bytes(_pdf(pages, picture=name == "z.pdf"))
+    _here(monkeypatch, _run_ingest, monkeypatch, notes)             # ingest reads all of them itself
+    before = index.collection().get(include=["documents", "metadatas"])
+    assert {Path(f).name for f in index.indexed_files()} == {"a.pdf", "crash.pdf", "stuck.pdf", "z.pdf", "n.md"}
+
+    bad = {"crash.pdf": _pdf(2) + b"\n%crash", "stuck.pdf": _stuck()}
+    for name, blob in bad.items():
         (notes / name).write_bytes(blob)
+        os.utime(notes / name, (1_700_000_000, 1_700_000_000))
+    _helpers_first_run(monkeypatch, "import os, pymupdf; read = pymupdf.open; "
+                                    "pymupdf.open = lambda p, *a, **k: os.kill(os.getpid(), 9) "
+                                    "if b'%crash' in open(p, 'rb').read() else read(p, *a, **k)")
+    monkeypatch.setattr(pdfworker, "PAGE_SECONDS", 6)
+    capsys.readouterr()
     with caplog.at_level("INFO", "ml_researcher.ingest"):
-        out = ingest.build_ingest_graph().invoke({"roots": [str(notes)]}, {"max_concurrency": 2})
-    assert {Path(r["path"]).name: r["status"] for r in out["results"]} == {
-        "a.pdf": "ok", "stuck.pdf": "failed", "z.pdf": "ok", "n.md": "ok"}
-    [failed] = [r.json_fields for r in caplog.records if r.json_fields["status"] == "failed"]
-    assert failed["path"] == str(notes / "stuck.pdf") and "got stuck on this file" in failed["error"]
-    assert {Path(f).name for f in index.indexed_files()} == {"a.pdf", "z.pdf", "n.md"}
+        _run_ingest(monkeypatch, notes, "--force")                  # reads all five again, smallest first
+    done = {Path(r.json_fields["path"]).name: r.json_fields for r in caplog.records}
+    assert {name: f["status"] for name, f in done.items()} == {
+        "a.pdf": "ok", "crash.pdf": "failed", "stuck.pdf": "failed", "z.pdf": "ok", "n.md": "ok"}
+    printed = capsys.readouterr().out
+    for name, error in (("crash.pdf", "the PDF reader stopped unexpectedly"),
+                        ("stuck.pdf", "the PDF reader got stuck on this file (over 6 s on one page)")):
+        assert done[name]["error"] == error and f"failed {name}: {error}" in printed
+        assert (notes / name).read_bytes() == bad[name] and (notes / name).stat().st_mtime == 1_700_000_000
+    after = index.collection().get(include=["documents", "metadatas"])
+    was, now = ({i: (text, meta) for i, text, meta in zip(d["ids"], d["documents"], d["metadatas"], strict=True)}
+                for d in (before, after))
+    assert was == now and "A picture of" in str(now)
     todo = ingest.plan(ingest.discover({"roots": [str(notes)]}) | {"roots": [str(notes)]})["todo"]
-    assert [Path(f["path"]).name for f in todo] == ["stuck.pdf"]    # not marked as indexed: tried again next time
+    assert sorted(Path(f["path"]).name for f in todo) == ["crash.pdf", "stuck.pdf"]    # not marked as indexed

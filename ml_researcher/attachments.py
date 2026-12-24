@@ -788,7 +788,7 @@ def promote_to_notes(file_meta: dict, notes_dir: Path | None = None, store=None)
         from . import vectordb as store
     try:
         chunks = store.upsert_file(dest, dest.stat().st_mtime)
-    except pdfworker.HelperDied:         # don't leave it: ingest has no helper and would get stuck or crash on it
+    except pdfworker.HelperDied:         # don't leave it: every ingest run would lose time on it and fail
         if new:
             dest.unlink(missing_ok=True)
         raise
