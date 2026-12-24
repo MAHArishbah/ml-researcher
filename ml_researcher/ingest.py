@@ -52,10 +52,14 @@ def discover(state: IngestState) -> dict:
                 files.append({"path": str(p), "mtime": p.stat().st_mtime})
     return {"files": files}
 
+def _same_time(stored: float | None, now: float) -> bool:
+    """Chroma can return a stored time with its last digit off (0.0000002 s), so == re-embeds some files every run."""
+    return stored is not None and abs(stored - now) < 1e-5
+
 def plan(state: IngestState) -> dict:
     known = STORE.indexed_files()
     force = state.get("force", False)
-    todo = [f for f in state["files"] if force or known.get(f["path"]) != f["mtime"]]
+    todo = [f for f in state["files"] if force or not _same_time(known.get(f["path"]), f["mtime"])]
     todo.sort(key=lambda f: os.path.getsize(f["path"])) #index the shorter files first
     on_disk = {f["path"] for f in state["files"]}
     prefixes = tuple(r.rstrip(os.sep) + os.sep for r in state["roots"])
