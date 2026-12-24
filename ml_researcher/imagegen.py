@@ -31,6 +31,7 @@ import time
 import warnings
 from collections.abc import Callable
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image
@@ -369,6 +370,25 @@ def _save_png(png_bytes: bytes) -> Path:
         with contextlib.suppress(OSError):
             path.chmod(0o600)
     return path
+
+
+@lru_cache(maxsize=16)
+def _as_jpeg(path: str, mtime_ns: int) -> bytes | None:
+    with Image.open(path) as im:
+        if im.format in ("JPEG", "GIF") or im.mode in ("RGBA", "LA", "P") or im.width > 1460:
+            return None                          # st.image sends these as they are, or resizes them itself
+        out = io.BytesIO()
+        im.save(out, format="JPEG", quality=90)
+    return out.getvalue()
+
+
+def for_display(path: str) -> bytes | str:
+    """What to give st.image. It turns an opaque PNG into a JPEG on every redraw (~60 ms each); this does the same
+    conversion once per picture. Falls back to the path, i.e. to what st.image does by itself."""
+    try:
+        return _as_jpeg(path, Path(path).stat().st_mtime_ns) or path
+    except Exception:
+        return path
 
 
 def _in_generated(path: str | Path) -> Path | None:

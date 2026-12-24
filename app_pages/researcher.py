@@ -816,10 +816,10 @@ for n, m in enumerate(messages):
             st.markdown(to_streamlit_md(text_of(m)))
             gen_imgs = (getattr(m, "additional_kwargs", None) or {}).get("generated_images") or []
             if gen_imgs:
-                from ml_researcher.imagegen import GENERATED_CAPTION, _in_generated
+                from ml_researcher.imagegen import GENERATED_CAPTION, _in_generated, for_display
                 valid_gen = [str(p) for raw_p in gen_imgs if (p := _in_generated(raw_p)) is not None]
                 for gp in valid_gen:
-                    st.image(gp, caption=GENERATED_CAPTION)
+                    st.image(for_display(gp), caption=GENERATED_CAPTION)
                 if len(valid_gen) < len(gen_imgs):
                     st.caption("(a generated illustration is no longer on disk)")
             sources_panel(m, key=f"src_{st.session_state.thread}_{n}")
