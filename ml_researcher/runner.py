@@ -79,11 +79,13 @@ def run_turn(graph, thread_id: str, prompt: str,
              images: list | None = None,
              on_sources: Callable[[str, dict], None] | None = None,
              files: list | None = None,
-             check_math: bool | None = None) -> str:
+             check_math: bool | None = None,
+             on_route: Callable[[str], None] | None = None) -> str:
     """Stream one turn. on_step(node, status) after each node; on_token(text_so_far) per reply chunk.
     should_stop() is polled on every stream event; True aborts the turn with TurnCancelled.
     on_notice(message) receives status messages from inside the graph (e.g. "Google is busy, retrying in 30 s").
     on_sources(node, {"links": [...], "files": [...]}) as each researcher finishes: the links and own files it found.
+    on_route(route) as soon as the router has decided, before the planner starts.
     images: paths of images attached to the question (vision.save_upload). The graph is text-only, so each is
     turned into a transcript by the vision model and appended to the question; the message keeps the paths and
     the typed text in additional_kwargs ("images", "typed") so the UI can show them.
@@ -252,6 +254,8 @@ def run_turn(graph, thread_id: str, prompt: str,
                 step = {"node": data["name"], "status": step_status,
                         "duration_ms": _ms(now - started.pop(data["id"], now))}
                 steps.append(step)
+                if on_route and data["name"] == "router" and result.get("route"):
+                    on_route(result["route"])
                 log.info("step %s %s", data["name"], step_status, extra={"json_fields": {
                     **ids, "event": "step", **step,
                     "error": str(data["error"])[:300] if data.get("error") else None}})

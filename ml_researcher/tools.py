@@ -325,6 +325,14 @@ def find_canonical_paper(query: str, max_results: int = 8) -> dict:
     return {"status": "ok", "source": source, "papers": papers}
 
 
+def warm_search() -> None:
+    """Load the search indexes in the background while the planner is still thinking (see runner's on_route)."""
+    for store in (vectordb, codeindex):
+        if load := getattr(store, "warm", None):          # RAG Engine has nothing to load
+            with contextlib.suppress(Exception):          # the search itself reports what is wrong
+                load()
+
+
 def search_local_notes(query: str, top_k: int = 5, file_type: str = "") -> dict:
     """Search the user's own PDFs, Word documents, Markdown notes, power point presentations (semantic + keyword).
 

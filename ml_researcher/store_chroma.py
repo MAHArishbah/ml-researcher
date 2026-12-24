@@ -119,6 +119,11 @@ class ChromaIndex:
             self._kw = None
         return len(pieces)
 
+    def warm(self) -> None:
+        """Load the vector and keyword indexes now, so the first search doesn't wait for them."""
+        if self.collection().count() and HYBRID:
+            self.keyword_index()
+
     def _marker(self) -> Path:
         return CHROMA_DIR / f"{self.name}.ingested.json"
 
@@ -315,6 +320,10 @@ def upsert_file(p: Path, mtime: float) -> int:
 
 def mark_ingested() -> None:
     NOTES.mark_ingested()
+
+
+def warm() -> None:
+    NOTES.warm()
 
 
 def _keyword_index():

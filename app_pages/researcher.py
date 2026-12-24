@@ -1,5 +1,6 @@
 """Researcher page (registered in ui.py): the chat with the research agent."""
 import contextlib
+import importlib
 import inspect
 import json
 import logging
@@ -13,7 +14,20 @@ from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 from app_pages.shared import backend, list_threads
-from ml_researcher import attachments, audit, conversations, export, memory, readers, sources, stt, study, vectordb
+from ml_researcher import (
+    attachments,
+    audit,
+    conversations,
+    export,
+    llm,
+    memory,
+    readers,
+    sources,
+    stt,
+    study,
+    tools,
+    vectordb,
+)
 from ml_researcher import config as app_config
 from ml_researcher.attachments import ALLOWED_TYPES_LABEL, MAX_DOC_BYTES, save_any_upload
 from ml_researcher.guards import find_urls
@@ -164,6 +178,8 @@ def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, fil
         }
         if "check_math" in inspect.signature(run_turn).parameters:
             kw["check_math"] = check_math
+        if "on_route" in inspect.signature(run_turn).parameters:
+            kw["on_route"] = load_search
         reply = run_turn(turn_graph, thread_id, prompt, **kw)
         events.put(("done", reply))
     except Exception as e:
@@ -171,6 +187,28 @@ def run_in_background(turn_graph, thread_id: str, prompt: str, images: list, fil
             events.put(("error", e))
     finally:
         release(thread_id, token)
+
+
+def load_search(route: str):
+    """Load the search indexes while the planner's model call runs; only research turns need them (~400 MB)."""
+    if route == "research":
+        threading.Thread(target=tools.warm_search, daemon=True).start()
+
+
+@st.cache_resource(show_spinner=False)
+def load_libraries() -> bool:
+    """Once per app process, after the first page is drawn: import what the first question needs in the background,
+    so the page appears without waiting for it and the first answer doesn't either."""
+    def load():
+        for name in ("google.genai", "langchain.chat_models", "langchain_google_genai", "chromadb",
+                     "ml_researcher.agents"):
+            with contextlib.suppress(Exception):
+                importlib.import_module(name)
+        for model in (llm.FAST_LLM, llm.MAIN_LLM, llm.RESEARCH_LLM):
+            with contextlib.suppress(Exception):       # e.g. no credentials: the first question reports it
+                _ = model.bound                        # build the client; no request is sent
+    threading.Thread(target=load, daemon=True).start()
+    return True
 
 
 def copy_button(text: str, key: str, reply_no: int | None = None, generated_images: list | None = None):
@@ -1109,6 +1147,8 @@ st.html(FOUND_SOURCES_CSS)
 st.html(PLUS_PICKER_HTML, unsafe_allow_javascript=True)
 if st.session_state.pop("focus_chat", False):
     st.html(FOCUS_CHAT_JS, unsafe_allow_javascript=True)
+
+load_libraries()
 
 if sent and getattr(sent, "audio", None) is not None:
     # Save any files attached alongside the voice clip into pending_images / pending_files

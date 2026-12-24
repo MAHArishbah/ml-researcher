@@ -367,6 +367,10 @@ def upsert_file(p: Path, mtime: float) -> int:
     return CODE.upsert_file(p, mtime)
 
 
+def warm() -> None:
+    CODE.warm()
+
+
 def mark_ingested() -> None:
     CODE.mark_ingested()
 

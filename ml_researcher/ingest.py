@@ -146,6 +146,10 @@ def main():
     finally:                                     # also on Ctrl-C: the files done so far are in the index
         STORE.mark_ingested()                    # once per run, so running apps refresh their keyword index
 
+    with contextlib.suppress(Exception):         # build the new keyword index here, not in the app's next search
+        if warm := getattr(STORE, "warm", None):
+            warm()
+
     s = Counter(r["status"] for r in results)
     print(f"done: ok {s['ok']}, no text {s['empty']}, failed {s['failed']} | "
           f"items in {'code' if STORE is codeindex else 'notes'} index: {STORE.count()}")
