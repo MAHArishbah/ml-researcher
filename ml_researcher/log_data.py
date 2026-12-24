@@ -18,7 +18,7 @@ import pandas as pd
 from .logging_config import LOG_FILE
 
 RESEARCHERS = {"arxiv_researcher", "notes_researcher", "code_researcher", "github_researcher",
-               "youtube_researcher", "web_researcher"}
+               "youtube_researcher", "web_researcher", "activity_researcher"}
 PHASE_OF = {"vision": "route", "read_file": "route", "router": "route", "planner": "plan",
             **dict.fromkeys(RESEARCHERS, "research"),
             "reviewer": "review", "followup": "review", "python_check": "review",

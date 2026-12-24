@@ -34,7 +34,8 @@ d = data(log_data.signature())
 with st.sidebar:
     st.subheader("Filters")
     window = st.selectbox("Time range", list(RANGES), index=1, key="dash_range")
-    routes = st.multiselect("Route", ["research", "answer"], default=["research", "answer"], key="dash_routes")
+    routes = st.multiselect("Route", ["research", "answer", "activity"],
+                            default=["research", "answer", "activity"], key="dash_routes")
     all_models = sorted(d["requests"]["model"].unique()) if not d["requests"].empty else []
     models = st.multiselect("Main model", all_models, default=all_models, key="dash_models")
     st.caption(f"Times in {DASHBOARD_TZ} (set DASHBOARD_TZ in .env). Refreshes every 30 s.")

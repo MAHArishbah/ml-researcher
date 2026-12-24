@@ -98,6 +98,12 @@ RAG_CORPUS_NAME = os.getenv("RAG_CORPUS_NAME", "ml-notes")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "")
 
+# Questions about your own runs and commits (activity.py): off until these are set. Not WANDB_API_KEY / GITHUB_TOKEN,
+# so that nothing else on this computer picks them up.
+WANDB_READ_KEY = os.getenv("WANDB_READ_KEY", "").strip()
+WANDB_ENTITY = os.getenv("WANDB_ENTITY", "").strip()                # user or team name; empty = the key's own
+GITHUB_READ_TOKEN = os.getenv("GITHUB_READ_TOKEN", "").strip()
+
 DATA_DIR = Path(os.path.expanduser("~/.ml_researcher"))
 
 # named when the assistant is asked who made Residual

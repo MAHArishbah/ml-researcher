@@ -52,6 +52,7 @@ STEP_LABELS = {
     "youtube_researcher": "Searched YouTube",
     "code_researcher": "Searched your code",
     "web_researcher": "Web search (only for /web questions)",
+    "activity_researcher": "Read your runs and commits",
     "reviewer": "Reviewed findings for gaps",
     "followup": "Follow-up search or Python check",
     "synthesizer": "Wrote study brief",

@@ -1,0 +1,460 @@
+"""The user's own W&B runs, GitHub activity and local git history, read-only, for questions about them (graph.router).
+
+W&B and GitHub are reached through their official hosted MCP servers. Those servers also offer tools that write, so:
+  - only the tools in READ_TOOLS can be called at all, and GitHub's server is asked for its read-only mode;
+  - W&B's query tool takes any GraphQL, mutations included: the queries are fixed here, the model fills in only
+    checked names and numbers;
+  - only repositories of the GitHub user who owns the token are read.
+What comes back is untrusted text (issue titles, run names ...): secrets are redacted and the links are built here.
+
+Off until set up: WANDB_READ_KEY / GITHUB_READ_TOKEN in .env, plus `pip install -r requirements-mcp.txt`. Local git
+needs neither.
+"""
+import asyncio
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
+from pathlib import Path
+
+from . import codeindex
+from .config import CODE_DIRS, GITHUB_READ_TOKEN, WANDB_ENTITY, WANDB_READ_KEY
+
+log = logging.getLogger("ml_researcher.activity")
+URLS = {"wandb": "https://mcp.withwandb.com/mcp", "github": "https://api.githubcopilot.com/mcp/readonly"}
+READ_TOOLS = {"wandb": {"query_wandb_tool"},
+              "github": {"get_me", "search_repositories", "list_commits", "get_commit", "list_issues",
+                         "list_pull_requests", "pull_request_read"}}
+CALL_TIMEOUT = 30.0                       # s for one call, connecting included
+MAX_ITEMS = 20
+MAX_KEYS = 40                             # config values / metrics kept per run
+HISTORY_POINTS = 40
+TEXT_CHARS = 2000                         # of one issue, pull request or commit message
+
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}")
+_METRIC = re.compile(r"[\w][\w ./:@\-]{0,99}")
+_SHA = re.compile(r"[0-9a-fA-F]{7,40}")
+
+
+# ---------- which questions this is for ----------
+_OWN = r"\b(?:my|our)\s+(?:[\w&/.\-]+\s+){0,3}?"
+_WANDB_WORD = r"(?:\bwandb\b|\bw&b|\bweights\s*(?:&|and)\s*biases\b)"
+_RUNS = re.compile(rf"{_OWN}(?<!to )(?:runs?|sweeps?)\b|\bmy\s+{_WANDB_WORD}"
+                   rf"|^(?=.*{_WANDB_WORD}).*\b(?:last|latest|newest|recent|best|which|compare|list|show)\s+"
+                   r"(?:[\w&/.\-]+\s+){0,3}?(?<!to )runs?\b", re.IGNORECASE | re.DOTALL)
+_CHANGES = re.compile(rf"{_OWN}(?:commits?|pull\s+requests?|prs?|github\s+issues?|git\s+(?:log|history))\b"
+                      r"|\b(?:commits?|issues?|pull\s+requests?|prs?)\s+(?:in|on|to|of|from)\s+(?:my|our)\b"
+                      r"|\bmy\s+github\b|\bdid\s+i\s+(?:commit|push|merge)\b", re.IGNORECASE)
+_HOW_TO = re.compile(r"^\s*(?:how\s+(?:do|can|could|should|would|to)\b|can\s+you\s+explain|explain\b)", re.IGNORECASE)
+_OWN_FILES = re.compile(r"\bmy\s+(?:own\s+)?(?:notes?|code|notebooks?)\b", re.IGNORECASE)
+_COMMAND = re.compile(r"(?<!\S)/activity(?!\S)", re.IGNORECASE)
+
+
+def _mcp(token: str) -> bool:
+    return bool(token) and find_spec("mcp") is not None
+
+
+def wandb_on() -> bool:
+    return _mcp(WANDB_READ_KEY)
+
+
+def github_on() -> bool:
+    return _mcp(GITHUB_READ_TOKEN)
+
+
+def git_on() -> bool:
+    return shutil.which("git") is not None
+
+
+def wanted(typed: str) -> bool:
+    """The message asks about the user's own runs, commits, issues or pull requests and that source is set up, or
+    says /activity. How-to questions and ones about notes or code stay with research."""
+    if _COMMAND.search(typed):
+        return bool(tools())
+    if _HOW_TO.search(typed) or _OWN_FILES.search(typed):
+        return False
+    return bool((wandb_on() and _RUNS.search(typed)) or ((github_on() or git_on()) and _CHANGES.search(typed)))
+
+
+# ---------- MCP ----------
+async def _ask(server: str, tool: str, args: dict, statuses: list):
+    """statuses collects the HTTP status codes: the MCP library's own errors don't say "wrong token"."""
+    import httpx2
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+    token = WANDB_READ_KEY if server == "wandb" else GITHUB_READ_TOKEN
+    headers = {"Authorization": f"Bearer {token}"}
+    if server == "github":
+        # lockdown: leaves out text by people without write access to a public repository (GitHub: "best effort")
+        headers |= {"X-MCP-Readonly": "true", "X-MCP-Lockdown": "true",
+                    "X-MCP-Toolsets": "context,repos,issues,pull_requests"}
+    async def note(response) -> None:
+        statuses.append(response.status_code)
+    async with (asyncio.timeout(CALL_TIMEOUT),
+                httpx2.AsyncClient(headers=headers, timeout=CALL_TIMEOUT,
+                                   event_hooks={"response": [note]}) as http,
+                Client(streamable_http_client(URLS[server], http_client=http)) as client):
+        return await client.call_tool(tool, args)
+
+
+def call(server: str, tool: str, args: dict):
+    """The JSON (or text) one read-only MCP tool returned. Raises RuntimeError with a message fit for the user."""
+    if tool not in READ_TOOLS[server]:
+        raise RuntimeError(f"{tool} is not on the list of read-only tools")
+    name, setting = ("W&B", "WANDB_READ_KEY") if server == "wandb" else ("GitHub", "GITHUB_READ_TOKEN")
+    statuses = []
+    try:
+        result = asyncio.run(_ask(server, tool, args, statuses))
+    except TimeoutError:
+        raise RuntimeError(f"{name} did not answer within {CALL_TIMEOUT:.0f} s") from None
+    except Exception as e:
+        code = next((c for c in reversed(statuses) if c >= 400), None)
+        log.warning("%s MCP call failed: %s %s", server, type(e).__name__, code or "", extra={"json_fields": {
+            "event": "activity_error", "server": server, "tool": tool, "error_type": type(e).__name__, "code": code}})
+        why = f"refused the token: check {setting} in .env" if code in (401, 403) else "could not be reached"
+        raise RuntimeError(f"{name} {why}") from None
+    text = "\n".join(t for block in result.content if (t := getattr(block, "text", None)))
+    if result.is_error:
+        raise RuntimeError(f"{name}: {_clean(text, 300)}")
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def _clean(text, limit: int = TEXT_CHARS) -> str:
+    text = codeindex.redact(str(text or ""))[0].strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + " […]"
+
+
+def _tool(fn):
+    """Errors become a result the model can report, as in tools.py."""
+    from functools import wraps
+
+    @wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return {"status": "ok", **fn(*args, **kwargs)}
+        except Exception as e:
+            return {"status": "error", "message": _clean(e, 300)}
+    return run
+
+
+def _count(n) -> int:
+    return min(max(int(n), 1), MAX_ITEMS)
+
+
+def _checked(pattern: re.Pattern, value: str, what: str) -> str:
+    value = str(value or "").strip()
+    if not pattern.fullmatch(value):
+        raise ValueError(f"invalid {what}: {value[:80]!r}")
+    return value
+
+
+# ---------- W&B ----------
+_VIEWER = "query Viewer { viewer { entity } }"
+_PROJECTS = """query Projects($entity: String!, $limit: Int) {
+  models(entityName: $entity, first: $limit) {
+    edges { node { id name createdAt } } pageInfo { endCursor hasNextPage } } }"""
+_RUN_LIST = """query Runs($entity: String!, $project: String!, $limit: Int, $order: String, $filters: JSONString) {
+  project(name: $project, entityName: $entity) {
+    runs(first: $limit, order: $order, filters: $filters) {
+      edges { node { id name displayName state createdAt heartbeatAt tags notes commit config summaryMetrics } }
+      pageInfo { endCursor hasNextPage } } } }"""
+_HISTORY = """query History($entity: String!, $project: String!, $run: String!, $specs: [JSONString!]!) {
+  project(name: $project, entityName: $entity) { run(name: $run) { displayName sampledHistory(specs: $specs) } } }"""
+_entity: dict = {}
+
+
+def _gql(query: str, variables: dict) -> dict:
+    data = call("wandb", "query_wandb_tool", {"query": query, "variables": variables,
+                                              "max_items": variables.get("limit", MAX_ITEMS)})
+    if not isinstance(data, dict):
+        raise RuntimeError(f"W&B: {_clean(data, 300)}")
+    if errors := data.get("errors"):
+        raise RuntimeError(f"W&B: {_clean(json.dumps(errors), 300)}")
+    return data.get("data") or data
+
+
+def _wandb_entity() -> str:
+    if WANDB_ENTITY:
+        return _checked(_NAME, WANDB_ENTITY, "WANDB_ENTITY")
+    if WANDB_READ_KEY not in _entity:
+        _entity[WANDB_READ_KEY] = _checked(_NAME, (_gql(_VIEWER, {}).get("viewer") or {}).get("entity"), "W&B entity")
+    return _entity[WANDB_READ_KEY]
+
+
+def _flat(raw, drop: tuple = ()) -> dict:
+    """A run's config or summary (a JSON string) as short {name: value}, without W&B's own bookkeeping."""
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return {}
+    out = {}
+    for k, v in (data or {}).items():
+        if k in drop or (k.startswith("_") and k not in ("_step", "_runtime")):
+            continue
+        v = v["value"] if isinstance(v, dict) and "value" in v else v
+        out[k] = v if isinstance(v, (int, float, bool)) or v is None else str(v)[:100]
+        if len(out) >= MAX_KEYS:
+            break
+    return out
+
+
+@_tool
+def wandb_runs(project: str = "", name: str = "", state: str = "", sort_by: str = "", lowest_first: bool = True,
+               max_results: int = 10) -> dict:
+    """List the user's own Weights & Biases runs with their settings and final metrics, newest first.
+
+    Args:
+        project: W&B project name. Leave empty to get the list of projects first.
+        name: only runs whose display name contains this text.
+        state: only runs in this state: running, finished, failed or crashed.
+        sort_by: a final metric to rank by, e.g. val_loss, instead of newest first.
+        lowest_first: with sort_by: True = lowest value first (losses), False = highest first (accuracies).
+        max_results: runs to return (1-20).
+    """
+    entity, n = _wandb_entity(), _count(max_results)
+    if not project:
+        nodes = [e["node"] for e in _gql(_PROJECTS, {"entity": entity, "limit": MAX_ITEMS})["models"]["edges"]]
+        return {"projects": [{"project": p["name"], "created": p.get("createdAt"),
+                              "url": f"https://wandb.ai/{entity}/{p['name']}"} for p in nodes
+                             if _NAME.fullmatch(p["name"])], "note": "Call again with one of these projects."}
+    project = _checked(_NAME, project, "project")
+    filters = {}
+    if name:
+        filters["display_name"] = {"$regex": re.escape(name[:100])}
+    if state:
+        filters["state"] = _checked(_NAME, state.lower(), "state")
+    order = (("+" if lowest_first else "-") + "summary_metrics." + _checked(_METRIC, sort_by, "metric") if sort_by
+             else "-created_at")
+    found = _gql(_RUN_LIST, {"entity": entity, "project": project, "limit": n, "order": order,
+                             "filters": json.dumps(filters)}).get("project")
+    if not found:
+        raise RuntimeError(f"W&B has no project {entity}/{project}")
+    hits = []
+    for r in (e["node"] for e in found["runs"]["edges"][:n]):
+        details = {"settings": _flat(r.get("config"), ("_wandb",)), "final_metrics": _flat(r.get("summaryMetrics"))}
+        if r.get("notes"):
+            details["notes"] = r["notes"]
+        hits.append({"run_id": r["name"], "run": _clean(r.get("displayName"), 200), "state": r.get("state"),
+                     "started": r.get("createdAt"), "last_seen": r.get("heartbeatAt"), "commit": r.get("commit"),
+                     "tags": r.get("tags") or [], "url": f"https://wandb.ai/{entity}/{project}/runs/{r['name']}",
+                     "text": _clean(json.dumps(details, ensure_ascii=False), 6000)})
+    return {"hits": hits}
+
+
+@_tool
+def wandb_history(project: str, run_ids: list[str], metrics: list[str]) -> dict:
+    """Read how metrics changed during one or a few of the user's W&B runs (about 40 points each).
+
+    Args:
+        project: W&B project name.
+        run_ids: 1 to 3 run ids from wandb_runs (run_id, not the display name).
+        metrics: 1 to 5 metric names exactly as in final_metrics, e.g. ["train/loss", "val/loss"].
+    """
+    entity, project = _wandb_entity(), _checked(_NAME, project, "project")
+    keys = [_checked(_METRIC, m, "metric") for m in metrics[:5]]
+    if not keys or not run_ids:
+        raise ValueError("give at least one run id and one metric")
+    hits = []
+    for run in (_checked(_NAME, r, "run id") for r in run_ids[:3]):
+        found = (_gql(_HISTORY, {"entity": entity, "project": project, "run": run, "specs": [
+            json.dumps({"keys": ["_step", *keys], "samples": HISTORY_POINTS})]}).get("project") or {}).get("run")
+        if not found:
+            raise RuntimeError(f"W&B has no run {run} in {project}")
+        rows = (found.get("sampledHistory") or [[]])[0]
+        lines = ["step, " + ", ".join(keys)]
+        for row in rows:
+            lines.append(", ".join(f"{v:.5g}" if isinstance(v := row.get(k), float) else str(v)[:30]
+                                   for k in ("_step", *keys)))
+        hits.append({"run_id": run, "run": _clean(found.get("displayName"), 200), "points": len(rows),
+                     "url": f"https://wandb.ai/{entity}/{project}/runs/{run}", "text": "\n".join(lines)})
+    return {"hits": hits}
+
+
+# ---------- GitHub ----------
+_login: dict = {}
+
+
+def _github_login() -> str:
+    if GITHUB_READ_TOKEN not in _login:
+        me = call("github", "get_me", {})
+        _login[GITHUB_READ_TOKEN] = _checked(_NAME, me.get("login") if isinstance(me, dict) else "", "GitHub login")
+    return _login[GITHUB_READ_TOKEN]
+
+
+def _my_repo(repo: str) -> tuple[str, str]:
+    """(owner, name) of one of the user's own repositories; anyone else's is refused."""
+    owner, _, name = repo.strip().strip("/").rpartition("/")
+    login = _github_login()
+    if owner and owner.lower() != login.lower():
+        raise ValueError(f"only {login}'s own repositories can be read here")
+    return login, _checked(_NAME, name, "repository")
+
+
+def _rows(data, key: str) -> list:
+    """The list in a result that is a plain list or {key: [...]}."""
+    rows = data.get(key) if isinstance(data, dict) else data
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def _person(x) -> str:
+    return _clean((x.get("login") or x.get("name")) if isinstance(x, dict) else x, 80)
+
+
+@_tool
+def github_activity(kind: str = "repos", repo: str = "", path: str = "", since: str = "",
+                    max_results: int = 10) -> dict:
+    """List what is in the user's own GitHub repositories, newest first.
+
+    Args:
+        kind: repos, commits, issues or pull_requests.
+        repo: repository name; needed for everything except repos.
+        path: commits only: only those that changed this file or folder.
+        since: commits only: only those after this date, e.g. 2026-12-01.
+        max_results: items to return (1-20).
+    """
+    n = _count(max_results)
+    if kind == "repos" or not repo:
+        found = _rows(call("github", "search_repositories", {
+            "query": f"user:{_github_login()} fork:true", "sort": "updated", "order": "desc", "perPage": n}), "items")
+        return {"hits": [{"repo": r["name"], "updated": r.get("updated_at"), "private": r.get("private"),
+                          "url": f"https://github.com/{_github_login()}/{r['name']}",
+                          "text": _clean(r.get("description"), 300)}
+                         for r in found if _NAME.fullmatch(str(r.get("name")))][:n]}
+    owner, name = _my_repo(repo)
+    where, base = {"owner": owner, "repo": name}, f"https://github.com/{owner}/{name}"
+    if kind == "commits":
+        args = {**where, "perPage": n}
+        if path:
+            args["path"] = path[:300]
+        if since:
+            day = _checked(re.compile(r"\d{4}-\d\d-\d\d"), since[:10], "date")
+            args["since"] = f"{day}T00:00:00Z"
+        hits = []
+        for c in _rows(call("github", "list_commits", args), "commits")[:n]:
+            info = c.get("commit") if isinstance(c.get("commit"), dict) else c
+            author = info.get("author") if isinstance(info.get("author"), dict) else {}
+            if _SHA.fullmatch(str(c.get("sha"))):
+                hits.append({"sha": c["sha"][:12], "date": author.get("date"), "author": _person(author),
+                             "url": f"{base}/commit/{c['sha']}", "text": _clean(info.get("message"))})
+        return {"hits": hits}
+    if kind == "issues":
+        rows, link = _rows(call("github", "list_issues", {**where, "perPage": n}), "issues"), "issues"
+    elif kind == "pull_requests":
+        rows, link = _rows(call("github", "list_pull_requests", {**where, "perPage": n, "state": "all"}),
+                           "pull_requests"), "pull"
+    else:
+        raise ValueError("kind must be repos, commits, issues or pull_requests")
+    return {"hits": [{"number": r["number"], "title": _clean(r.get("title"), 200), "state": r.get("state"),
+                      "merged": r.get("merged_at") or r.get("merged"), "created": r.get("created_at"),
+                      "author": _person(r.get("user")), "url": f"{base}/{link}/{r['number']}",
+                      "text": _clean(r.get("body"))} for r in rows[:n] if isinstance(r.get("number"), int)]}
+
+
+@_tool
+def github_change(repo: str, commit: str = "", pull_request: int = 0) -> dict:
+    """Read one change in the user's own GitHub repository: its message and the files it touched.
+
+    Args:
+        repo: repository name.
+        commit: a commit sha from github_activity, or
+        pull_request: a pull request number.
+    """
+    owner, name = _my_repo(repo)
+    where, base = {"owner": owner, "repo": name}, f"https://github.com/{owner}/{name}"
+    if commit:
+        sha = _checked(_SHA, commit, "commit")
+        data = call("github", "get_commit", {**where, "sha": sha})
+        info = (data.get("commit") or data) if isinstance(data, dict) else {}
+        files, url, about = _rows(data, "files"), f"{base}/commit/{sha}", info.get("message")
+    elif pull_request:
+        number = int(pull_request)
+        data = call("github", "pull_request_read", {**where, "pullNumber": number, "method": "get"})
+        files = _rows(call("github", "pull_request_read", {**where, "pullNumber": number, "method": "get_files",
+                                                            "perPage": 50}), "files")
+        about = f"{data.get('title')}\n{data.get('body') or ''}" if isinstance(data, dict) else data
+        url = f"{base}/pull/{number}"
+    else:
+        raise ValueError("give a commit or a pull_request")
+    listed = [f"{f.get('filename')} +{f.get('additions', 0)} -{f.get('deletions', 0)}" for f in files[:50]]
+    return {"hits": [{"repo": name, "url": url, "text": _clean(f"{about}\n\nFiles:\n" + "\n".join(listed), 6000)}]}
+
+
+# ---------- local git ----------
+_repos, _repos_lock = {"at": 0.0, "dirs": {}}, threading.Lock()
+
+
+def _git(folder: Path, *args: str) -> str:
+    """One read-only git command. Settings of the repository that could start a program are switched off."""
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    r = subprocess.run(["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false",
+                        "-C", str(folder), *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=20, env=env, stdin=subprocess.DEVNULL)
+    if r.returncode:
+        raise RuntimeError(f"git: {_clean(r.stderr, 200)}")
+    return r.stdout
+
+
+def _local_repos() -> dict:
+    """{name: folder} of the git projects in CODE_DIRS and up to two folders below; the list is kept 10 minutes."""
+    with _repos_lock:
+        if not _repos["dirs"] or time.monotonic() - _repos["at"] > codeindex.FILE_LIST_SECS:
+            level, found = [Path(d) for d in CODE_DIRS], {}
+            for depth in range(3):
+                deeper = []
+                for d in level:
+                    if (d / ".git").exists():
+                        found.setdefault(d.name if d.name not in found else str(d), d)
+                    elif depth < 2:
+                        deeper += [Path(f) for f in codeindex._list_dir(str(d))[0]]
+                level = deeper
+            _repos.update(at=time.monotonic(), dirs=found)
+        return _repos["dirs"]
+
+
+def _commits(folder: Path, n: int, *extra: str) -> list:
+    out = _git(folder, "log", f"-n{n}", "--no-ext-diff", "--no-textconv", "--shortstat", "--date=iso-strict",
+               "--pretty=format:%x1e%h%x1f%ad%x1f%an%x1f%B%x1f", *extra)
+    rows = [c.split("\x1f") for c in out.split("\x1e") if c.count("\x1f") >= 4]
+    return [{"sha": r[0], "date": r[1], "author": _clean(r[2], 80), "text": _clean(f"{r[3].strip()}\n{r[4].strip()}")}
+            for r in rows]
+
+
+@_tool
+def local_commits(project: str = "", text: str = "", max_results: int = 10) -> dict:
+    """Read the git history of the user's projects on this computer, including commits that were never pushed.
+
+    Args:
+        project: project folder name. Leave empty to get every project with its latest commit.
+        text: only commits whose message contains this text.
+        max_results: commits to return (1-20).
+    """
+    repos = _local_repos()
+    if not project:
+        def latest(item):
+            try:
+                return [{"project": item[0], **c} for c in _commits(item[1], 1)]
+            except (RuntimeError, OSError, subprocess.SubprocessError):          # e.g. no commit yet
+                return []
+        with ThreadPoolExecutor(8) as ex:
+            hits = [h for hs in ex.map(latest, list(repos.items())[:60]) for h in hs]
+        return {"hits": sorted(hits, key=lambda h: h["date"], reverse=True)[:30]}
+    folder = next((d for n, d in repos.items() if n.lower() == project.strip().lower()), None)
+    if folder is None:
+        raise ValueError(f"no git project named {project[:80]!r}; known: {', '.join(list(repos)[:40])}")
+    extra = ["-i", "--fixed-strings", f"--grep={text[:200]}"] if text else []
+    return {"hits": [{"project": folder.name, **c} for c in _commits(folder, _count(max_results), *extra)]}
+
+
+def tools() -> list:
+    """The tools of the sources that are set up."""
+    return [*([wandb_runs, wandb_history] if wandb_on() else []),
+            *([github_activity, github_change] if github_on() else []), *([local_commits] if git_on() else [])]

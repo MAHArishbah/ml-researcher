@@ -36,7 +36,7 @@ from langgraph.types import Send
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
-from . import attachments, cache, memory, urlreader, websearch
+from . import activity, attachments, cache, memory, urlreader, websearch
 from .budget import fit_parts, fit_sections
 from .config import MAIN_MODEL, MATH_CHECK, MATH_CHECK_MAX, RESIDUAL_DEVELOPER, SUMMARY_TRIGGER_TOKENS
 from .guards import action_key, call_key, digest, filter_urls, find_urls, is_empty, outcome, source_urls, suspicious
@@ -65,7 +65,8 @@ LONG_LLM = LazyChatModel(lambda: MAIN_MODEL, effort="low")
 
 MAX_TOOL_CALLS = 4               # per researcher run: hard cap on executed tool calls
 MAX_SEARCH_CALLS = 3             # searches/refinements (the old cap); only a deep read may be the 4th call
-READER_TOOLS = frozenset({"arxiv_read_paper", "arxiv_citations", "github_read_file", "youtube_transcript"})
+READER_TOOLS = frozenset({"arxiv_read_paper", "arxiv_citations", "github_read_file", "youtube_transcript",
+                          "wandb_history", "github_change"})
 MAX_REPEATS = 2                  # repeated calls/results before the researcher must stop searching
 RESEARCHER_RECURSION = 12        # LangGraph backstop; the guards end the loop well before this
 MAX_REVIEW_ROUNDS = 2            # follow-up rounds per research turn
@@ -97,7 +98,7 @@ def _turn_list(old, new):
 # ---------- state ----------
 class ResearchState(TypedDict, total=False):
     messages: Annotated[list, add_messages]   # whole conversation (reducer appends)
-    route: str                                # last decision: "research" or "answer"
+    route: str                                # last decision: "research", "answer" or "activity"
     topic: str
     search_plan: dict
     arxiv_findings: str
@@ -121,6 +122,8 @@ class ResearchState(TypedDict, total=False):
     read_url: str                             # this turn's /read URL ("" if none)
     page_url: str                             # where that URL finally landed (after safe redirects)
     page_findings: str                        # the article's text (untrusted data), or why it couldn't be read
+    activity_findings: str                    # activity turns: what W&B, GitHub or git returned (untrusted data)
+    activity_urls: list                       # ... and the links it contained
     memory_context: str                       # /memory turns: profile + recalled memories, as a prompt block
     memory_used: list                         # the memories recalled this turn: id, text, score (for the UI)
     check_math: bool | None                   # UI "Check math" checkbox: True=run, False=skip, None=use MATH_CHECK
@@ -240,6 +243,10 @@ def router(state: ResearchState) -> dict:
     read = urlreader.parse_read(typed)                          # "/read <url> question": explicit opt-in only
     own = bool(_POINTS_AT_OWN.search(typed))                    # "it's in my notes" -> must search them
     recalled = _recall(typed) if _MEMORY_CMD.search(typed) else ("", [])     # /memory: opt-in, once per turn
+    mine = not (web or read) and activity.wanted(typed)          # own runs / commits: answered from those alone
+    if mine and not _FILE_WORDS.search(typed):                   # certain, so no routing call
+        return {"route": "activity", "topic": state.get("topic") or typed[:200], "web": False, "read_url": "",
+                "memory_context": recalled[0], "memory_used": recalled[1]}
     try:
         d = structured(FAST_LLM, Route).invoke([
             SystemMessage(prompt("ROUTER", topic=state.get("topic") or "none yet")),
@@ -254,6 +261,9 @@ def router(state: ResearchState) -> dict:
             "event": "router_fallback", "route": action, "error": f"{type(e).__name__}: {str(e)[:200]}"}})
         _notice(f"Routing call failed; continuing with {action}")
     route = "research" if (web or read or own) else action
+    if route != "export" and (mine or (route == "answer" and state.get("route") == "activity" and activity.tools()
+                                       and not has_attachments)):
+        route = "activity"                                       # or a follow-up on one: it may need another look
     if route == "export":                                       # not a new topic: keep the current one
         topic = state.get("topic") or ""
     return {"route": route, "topic": topic or typed[:200], "web": web,
@@ -275,6 +285,22 @@ def _recall(message: str) -> tuple[str, list]:
         return "", []
     _flag("memory", block)
     return block, used
+
+
+_FILE_WORDS = re.compile(r"\b(?:pdf|export|download)\b", re.IGNORECASE)          # may be asking for a file instead
+
+
+def activity_researcher(state: ResearchState) -> dict:
+    """The user's own W&B runs, GitHub activity and git history (activity.py), for `answer` to answer from."""
+    agent = make_researcher(activity.tools(), "the user's own experiment runs and code changes",
+                            prompt("RESEARCHER_REPORT_ACTIVITY", today=time.strftime("%Y-%m-%d")))
+    earlier = "\n\n".join(_spoken(m)[:1500] for m in state["messages"][-3:-1])
+    request = _typed_of(state["messages"][-1])
+    topic = f"{request}\n\nEarlier in this conversation:\n{earlier}" if earlier else request
+    text, _, urls, calls, _ = run_researcher(agent, topic, "choose the tool and its arguments from the request")
+    _flag("activity findings", text)
+    return {"activity_findings": text[:FINDINGS_LIMIT], "activity_urls": urls, "allowed_urls": urls,
+            "tool_calls": calls}
 
 
 def web_researcher(state: ResearchState) -> dict:
@@ -1052,6 +1078,10 @@ def answer(state: ResearchState) -> dict:
             ]
             if fresh := attachments.search_attached_files(earlier_files, _typed_of(tail[-1])):
                 tail[-1] = HumanMessage(f"{text_of(tail[-1])}\n\n{fresh}")
+    mine = state.get("route") == "activity"
+    if mine:
+        tail[-1] = HumanMessage(f"{text_of(tail[-1])}\n\n"
+                                f"{prompt('ANSWER_ACTIVITY', findings=state.get('activity_findings') or '(none)')}")
     if images := _image_blocks(state):              # this turn's question is always the last message of the tail
         tail = [*tail[:-1], _with_images(tail[-1], images)]
     reply = _busy_retry("answer", lambda: cache.invoke(MAIN_LLM, system, prefix, tail,
@@ -1059,6 +1089,8 @@ def answer(state: ResearchState) -> dict:
     # follow-up answers may only reuse links typed by the user or already verified in assistant replies
     seen = [u for m in state["messages"]
             for u in find_urls(_typed_of(m) if isinstance(m, HumanMessage) else text_of(m))]
+    if mine:                                        # and links to the runs and commits just read
+        seen += state.get("activity_urls") or []
     return {"messages": [AIMessage(content=_only_known_links(text_of(reply), seen, "answer"))], **update}
 
 
@@ -1193,6 +1225,7 @@ def build_graph(checkpointer=None):
     g.add_node("web_researcher", web_researcher)        # no-op unless the message starts with /web
     g.add_node("reviewer", reviewer)
     g.add_node("followup", followup)
+    g.add_node("activity_researcher", activity_researcher)
     g.add_node("synthesizer", synthesizer)
     g.add_node("answer", answer)
     g.add_node("math_check", math_check)
@@ -1200,7 +1233,9 @@ def build_graph(checkpointer=None):
 
     g.add_edge(START, "router")
     g.add_conditional_edges("router", lambda s: s["route"],
-                            {"research": "planner", "answer": "answer", "export": "export_help"})
+                            {"research": "planner", "answer": "answer", "export": "export_help",
+                             "activity": "activity_researcher"})
+    g.add_edge("activity_researcher", "answer")
     for r in RESEARCHERS:
         g.add_edge("planner", r)                  # fan-out: 4 branches run in parallel
     g.add_edge("planner", "web_researcher")

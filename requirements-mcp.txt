@@ -1,3 +1,4 @@
-# Optional: use Residual's searches from Claude Desktop, Claude Code or Antigravity (python -m ml_researcher.mcp_server)
+# Optional: use Residual's searches from Claude Desktop, Claude Code or Antigravity (python -m ml_researcher.mcp_server),
+# and let Residual read your W&B runs and GitHub activity (activity.py)
 -r requirements.txt
 mcp==2.4.1
