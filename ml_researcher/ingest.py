@@ -23,7 +23,7 @@ from tqdm import tqdm
 from typing_extensions import TypedDict
 
 from . import codeindex, pdfworker, ratelimit, vectordb
-from .config import CODE_DIRS, DOCS_DIR, FILE_WORKERS, VECTOR_BACKEND
+from .config import CODE_DIRS, DOCS_DIR, FILE_WORKERS, HYBRID, VECTOR_BACKEND
 from .logging_config import setup_logging
 from .readers import WALK_THREADS, to_wsl_path, walk
 
@@ -156,9 +156,9 @@ def main():
     finally:                                     # also on Ctrl-C: the files done so far are in the index
         STORE.mark_ingested()                    # once per run, so running apps refresh their keyword index
 
-    with contextlib.suppress(Exception):         # build the new keyword index here, not in the app's next search
-        if warm := getattr(STORE, "warm", None):
-            warm()
+    with contextlib.suppress(Exception):         # refresh the saved keyword index without loading Chroma's HNSW
+        if HYBRID and (kw := getattr(STORE, "keyword_index", None)) and STORE.count():
+            kw()
 
     s = Counter(r["status"] for r in results)
     print(f"done: ok {s['ok']}, no text {s['empty']}, failed {s['failed']} | "

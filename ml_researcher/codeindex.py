@@ -371,6 +371,10 @@ def warm() -> None:
     CODE.warm()
 
 
+def keyword_index():
+    return CODE.keyword_index()
+
+
 def mark_ingested() -> None:
     CODE.mark_ingested()
 

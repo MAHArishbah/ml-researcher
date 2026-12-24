@@ -375,6 +375,10 @@ def warm() -> None:
     NOTES.warm()
 
 
+def keyword_index():
+    return NOTES.keyword_index()
+
+
 def _keyword_index():
     return NOTES.keyword_index()
 
