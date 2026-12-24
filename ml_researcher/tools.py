@@ -555,6 +555,15 @@ def github_read_file(repo: str, path: str = "README.md") -> dict:
     }
 
 
+def _youtube_error(e: Exception) -> str:
+    """Why a YouTube search failed, without the API key: Google's error text quotes the request URL."""
+    status = getattr(getattr(e, "resp", None), "status", None)
+    text = f"HTTP {status}: {getattr(e, 'reason', '')}" if status else f"{type(e).__name__}: {e}"
+    if YOUTUBE_API_KEY:
+        text = text.replace(YOUTUBE_API_KEY, "<redacted>")
+    return "YouTube search failed: " + re.sub(r"(?i)(\bkey=)[^&\s\"'>]+", r"\1<redacted>", text)[:300]
+
+
 def youtube_search(query: str, max_results: int = 5) -> dict:
     """Search YouTube for explanatory videos: lectures, tutorials, paper walkthroughs.
 
@@ -583,7 +592,7 @@ def youtube_search(query: str, max_results: int = 5) -> dict:
             })
         return {"status": "ok", "videos": videos}
     except Exception as e:
-        return {"status": "error", "message": str(e)}
+        return {"status": "error", "message": _youtube_error(e)}
 
 
 def _is_youtube_https(url: str) -> bool:

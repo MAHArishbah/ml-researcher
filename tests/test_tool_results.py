@@ -3,6 +3,7 @@ import copy
 import json
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from ml_researcher import evaluate, realistic
@@ -97,3 +98,28 @@ def test_realistic_eval_scores_the_widened_passages_as_shown(monkeypatch, tmp_pa
     for neighbors in (2, 0):
         realistic.evaluate(SimpleNamespace(index="main", modes="vector", neighbors=neighbors))
     assert [r["hit@1"] for r in saved] == [0.0, 1.0]     # widened: the quote was cut off; plain chunks: scored whole
+
+
+@pytest.mark.parametrize("kind", ["http", "connection"])
+def test_failed_youtube_search_never_shows_the_key(monkeypatch, caplog, kind):
+    from googleapiclient import discovery, errors
+
+    from ml_researcher import graph, tools
+    key = "fake-youtube-key-123"
+    url = f"https://youtube.googleapis.com/youtube/v3/search?q=x&key={key}&alt=json"
+
+    def build(*a, **k):
+        if kind == "connection":
+            raise ConnectionError(f"no route to {url}")
+        resp = SimpleNamespace(status=403, reason="Forbidden")
+        raise errors.HttpError(resp, b'{"error": {"message": "quota exceeded"}}', uri=url)
+    monkeypatch.setattr(discovery, "build", build)
+    monkeypatch.setattr(tools, "YOUTUBE_API_KEY", key)
+    result = tools.youtube_search("x")
+    assert result["status"] == "error" and key not in result["message"]
+    assert ("quota exceeded" if kind == "http" else "no route") in result["message"]
+
+    # second layer: the log line drops a key from any tool's error
+    with caplog.at_level("INFO"):
+        graph._log_tool("youtube_search", {"query": "x"}, {"status": "error", "message": f"failed: {url}"})
+    assert key not in str(caplog.records[-1].json_fields) and "failed" in caplog.records[-1].json_fields["error"]

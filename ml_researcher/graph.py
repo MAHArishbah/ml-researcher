@@ -519,7 +519,7 @@ def _log_tool(name: str, args: dict, result, started: float | None = None) -> No
         "duration_ms": round((time.monotonic() - started) * 1000) if started else None,
         "query": str(args.get("query", args.get("task", "")))[:300],
         "args": {k: v for k, v in args.items() if k not in ("query", "task", "context")},
-        "error": str(result.get("message"))[:300] if status == "error" else None}})
+        "error": _clean_error(result.get("message")) if status == "error" else None}})
 
 
 _GH_REPO_FROM_URL = re.compile(r"^https://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.I)
@@ -685,13 +685,14 @@ def _source_hits(result) -> list:
 
 _BEARER_RE = re.compile(r"""(?i)\b(authorization["']?\s*[:=]?\s*["']?(?:(?:bearer|basic|token|digest|apikey)\s+)?|"""
                         r"""bearer["']?\s*[:=]?\s*["']?)[^\s,;"']+""")
+_URL_KEY_RE = re.compile(r"""(?i)([?&](?:key|api_?key|(?:access_)?token)=)[^&\s"'>]+""")
 
 
-def _clean_error(e: Exception, limit: int = 300) -> str:
-    """Shortened error text with secrets and bearer tokens removed, safe for logs."""
+def _clean_error(e: Exception | str | None, limit: int = 300) -> str:
+    """Shortened error text with secrets, bearer tokens and keys in URLs removed, safe for logs."""
     from .codeindex import redact
     text, _ = redact(str(e))
-    text = _BEARER_RE.sub(r"\1<redacted>", text)
+    text = _URL_KEY_RE.sub(r"\1<redacted>", _BEARER_RE.sub(r"\1<redacted>", text))
     return " ".join(text.split())[:limit]
 
 
@@ -708,7 +709,7 @@ def run_researcher(agent, topic: str, query: str) -> tuple[str, list, list, list
         log.warning("researcher %s failed (%s): %s", source or "unknown", err_type, err_text,
                     extra={"json_fields": {"event": "researcher_error", "source": source,
                                            "error_type": err_type, "error": err_text}})
-        return f"(no results: {e})", [], [], [], []
+        return f"(no results: {err_text})", [], [], [], []
     attempts = out.get("attempts", [])
     return (text_of(out["messages"][-1]), [a["result"] for a in attempts if not a["empty"]],
             [u for a in attempts for u in a.get("urls", [])], [a["tool"] for a in attempts],
