@@ -23,6 +23,7 @@ CHUNK, OVERLAP = 1500, 300
 
 MIN_TEXT = 200        # less text than this -> treat as scanned page
 VISION_MAX_PAGES = 150
+CACHE_PAGES = 4       # empty MuPDF's cache of decoded pictures (up to 256 MB) every this many pages
 MIN_IMG_FRAC = 0.08   # image covering >8% of the page counts as a real figure
 MIN_DRAWINGS = 50     # vector paths beyond the PDF's baseline -> probably a chart/diagram
 
@@ -187,6 +188,8 @@ def _pdf_doc_sections(doc, max_vision_pages: int | None = None,
     base = min(drawings, default=0)     # plainest page = template/background paths
     garbled_used = 0
     for n, page in enumerate(doc, 1):
+        if n % CACHE_PAGES == 0:
+            pymupdf.TOOLS.store_shrink(100)
         # content-stream order: sort=True would interleave the paragraphs of two-column papers
         text = page.get_text().strip()
         tables_md = _extract_pdf_tables(page, n, text)
