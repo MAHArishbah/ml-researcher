@@ -1,5 +1,6 @@
 """Researcher page (registered in ui.py): the chat with the research agent."""
 import contextlib
+import gc
 import importlib
 import inspect
 import json
@@ -212,6 +213,10 @@ def load_libraries() -> threading.Event:
         for model in (llm.FAST_LLM, llm.MAIN_LLM, llm.RESEARCH_LLM):
             with contextlib.suppress(Exception):       # e.g. no credentials: the first question reports it
                 _ = model.bound                        # build the client; no request is sent
+        # Streamlit runs a full garbage collection after every click. Set the loaded libraries (about 60,000
+        # functions and classes that stay until the app closes) aside, so it only looks at what came later.
+        gc.collect()
+        gc.freeze()
     threading.Thread(target=load, daemon=True).start()
     return now
 
