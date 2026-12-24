@@ -13,6 +13,7 @@ import operator
 import os
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated
 
@@ -24,7 +25,7 @@ from typing_extensions import TypedDict
 from . import codeindex, ratelimit, vectordb
 from .config import CODE_DIRS, DOCS_DIR, FILE_WORKERS, VECTOR_BACKEND
 from .logging_config import setup_logging
-from .readers import to_wsl_path, walk
+from .readers import WALK_THREADS, to_wsl_path, walk
 
 log = logging.getLogger("ml_researcher.ingest")
 STORE, WALK = vectordb, walk          # notes index by default; main() switches both for --code
@@ -45,12 +46,16 @@ class FileTask(TypedDict):                        # payload of each Send
     mtime: float
 
 def discover(state: IngestState) -> dict:
-    files = []
-    for root in state["roots"]:
-        for p in WALK(Path(root)):
-            with contextlib.suppress(OSError):
-                files.append({"path": str(p), "mtime": p.stat().st_mtime})
-    return {"files": files}
+    paths = [p for root in state["roots"] for p in WALK(Path(root))]
+    with ThreadPoolExecutor(WALK_THREADS) as ex:         # one by one, 1,200 files on a Windows drive take ~4 s
+        times = list(ex.map(_mtime, paths))
+    return {"files": [{"path": str(p), "mtime": t} for p, t in zip(paths, times, strict=True) if t is not None]}
+
+def _mtime(p: Path) -> float | None:
+    try:
+        return p.stat().st_mtime
+    except OSError:                                      # deleted since it was listed, or unreadable
+        return None
 
 def _same_time(stored: float | None, now: float) -> bool:
     """Chroma can return a stored time with its last digit off (0.0000002 s), so == re-embeds some files every run."""
