@@ -102,3 +102,38 @@ def test_missing_or_loaded_packages_are_left_alone():
     skip_init("no_such_package_at_all")
     skip_init("json")
     assert "no_such_package_at_all" not in sys.modules and sys.modules["json"] is json and type(json) is type(sys)
+
+
+@pytest.mark.parametrize("order", ["name first", "submodule first"])
+def test_two_threads_that_need_each_other_do_not_lock_up(order, tmp_path):
+    """One thread runs the package's __init__, which imports 'sub'. Another one is importing 'sub', which asks the
+    package for a name. If 'name' is defined first, both work. Otherwise it is an import error, as in plain Python."""
+    lines = ["name = 1", "from pkg_loop.sub import x"]
+    (tmp_path / "pkg_loop").mkdir()
+    lines = lines if order == "name first" else lines[::-1]
+    (tmp_path / "pkg_loop" / "__init__.py").write_text(
+        "import time\nstarted.set()\nin_sub.wait(20)\ntime.sleep(0.5)  # until 'sub' has asked\n" + "\n".join(lines))
+    (tmp_path / "pkg_loop" / "sub.py").write_text("x = 1\nin_sub.set()\nstarted.wait(20)\nfrom pkg_loop import name\n")
+    code = f"""
+import builtins, os, sys, threading
+sys.path.insert(0, {str(tmp_path)!r})
+from ml_researcher.light_imports import skip_init
+builtins.started, builtins.in_sub = threading.Event(), threading.Event()
+skip_init("pkg_loop")
+got = {{}}
+def run(who, code):
+    try:
+        exec(code, names := {{}})
+        got[who] = names["got"]
+    except ImportError:
+        got[who] = "ImportError"
+threads = [threading.Thread(target=run, args=a, daemon=True) for a in (
+    ("sub", "import pkg_loop.sub; got = pkg_loop.sub.name"), ("package", "from pkg_loop import name as got"))]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join(15)
+print("LOCKED UP" if any(t.is_alive() for t in threads) else sorted(got.items()), flush=True)
+os._exit(0)"""
+    want = 1 if order == "name first" else "ImportError"
+    assert _run(code, tmp_path) == str([("package", want), ("sub", want)])
