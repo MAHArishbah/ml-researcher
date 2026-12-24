@@ -1,7 +1,7 @@
 """BM 25 keyword index + RRF"""
 import re
 
-from rank_bm25 import BM25Okapi
+from .bm25 import Bm25Arrays
 
 _TOKEN=re.compile(r"[a-z0-9]+") # "Fokker-Planck" -> ["fokker", "planck"]
 
@@ -11,8 +11,14 @@ def tokenize(text:str)->list:
 class KeywordIndex:
     def __init__(self, ids, docs):
         self.ids = ids
-        self.tokens = [tokenize(d) for d in docs] if docs else []
-        self.bm25 = BM25Okapi(self.tokens) if self.tokens else None
+        self.bm25 = Bm25Arrays.build(map(tokenize, docs)) if docs else None
+
+    @classmethod
+    def of(cls, ids, arrays: Bm25Arrays):
+        """An index whose arrays were built or loaded elsewhere (store_chroma keeps them on disk)."""
+        kw = cls(ids, None)
+        kw.bm25 = arrays
+        return kw
 
     def top(self, query: str, n: int) -> list:
         """IDs of the n best keyword matches (only chunks sharing at least one term)."""
@@ -28,7 +34,7 @@ class KeywordIndex:
             return hits
         # BM25Okapi IDF is log((N - df + 0.5)/(df + 0.5)) <= 0 when N <= 2*df (e.g. a 2-chunk doc); fall back to overlap
         q_set = set(q_toks)
-        overlaps = [(sum(t in q_set for t in doc_toks), -i, self.ids[i]) for i, doc_toks in enumerate(self.tokens)]
+        overlaps = [(int(c), -i, self.ids[i]) for i, c in enumerate(self.bm25.overlaps(q_set))]
         overlaps.sort(reverse=True)
         return [doc_id for count, _, doc_id in overlaps[:n] if count > 0]
 

@@ -1,0 +1,137 @@
+"""Compact BM25: the same scores as rank_bm25.BM25Okapi, bit for bit, from an inverted index in numpy arrays.
+
+rank_bm25 keeps one dict per chunk and walks all of them for every query word. Here each word points at the chunks
+that hold it, so a query touches only those, and the whole index is a few flat arrays that can be saved and
+memory-mapped (a restart then loads it instead of re-reading and re-tokenizing every chunk)."""
+import json
+import math
+import os
+import shutil
+import tempfile
+from array import array
+from pathlib import Path
+
+import numpy as np
+
+K1, B, EPSILON = 1.5, 0.75, 0.25            # rank_bm25's defaults
+FORMAT = 1
+
+
+class Bm25Arrays:
+    """arrays: terms (sorted ascii words, joined), term_at (offsets), idf, post_at (offsets), post_doc, post_tf,
+    doc_len"""
+
+    def __init__(self, arrays: dict):
+        self.__dict__.update(arrays)
+        self.size = len(self.doc_len)
+        # computed exactly as rank_bm25 does, once instead of per query word
+        avgdl = int(self.doc_len.sum()) / self.size
+        self._norm = K1 * (1 - B + B * np.asarray(self.doc_len, dtype=np.int64) / avgdl)
+
+    @classmethod
+    def build(cls, token_lists) -> "Bm25Arrays":
+        """token_lists may be a generator: the tokens of only one chunk are in memory at a time."""
+        ids, docs, tfs, term_of, doc_len = {}, array("i"), array("i"), array("i"), array("i")
+        for n, toks in enumerate(token_lists):
+            doc_len.append(len(toks))
+            freq = {}
+            for w in toks:
+                freq[w] = freq.get(w, 0) + 1
+            for w, f in freq.items():
+                term_of.append(ids.setdefault(w, len(ids)))       # numbered by first appearance, like rank_bm25
+                docs.append(n)
+                tfs.append(f)
+        size = len(doc_len)
+        term_of, docs, tfs = (np.frombuffer(a, dtype=np.int32) if a else np.empty(0, np.int32)
+                              for a in (term_of, docs, tfs))
+        nd = np.bincount(term_of, minlength=len(ids))
+        # same operations in the same order as BM25Okapi._calc_idf, so the floats are identical
+        logs = {}
+        idf, total = [], 0
+        for f in nd.tolist():
+            if f not in logs:
+                logs[f] = math.log(size - f + 0.5) - math.log(f + 0.5)
+            idf.append(logs[f])
+            total += logs[f]
+        eps = EPSILON * (total / len(idf)) if idf else 0.0
+        idf = np.array([eps if x < 0 else x for x in idf], dtype=np.float64)
+        words = list(ids)
+        order = sorted(range(len(words)), key=words.__getitem__)
+        rank = np.empty(len(words), np.int32)
+        rank[order] = np.arange(len(words), dtype=np.int32)
+        by_term = np.argsort(rank[term_of], kind="stable")        # stable: chunks stay in order within a word
+        at = lambda lens: np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
+        return cls({"terms": np.frombuffer("".join(words[i] for i in order).encode(), dtype=np.uint8),
+                    "term_at": at([len(words[i]) for i in order]), "idf": idf[order],
+                    "post_at": at(nd[order]), "post_doc": docs[by_term], "post_tf": tfs[by_term],
+                    "doc_len": np.frombuffer(doc_len, dtype=np.int32) if doc_len else np.empty(0, np.int32)})
+
+    NAMES = ("terms", "term_at", "idf", "post_at", "post_doc", "post_tf", "doc_len")
+
+    def _find(self, word: str) -> int:
+        w, lo, hi = word.encode(), 0, len(self.term_at) - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            t = self.terms[self.term_at[mid]:self.term_at[mid + 1]].tobytes()
+            if t < w:
+                lo = mid + 1
+            elif t == w:
+                return mid
+            else:
+                hi = mid
+        return -1
+
+    def postings(self, word: str):
+        i = self._find(word)
+        if i < 0:
+            return None
+        a, b = self.post_at[i], self.post_at[i + 1]
+        return self.idf[i], self.post_doc[a:b], self.post_tf[a:b]
+
+    def get_scores(self, query: list) -> np.ndarray:
+        score = np.zeros(self.size)
+        for q in query:
+            if (p := self.postings(q)) is not None:
+                idf, docs, tf = p
+                f = np.asarray(tf, dtype=np.int64)
+                score[docs] += idf * (f * (K1 + 1) / (f + self._norm[docs]))
+        return score
+
+    def overlaps(self, query: set) -> np.ndarray:
+        """Per chunk: how many of its tokens are in the query (repeats counted)."""
+        out = np.zeros(self.size, dtype=np.int64)
+        for q in query:
+            if (p := self.postings(q)) is not None:
+                out[p[1]] += p[2]
+        return out
+
+
+def save(folder: Path, key: str, arrays: Bm25Arrays, ids: list, exts: list) -> None:
+    """Write one .npy per array into a fresh folder, then point `current` at it (atomic: readers see old or new)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    new = Path(tempfile.mkdtemp(prefix="v", dir=folder))
+    for n in Bm25Arrays.NAMES:
+        np.save(new / f"{n}.npy", getattr(arrays, n))
+    (new / "ids.json").write_text(json.dumps({"ids": ids, "exts": exts}))
+    tmp = new / "current"
+    tmp.write_text(json.dumps({"format": FORMAT, "key": key, "dir": new.name}))
+    os.replace(tmp, folder / "current")
+    for old in folder.glob("v*"):                 # a process that still maps an old version keeps it until it exits
+        if old != new:
+            shutil.rmtree(old, ignore_errors=True)
+
+
+def load(folder: Path, key: str):
+    """(arrays, ids, exts) saved under exactly this key, else None."""
+    try:
+        cur = json.loads((folder / "current").read_text())
+        if cur.get("format") != FORMAT or cur.get("key") != key:
+            return None
+        d = folder / cur["dir"]
+        arrays = {n: np.load(d / f"{n}.npy", mmap_mode="r", allow_pickle=False) for n in Bm25Arrays.NAMES}
+        meta = json.loads((d / "ids.json").read_text())
+        if len(meta["ids"]) != len(arrays["doc_len"]) or len(meta["exts"]) != len(meta["ids"]):
+            return None
+        return Bm25Arrays(arrays), meta["ids"], meta["exts"]
+    except (OSError, EOFError, ValueError, KeyError, TypeError):      # missing or damaged: build it again
+        return None

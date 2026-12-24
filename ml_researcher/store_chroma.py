@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import chroma_peek
+from . import bm25, chroma_peek
 from . import rerank as reranker
 from .config import (
     CHROMA_DIR,
@@ -27,7 +27,7 @@ from .config import (
 )
 from .context import doc_summary, embed_text
 from .embeddings import embed, embed_batch
-from .hybrid import KeywordIndex, rrf
+from .hybrid import KeywordIndex, rrf, tokenize
 from .readers import read_sections, section_chunks
 
 GET_PAGE = 5000                   # one unpaged get() fails past ~32k chunks (SQLite "too many SQL variables")
@@ -132,14 +132,31 @@ class ChromaIndex:
         collection, or an ingest run finished anywhere (an edited file can keep the same count). Not keyed on the
         database file: long-term memory writes to the same Chroma database on every turn, which would force a
         ~13 s rebuild of the 44k-chunk index on the next search."""
-        col = self.collection()
         with self._kw_lock:
-            stamp = (read_json(self._marker()).get("finished_ns"), col.count(), self._gen)   # before reading the chunks
+            stamp = (read_json(self._marker()).get("finished_ns"), self.count(), self._gen)   # before the chunks
             if self._kw is None or self._kw[0] != stamp:
-                data = self.get_all(["documents", "metadatas"])
-                exts = {i: m.get("ext", "") for i, m in zip(data["ids"], data["metadatas"], strict=True)}
-                self._kw = (stamp, KeywordIndex(data["ids"], data["documents"]), exts)
+                self._kw = (stamp, *self._load_keywords())
             return self._kw[1], self._kw[2]
+
+    def _load_keywords(self) -> tuple:
+        """(KeywordIndex, {id: ext}) from the copy saved next to the database if nothing was written to this
+        collection since (any process), else built from the stored chunks and saved for the next start."""
+        folder, version = CHROMA_DIR / f"{self.name}.bm25", chroma_peek.version(CHROMA_DIR, self.name)
+        if version and (saved := bm25.load(folder, version)):
+            arrays, ids, exts = saved
+            return KeywordIndex.of(ids, arrays), dict(zip(ids, exts, strict=True))
+        if (rows := chroma_peek.chunks(CHROMA_DIR, self.name)) is None:
+            data = self.get_all(["documents", "metadatas"])
+            rows = [(i, m.get("ext", ""), d) for i, m, d in zip(data["ids"], data["metadatas"], data["documents"],
+                                                               strict=True)]
+        ids, exts = [r[0] for r in rows], [r[1] or "" for r in rows]
+        if not ids:
+            return KeywordIndex([], []), {}
+        arrays = bm25.Bm25Arrays.build(tokenize(r[2]) for r in rows)
+        if version:
+            with contextlib.suppress(OSError):               # a full or read-only disk only costs the shortcut
+                bm25.save(folder, version, arrays, ids, exts)
+        return KeywordIndex.of(ids, arrays), dict(zip(ids, exts, strict=True))
 
     def search(self, query: str, top_k: int = 5, file_type: str = "", alternates: tuple = (),
                neighbors: int = 0) -> list:
