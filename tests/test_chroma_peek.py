@@ -1,4 +1,8 @@
 """The SQL shortcuts must say exactly what Chroma says, and step aside when they can't."""
+import contextlib
+import json
+import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -92,3 +96,120 @@ def test_chroma_is_imported_only_when_needed():
     done = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parent.parent,
                           capture_output=True, text=True, timeout=180)
     assert done.stdout.strip().endswith("False"), done.stderr[-2000:]
+
+
+OPENED = None                       # a list while a test wants to know which files this process opens
+
+
+def _watch(event: str, args: tuple) -> None:
+    if OPENED is not None and event in ("open", "sqlite3.connect"):
+        OPENED.append(f"{event}: {args[0]}")
+
+
+sys.addaudithook(_watch)            # can't be removed again, so it does nothing while OPENED is None
+
+
+@contextlib.contextmanager
+def opened_files():
+    global OPENED
+    OPENED = []
+    try:
+        yield OPENED
+    finally:
+        OPENED = None
+
+
+def test_this_process_never_opens_the_database(notes, tmp_path, monkeypatch):
+    """Two copies of SQLite in one process (Python's and Chroma's) break each other's locks and froze the app."""
+    index, _, folder = notes
+    index.upsert_file(tmp_path / "n.md", 1.0)
+    monkeypatch.setattr(memory, "CHROMA_DIR", folder)
+    monkeypatch.setattr(memory, "_col", None)
+    chromadb.PersistentClient(str(folder)).get_or_create_collection(memory.COLLECTION, embedding_function=None)
+    with opened_files() as seen:
+        assert chroma_peek.count(folder, index.name) == 2
+        assert chroma_peek.version(folder, index.name)
+        assert chroma_peek.files(folder, index.name) == {str(tmp_path / "n.md"): 1.0}
+        assert len(chroma_peek.chunks(folder, index.name)) == 2
+        assert chroma_peek.records(folder, memory.COLLECTION) == []
+        assert index.count() == 2 and index.indexed_files() and index.keyword_index()[0]
+        assert memory.all_memories() == []
+    assert [f for f in seen if "chroma.sqlite3" in f] == []
+    with opened_files() as seen:                                       # and the check does notice both ways
+        (folder / "chroma.sqlite3").open("rb").close()
+        sqlite3.connect(f"file:{folder}/chroma.sqlite3?mode=ro", uri=True).close()
+    assert len([f for f in seen if "chroma.sqlite3" in f]) >= 2
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    """The questions for which a helper process was started."""
+    seen, run = [], chroma_peek._run
+    monkeypatch.setattr(chroma_peek, "_run", lambda f, n, question: seen.append(question) or run(f, n, question))
+    return seen
+
+
+def test_answers_are_kept_until_the_database_changes(notes, tmp_path, asked):
+    index, _, folder = notes
+    index.upsert_file(tmp_path / "n.md", 1.0)
+    for _ in range(3):
+        got = chroma_peek.files(folder, index.name)
+        assert got == {str(tmp_path / "n.md"): 1.0}
+        got.clear()                                                    # a caller's change stays the caller's
+    assert asked == ["files"]
+    index.upsert_file(tmp_path / "m.md", 2.0)
+    assert len(chroma_peek.files(folder, index.name)) == 2 and asked == ["files"] * 2
+
+
+def test_the_write_ahead_log_counts_as_a_change(notes, tmp_path, asked):
+    index, _, folder = notes
+    index.upsert_file(tmp_path / "n.md", 1.0)
+    wal = folder / "chroma.sqlite3-wal"
+    chroma_peek.count(folder, index.name)
+    wal.write_bytes(b"")
+    os.utime(wal, (1, 1))
+    chroma_peek.count(folder, index.name)
+    chroma_peek.count(folder, index.name)
+    assert len(asked) == 2                                             # it appeared; then nothing changed
+    os.utime(wal)
+    chroma_peek.count(folder, index.name)
+    chroma_peek.count(folder, index.name)
+    assert len(asked) == 4                                             # just written: not remembered yet
+
+
+@pytest.mark.parametrize("helper", ["import sys; sys.exit(3)", "import time; time.sleep(60)", "print('nonsense')",
+                                    "print('{\"rows\": 2}'); print(1)", "import os; os.kill(os.getpid(), 9)", None])
+def test_chroma_is_asked_when_the_helper_fails(notes, tmp_path, monkeypatch, helper):
+    index, _, _ = notes
+    index.upsert_file(tmp_path / "n.md", 3.5)
+    script = tmp_path / "helper.py"
+    if helper:
+        script.write_text(helper)
+    monkeypatch.setattr(chroma_peek, "HELPER", script)
+    monkeypatch.setattr(chroma_peek, "TIMEOUT", dict.fromkeys(("count", "version", "files", "chunks", "records"), 1))
+    assert index.count() == 2 and index.indexed_files() == {str(tmp_path / "n.md"): 3.5}
+    assert index.keyword_index()[0].top("gamma", 1)
+
+
+def test_helper_lets_go_of_the_database_before_it_answers(tmp_path):
+    """Its answer can be larger than a pipe holds, and the app can't read while Chroma waits to write."""
+    file = tmp_path / "chroma.sqlite3"
+    db = sqlite3.connect(file, isolation_level=None, timeout=0)        # the tables the question needs
+    db.executescript("""CREATE TABLE collections(id, name); INSERT INTO collections VALUES('c', 'x');
+        CREATE TABLE segments(id, collection, scope); INSERT INTO segments VALUES('s', 'c', 'METADATA');
+        CREATE TABLE embeddings(id, segment_id, embedding_id); INSERT INTO embeddings VALUES(1, 's', 'a:0');
+        CREATE TABLE embedding_metadata(id, key, string_value);""")
+    db.execute("INSERT INTO embedding_metadata VALUES(1, 'chroma:document', ?)", ("é\n" * 1_000_000,))
+    helper = subprocess.Popen([sys.executable, "-I", "-S", str(chroma_peek.HELPER), f"{file.as_uri()}?mode=ro", "x",
+                               "chunks"], stdout=subprocess.PIPE)
+    try:
+        first = helper.stdout.read(1)                                  # it has started to answer, and is now stuck
+        db.execute("BEGIN EXCLUSIVE")                                  # "database is locked" if it still reads
+        db.execute("COMMIT")
+        assert helper.poll() is None
+        lines = (first + helper.stdout.read()).splitlines()
+    finally:
+        helper.kill()
+        helper.communicate()
+        db.close()
+    assert json.loads(lines[0]) == {"rows": 1} and json.loads(lines[1]) == [["a:0", None, "é\n" * 1_000_000]]
