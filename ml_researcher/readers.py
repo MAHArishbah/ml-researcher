@@ -1,4 +1,6 @@
 import ast
+import contextlib
+import ctypes
 import hashlib
 import json
 import os
@@ -237,17 +239,30 @@ def _pdf_doc_sections(doc, max_vision_pages: int | None = None,
     return out
 
 
+def _give_memory_back() -> None:
+    """Reading a large PDF leaves hundreds of MB free inside the process that the C library keeps for later; return
+    it to the system. Nothing in use is touched. Linux (glibc) only, a no-op elsewhere."""
+    with contextlib.suppress(Exception):
+        ctypes.CDLL(None).malloc_trim(0)
+
+
 def _pdf_sections(p: Path, max_vision_pages: int | None = None,
                   repair_garbled: bool = False) -> list[tuple[str, str]]:
-    with pymupdf.open(p) as doc:
-        return _pdf_doc_sections(doc, max_vision_pages=max_vision_pages, repair_garbled=repair_garbled)
+    try:
+        with pymupdf.open(p) as doc:
+            return _pdf_doc_sections(doc, max_vision_pages=max_vision_pages, repair_garbled=repair_garbled)
+    finally:
+        _give_memory_back()
 
 
 def pdf_bytes_sections(blob: bytes, max_vision_pages: int | None = 0) -> tuple[str, list[tuple[str, str]]]:
     """Parse PDF bytes into (metadata_title, [(section_breadcrumb, text)]) for /read and arXiv PDF fallback."""
-    with pymupdf.open(stream=blob, filetype="pdf") as doc:
-        title = (doc.metadata or {}).get("title", "") or ""
-        return title, _pdf_doc_sections(doc, max_vision_pages=max_vision_pages)
+    try:
+        with pymupdf.open(stream=blob, filetype="pdf") as doc:
+            title = (doc.metadata or {}).get("title", "") or ""
+            return title, _pdf_doc_sections(doc, max_vision_pages=max_vision_pages)
+    finally:
+        _give_memory_back()
 
 
 def pdf_page_count(p: Path) -> int:
