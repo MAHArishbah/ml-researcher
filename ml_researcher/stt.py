@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
+import gc
 import importlib.util
 import io
 import logging
@@ -97,6 +99,8 @@ _HALLUCINATION_RE = re.compile(
 
 _lock = threading.Lock()
 _model_cache: tuple[str, object] | None = None
+IDLE_SECONDS = 300                      # a loaded model holds ~175 MB (base.en): let go after this long without use
+_idle_timer: threading.Timer | None = None
 
 
 class STTError(RuntimeError):
@@ -371,6 +375,27 @@ def _load_whisper_model(model_name: str):
     return model
 
 
+def _unload_when_idle() -> None:
+    """(Re)start the countdown to dropping the model. The next recording after that loads it again (~1 s)."""
+    global _idle_timer
+    if _idle_timer is not None:
+        _idle_timer.cancel()
+    _idle_timer = threading.Timer(IDLE_SECONDS, _unload_model)
+    _idle_timer.daemon = True
+    _idle_timer.start()
+
+
+def _unload_model() -> None:
+    global _model_cache
+    if not _lock.acquire(blocking=False):       # a transcription is running: it restarts the countdown when it ends
+        return
+    _model_cache = None
+    _lock.release()                             # before the slow part: a recording made now must not find it busy
+    gc.collect()
+    with contextlib.suppress(Exception):        # glibc keeps freed memory for later; give it back to the system
+        ctypes.CDLL(None).malloc_trim(0)
+
+
 def transcribe(data: bytes, model_name: str | None = None) -> Transcript:
     """Decode WAV bytes in memory and transcribe locally on CPU (int8). Logs metadata only."""
     if not _lock.acquire(blocking=False):
@@ -448,6 +473,8 @@ def transcribe(data: bytes, model_name: str | None = None) -> Transcript:
         )
         raise STTError(f"Local transcription failed ({type(e).__name__}).") from e
     finally:
+        if _model_cache is not None:
+            _unload_when_idle()
         _lock.release()
 
 
