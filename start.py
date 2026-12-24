@@ -6,12 +6,27 @@ The same as `streamlit run ui.py`, but the app's libraries load while the browse
 import contextlib
 import http.client
 import importlib
+import ssl
 import sys
 import threading
 import time
 from pathlib import Path
 
 UI = Path(__file__).resolve().with_name("ui.py")
+
+
+def ask_server(port: int, https: bool, seconds: float) -> None:
+    """One request to this computer, never anywhere else. Its certificate is made for the name in the browser, not for
+    127.0.0.1, and may be self-signed: only this request accepts it anyway, and it sends and uses nothing."""
+    if https:
+        anyone = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        anyone.check_hostname, anyone.verify_mode = False, ssl.CERT_NONE
+        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=seconds, context=anyone)
+    else:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=seconds)
+    with contextlib.closing(conn):
+        conn.request("GET", "/_stcore/health")
+        conn.getresponse()
 
 
 def wait_for_server(seconds: float = 15):
@@ -22,10 +37,9 @@ def wait_for_server(seconds: float = 15):
     while time.monotonic() < end:
         time.sleep(0.02)
         if runtime.exists():
-            conn = http.client.HTTPConnection("127.0.0.1", st_config.get_option("server.port"), timeout=seconds)
-            with contextlib.suppress(ConnectionRefusedError):        # not listening yet
-                conn.request("GET", "/_stcore/health")
-                conn.getresponse()
+            with contextlib.suppress(OSError, http.client.HTTPException):       # not listening yet
+                ask_server(st_config.get_option("server.port"), bool(st_config.get_option("server.sslCertFile")),
+                           seconds)
                 return
 
 

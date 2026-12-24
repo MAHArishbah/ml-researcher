@@ -1,5 +1,8 @@
 """start.py must behave like `streamlit run ui.py`, with the first page's libraries loaded a little earlier."""
 import json
+import ssl
+
+import pytest
 
 import start
 
@@ -25,3 +28,33 @@ def test_a_broken_library_does_not_stop_the_app(monkeypatch):
     monkeypatch.setattr(start.importlib, "import_module", broken)
     start.load_first_page()
     assert asked == ["app_pages.first_load"]
+
+
+@pytest.mark.parametrize("cert", [None, "cert.pem"])
+def test_waits_for_the_server_with_http_and_https(cert, monkeypatch):
+    """Asks this computer only, and accepts any certificate for this one request. No answer yet is not an error."""
+    from streamlit import config, runtime
+    tries, asked = [ConnectionRefusedError(), ssl.SSLError("handshake"), start.http.client.BadStatusLine("x"), None], []
+
+    class Connection:
+        def __init__(self, host, port, timeout, context=None):
+            asked.append((type(self).__name__, host, port, context and (context.check_hostname, context.verify_mode)))
+
+        def request(self, method, path):
+            if error := tries.pop(0):
+                raise error
+
+        def getresponse(self):
+            asked.append("answered")
+
+        def close(self):
+            pass
+    before = ssl._create_default_https_context
+    monkeypatch.setattr(start.http.client, "HTTPConnection", type("HTTP", (Connection,), {}))
+    monkeypatch.setattr(start.http.client, "HTTPSConnection", type("HTTPS", (Connection,), {}))
+    monkeypatch.setattr(runtime, "exists", lambda: True)
+    monkeypatch.setattr(config, "get_option", {"server.port": 8501, "server.sslCertFile": cert}.get)
+    start.wait_for_server(5)
+    want = ("HTTPS", "127.0.0.1", 8501, (False, ssl.CERT_NONE)) if cert else ("HTTP", "127.0.0.1", 8501, None)
+    assert asked == [want] * 4 + ["answered"]
+    assert ssl._create_default_https_context is before and ssl.create_default_context().check_hostname
