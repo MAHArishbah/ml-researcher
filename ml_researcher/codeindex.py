@@ -55,9 +55,18 @@ _SECRETS = [
     re.compile(r"\bhf_[0-9A-Za-z]{30,}"),                                 # Hugging Face
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),                                  # AWS access key id
     re.compile(r"\bxox[abposr]-[0-9A-Za-z\-]{10,}"),                      # Slack
+    re.compile(r"\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{5,}"),                 # JSON web token
+    re.compile(r"(?i)(?<=\bbearer )(?=[a-z._~+/=-]*\d)[\w.~+/=-]{20,}"),   # Authorization header
 ]
-_ASSIGNED = re.compile(r"(?i)\b([\w-]*(?:api[_-]?key|secret|token|passw(?:or)?d|pwd)[\w-]*)(\s*[:=]\s*)"
-                       r"(['\"])([^'\"\n]{6,})\3")
+_SECRET_NAME = r"[\w-]{0,40}(?:api[_-]?key|secret|token|passw(?:or)?d|pwd)[\w-]{0,40}"
+_ASSIGNED = re.compile(rf"(?i)\b({_SECRET_NAME})(['\"]?\]?\s*[:=]\s*)" r"(['\"])([^'\"\n]{6,})\3")
+# without quotes, as in YAML, .ini, shell and command lines: api_key: x, export API_KEY=x, --api-key x
+_BARE = re.compile(rf"(?i)(?<![\w-])(--|export[ \t]+)?({_SECRET_NAME})(['\"]?[ \t]*[:=][ \t]*|[ \t]+)"
+                   r"([^\s<>{}()\[\]'\"`,;$=&*!][^\s<>{}()\[\]'\"`,;]{11,})(?=([ \t\r]*(?:#.*)?$)|[\s,;})'\"])", re.M)
+_TOKENIZER = re.compile(r"(?i)tokeniz(?:er|ed|ation)s?")                  # in a name: about text, not a secret
+_NOT_THE_SECRET = re.compile(r"(?i)[_-](?:file|path|dir|url|uri|name|endpoint)$")     # token_url: where, not what
+_URL = re.compile(r"https?://[^@]*")                                      # user:password@ in it would be a secret
+_ATTRIBUTE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|\w*(?:Tensor|Array)")        # config.key2, Float32Tensor
 
 
 _SPECIAL_TOKEN = re.compile(r"(?i)(pad|eos|bos|unk|sep|cls|mask|start|end|special)_?tokens?$|token_?(id|ids|type)")
@@ -66,6 +75,27 @@ _SECRET_VALUE = re.compile(r"(?=[^\s<>{}]*\d)(?=[^\s<>{}]*[A-Za-z])[^\s<>{}]{12,
 
 def is_secret_file(p: Path) -> bool:
     return bool(_SECRET_FILE.search(p.name))
+
+
+def _may_be_secret(name: str, value: str) -> bool:
+    """The name says secret and the value looks like one (not pad_token = "<eos>")."""
+    return bool(re.search(_SECRET_NAME, _TOKENIZER.sub("", name), re.I) and not _SPECIAL_TOKEN.search(name)
+                and _SECRET_VALUE.fullmatch(value) and not _URL.fullmatch(value))
+
+
+def _bare_secret(m) -> bool:
+    """Is the unquoted value of this _BARE match a secret? In Python it can also be a variable (token = batch_v2), so
+    where the line could be Python, only a value that looks random counts."""
+    prefix, name, sep, value, rest_empty = m.groups()
+    sep = sep.strip("'\" \t")
+    if not _may_be_secret(name, value) or (not sep and prefix != "--") \
+            or _NOT_THE_SECRET.search(name):
+        return False
+    if prefix or (sep == "=" and name.isupper()):
+        return True
+    if _ATTRIBUTE.fullmatch(value):
+        return False
+    return (sep == ":" and rest_empty is not None) or len(re.findall(r"\d+", value)) >= 3
 
 
 def redact(text: str, keep_lines: bool = False) -> tuple[str, int]:
@@ -77,14 +107,21 @@ def redact(text: str, keep_lines: bool = False) -> tuple[str, int]:
         n += k
     hits = 0
 
-    def assigned(m):          # name says secret AND value looks like one (not pad_token = "<eos>")
+    def assigned(m):
         nonlocal hits
-        if _SPECIAL_TOKEN.search(m[1]) or not _SECRET_VALUE.fullmatch(m[4]):
+        if not _may_be_secret(m[1], m[4]):
             return m[0]
         hits += 1
         return f"{m[1]}{m[2]}{m[3]}<redacted>{m[3]}"
 
-    text = _ASSIGNED.sub(assigned, text)
+    def bare(m):
+        nonlocal hits
+        if not _bare_secret(m):
+            return m[0]
+        hits += 1
+        return f"{m[1] or ''}{m[2]}{m[3]}<redacted>"
+
+    text = _BARE.sub(bare, _ASSIGNED.sub(assigned, text))
     return text, n + hits
 
 

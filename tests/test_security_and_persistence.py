@@ -31,6 +31,26 @@ def test_secret_files_and_redaction():
     assert 'special_token = "bos_token_value_123"' in cleaned
 
 
+@pytest.mark.parametrize("line", [
+    "api_key: a8f3b2c9d1e4f6a7", "  - db_password: mypassword123  # prod", "export API_KEY=abcdef123456",
+    "API_KEY=abcdef123456 python run.py", "api_key = a8f3b2c9d1e4f6a7", "run --api-key abcdef123456 --x",
+    '{"password": "abcdef123456"}', 'os.environ["HF_TOKEN"] = "abcdef123456"', "password: abcdef123456\r",
+    'curl -H "Authorization: Bearer abcdefghij1234567890"', "{api_key: a8f3b2c9d1e4f6a7, x: 1}",
+])
+def test_redact_hides_secrets_in_config_and_shell(line):
+    cleaned, count = codeindex.redact(line)
+    assert count == 1 and "<redacted>" in cleaned and "123456" not in cleaned and "a8f3" not in cleaned
+
+
+@pytest.mark.parametrize("line", [
+    "tokenizer: meta-llama/Llama-2-7b-hf", "token = batch_tokens_v2", "tokens: Float32Tensor", "TOKEN=$OTHER_TOKEN_123",
+    "max_tokens=args.max_tokens_1024", "token_url: https://auth.example.com/v2/oauth", "pad_token: endoftext_50256",
+    "if token == expected_token_12:", "token = get_token(x1, y2)", "def f(tokens: Float32Tensor, n): pass",
+])
+def test_redact_leaves_ordinary_code_alone(line):
+    assert codeindex.redact(line) == (line, 0)
+
+
 def test_urlreader_parse_and_ssrf_guards(monkeypatch):
     assert urlreader.parse_read("https://example.com/post.html") is None            # opt-in /read required
     assert urlreader.parse_read("/read https://example.com/p, explain this") == (
