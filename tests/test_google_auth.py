@@ -206,3 +206,125 @@ def test_five_researchers_starting_together_share_one_sign_in_and_survive_one_ha
     assert hang["counts"]["model"] == 5
     assert all(v == "ok" for v in hang["results"].values())
     assert 0.45 <= hang["elapsed"] < 3.5
+
+
+def test_load_libraries_signs_in_early_without_delaying_page_and_recovers_after_offline_launch(tmp_path):
+    """Background warm-up fetches the Google token once; if offline at launch, it still finishes and works once back."""
+    code = r'''
+import ast, contextlib, json, os, socket, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+_real_connect = socket.socket.connect
+def _only_local(sock, addr):
+    if isinstance(addr, tuple) and addr[0] not in ("127.0.0.1", "::1", "localhost"):
+        raise OSError("blocked")
+    return _real_connect(sock, addr)
+socket.socket.connect = _only_local
+
+offline = True
+counts = {"token": 0, "model": 0}
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length") or 0))
+        if "/token" in self.path:
+            counts["token"] += 1
+            if offline:
+                self.close_connection = True
+                return
+            body = {"access_token": f"tok-{counts['token']}", "expires_in": 3600, "token_type": "Bearer"}
+        else:
+            counts["model"] += 1
+            body = {"candidates": [{"content": {"role": "model", "parts": [{"text": "back online"}]},
+                                    "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2}}
+        d = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(d)))
+        self.end_headers()
+        self.wfile.write(d)
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+srv.daemon_threads = True
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{srv.server_port}"
+os.environ.update(GOOGLE_VERTEX_BASE_URL=base, GOOGLE_CLOUD_PROJECT="fake", LOG_TO_GCP="false")
+
+import google.auth, google.oauth2.credentials as oc
+google.auth.default = lambda *a, **k: (
+    oc.Credentials(None, refresh_token="r", token_uri=f"{base}/token", client_id="i", client_secret="s"),
+    "fake",
+)
+
+from ml_researcher import llm
+llm.AUTH_TIMEOUT = 0.25
+llm.AUTH_RETRIES = 2
+
+page = Path("app_pages/researcher.py")
+fn = next(n for n in ast.parse(page.read_text(encoding="utf-8")).body
+          if isinstance(n, ast.FunctionDef) and n.name == "load_libraries")
+fn.decorator_list = []
+
+done = threading.Event()
+scope = {
+    "threading": threading, "contextlib": contextlib, "importlib": __import__("importlib"),
+    "remember_loaded_modules": lambda: True,
+    "gc": SimpleNamespace(collect=lambda: 0, freeze=lambda: done.set()),
+    "llm": llm,
+}
+exec(compile(ast.Module([fn], []), str(page), "exec"), scope)
+
+# 1) Offline launch: load_libraries returns immediately and completes cleanly without raising
+t0 = time.monotonic()
+ev = scope["load_libraries"]()
+launch_ms = (time.monotonic() - t0) * 1000
+ev.set()
+assert done.wait(5), "background load did not finish offline"
+offline_tokens = counts["token"]
+
+# 2) Connection comes back: first question succeeds
+offline = False
+r1 = llm.text_of(llm.FAST_LLM.invoke("hello"))
+
+# 3) Fresh online launch: background warm-up fetches the token before the first question
+llm._creds = None
+llm.FAST_LLM._real = llm.MAIN_LLM._real = llm.RESEARCH_LLM._real = None
+counts["token"] = counts["model"] = 0
+done.clear()
+ev2 = scope["load_libraries"]()
+ev2.set()
+assert done.wait(5), "background load did not finish online"
+tokens_after_warmup = counts["token"]
+r2 = llm.text_of(llm.FAST_LLM.invoke("hello again"))
+tokens_after_question = counts["token"]
+srv.shutdown()
+print(json.dumps({
+    "launch_ms": round(launch_ms, 1),
+    "offline_tokens": offline_tokens,
+    "r1": r1,
+    "tokens_after_warmup": tokens_after_warmup,
+    "tokens_after_question": tokens_after_question,
+    "r2": r2,
+}))
+'''
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "LOG_DIR": str(tmp_path), "LOG_TO_GCP": "false"},
+    )
+    assert done.returncode == 0, done.stdout[-1000:] + "\n" + done.stderr[-2000:]
+    res = json.loads(done.stdout.strip().splitlines()[-1])
+    assert res["launch_ms"] < 200
+    assert res["offline_tokens"] == 2
+    assert res["r1"] == "back online"
+    assert res["tokens_after_warmup"] == 1
+    assert res["tokens_after_question"] == 1       # first question reused the pre-fetched token
+    assert res["r2"] == "back online"
+
