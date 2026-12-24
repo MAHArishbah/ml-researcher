@@ -439,3 +439,52 @@ def test_ingest_skips_a_stuck_or_crashing_pdf(helper, monkeypatch, tmp_path, cap
     assert was == now and "A picture of" in str(now)
     todo = ingest.plan(ingest.discover({"roots": [str(notes)]}) | {"roots": [str(notes)]})["todo"]
     assert sorted(Path(f["path"]).name for f in todo) == ["crash.pdf", "stuck.pdf"]    # not marked as indexed
+
+
+def test_crashing_pdf_on_used_helper_is_tried_only_once(helper, monkeypatch, tmp_path):
+    ok, crash = tmp_path / "ok.pdf", tmp_path / "crash.pdf"
+    ok.write_bytes(_pdf(1))
+    crash.write_bytes(_pdf(1) + b"\n%crash")
+    starts = []
+    _helpers_first_run(monkeypatch, "import os, pymupdf; read = pymupdf.open; "
+                                    "pymupdf.open = lambda p, *a, **k: os.kill(os.getpid(), 9) "
+                                    "if (isinstance(p, (str, os.PathLike)) and b'%crash' in open(p, 'rb').read()) "
+                                    "else read(p, *a, **k)")
+    popen = pdfworker.subprocess.Popen
+    monkeypatch.setattr(pdfworker.subprocess, "Popen", lambda *a, **k: starts.append(1) or popen(*a, **k))
+    assert readers.pdf_page_count(ok) == 1 and len(starts) == 1
+    with pytest.raises(pdfworker.HelperDied):
+        readers.pdf_page_count(crash)
+    assert len(starts) == 1 and not helper._free and not helper._busy
+
+
+def test_helper_killed_while_idle_then_good_pdf_reads_normally(helper, tmp_path):
+    p = tmp_path / "ok.pdf"
+    p.write_bytes(_pdf(2))
+    assert readers.pdf_page_count(p) == 2
+    first = helper._free[0].proc
+    first.kill()
+    first.wait(timeout=10)
+    assert readers.pdf_page_count(p) == 2
+    assert len(helper._free) == 1 and helper._free[0].proc.pid != first.pid
+
+
+def test_idle_exit_at_same_moment_as_request_still_works(helper, monkeypatch, tmp_path):
+    p = tmp_path / "ok.pdf"
+    p.write_bytes(_pdf(2))
+    assert readers.pdf_page_count(p) == 2
+    first = helper._free[0]
+    first_pid = first.proc.pid
+    real_send = pdfworker._send
+
+    def send_as_idle_exits(pipe, msg):
+        if pipe is first.proc.stdin:
+            first.proc.stdin.close()         # helper receives EOF -> exits cleanly with code 0 right now
+            first.proc.wait(timeout=10)
+            raise BrokenPipeError("idle exit race")
+        return real_send(pipe, msg)
+
+    monkeypatch.setattr(pdfworker, "_send", send_as_idle_exits)
+    assert readers.pdf_page_count(p) == 2
+    assert len(helper._free) == 1 and helper._free[0].proc.pid != first_pid
+

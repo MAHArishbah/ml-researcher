@@ -137,13 +137,13 @@ class _Helper:
                 raise HelperDied(f"the PDF reader needed over {config.PDF_MEMORY_MB:,} MB of memory for this file "
                                  "(PDF_MEMORY_MB in .env sets this limit)")
 
-    def _was_stuck(self) -> bool:
+    def _exit_code(self) -> int | None:
         with contextlib.suppress(subprocess.TimeoutExpired):
-            return self.proc.wait(5) == -signal.SIGALRM
-        return False
+            return self.proc.wait(5)
+        return None
 
     def call(self, name: str, args: tuple, kwargs: dict, caption):
-        """Raises EOFError if the helper was already gone (it had been idle too long): nothing was done yet."""
+        """Raises EOFError if the helper exited cleanly while idle (exit code 0): nothing was done yet."""
         heard = False
         try:
             _send(self.proc.stdin, [name, args, kwargs])
@@ -167,9 +167,10 @@ class _Helper:
         except (EOFError, OSError) as e:
             if _closing:
                 raise RuntimeError("the app is closing") from e
-            if self._was_stuck():            # it would be again: don't try another helper
+            code = self._exit_code()
+            if code == -signal.SIGALRM:      # it would be again: don't try another helper
                 raise HelperDied(f"the PDF reader got stuck on this file (over {PAGE_SECONDS} s on one page)") from e
-            if self.used and not heard:
+            if self.used and not heard and code == 0:
                 raise EOFError from e
             raise HelperDied("the PDF reader stopped unexpectedly") from e
 
@@ -188,14 +189,25 @@ class _CaptionFailed(Exception):
 
 def _call(name: str, args: tuple, kwargs: dict, caption):
     while True:
+        dead = []
         with _lock:
             if _closing:
                 raise RuntimeError("the app is closing")
-            try:
-                helper = _free.pop() if _free else _Helper()
-            except OSError as e:             # e.g. too many processes: read it here instead, as without the helper
-                raise _CantStart from e
+            helper = None
+            while _free:
+                cand = _free.pop()
+                if cand.proc.poll() is None:
+                    helper = cand
+                    break
+                dead.append(cand)
+            if helper is None:
+                try:
+                    helper = _Helper()
+                except OSError as e:         # e.g. too many processes: read it here instead, as without the helper
+                    raise _CantStart from e
             _busy.add(helper)
+        for old in dead:
+            old.close()
         keep = False
         try:
             result = helper.call(name, args, kwargs, caption)
