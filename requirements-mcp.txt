@@ -1,0 +1,3 @@
+# Optional: use Residual's searches from Claude Desktop, Claude Code or Antigravity (python -m ml_researcher.mcp_server)
+-r requirements.txt
+mcp==2.4.1
