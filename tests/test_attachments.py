@@ -4,6 +4,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -134,6 +135,22 @@ def test_legacy_doc_and_ppt_via_libreoffice(doc_env, tmp_path):
 
     assert "Kronecker-factored curvature" in doc_env.extract_document(doc_meta)
     assert "Variational lower bound ELBO" in doc_env.extract_document(ppt_meta)
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+@pytest.mark.parametrize("memory_mb, timeout, why", [(150, 60, "needed over 150 MB"), (0, 1, "got stuck")])
+def test_a_greedy_or_stuck_converter_is_ended_with_its_children(tmp_path, monkeypatch, memory_mb, timeout, why):
+    from ml_researcher import readers
+    monkeypatch.setattr(readers.config, "PDF_MEMORY_MB", memory_mb)
+    pid = tmp_path / "pid"
+    child = f"import os,time; open({str(pid)!r},'w').write(str(os.getpid())); x = b'x' * 300_000_000; time.sleep(60)"
+    with pytest.raises(RuntimeError, match=why):               # like soffice: a script whose child does the work
+        readers._run_converter(["sh", "-c", f'{sys.executable} -c "{child}"; true'], timeout)
+    state = Path(f"/proc/{pid.read_text()}/stat")
+    deadline = time.monotonic() + 5
+    while state.exists() and state.read_text().split()[2] != "Z" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not state.exists() or state.read_text().split()[2] == "Z"
 
 
 def test_validation_rejects_bad_encrypted_empty_and_sanitizes_filenames(doc_env, monkeypatch):

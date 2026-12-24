@@ -69,17 +69,26 @@ def _resolve(redirect: str) -> str | None:
         with requests.get(redirect, allow_redirects=False, stream=True, timeout=10) as r:
             loc = r.headers.get("Location") if r.status_code in (301, 302, 303, 307, 308) else None
             return loc if (loc and _has_nonroot_path(loc)) else None
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
         return None
 
 
+_PLAIN_HOST = re.compile(r"[a-z0-9.-]+")
+
+
 def _host(url: str) -> str:
-    return urlparse(url).netloc.lower().removeprefix("www.")
+    """The site of a link, or "" unless it is a plain host name: a backslash or user@ in it makes a browser open
+    another site than the one urlparse sees."""
+    try:
+        host = urlparse(url).netloc.lower()
+    except ValueError:
+        return ""
+    return host.removeprefix("www.") if _PLAIN_HOST.fullmatch(host) else ""
 
 
 def _allowed(url: str, domains: set) -> bool:
     host = _host(url)
-    return urlparse(url).scheme == "https" and any(host == d or host.endswith("." + d) for d in domains)
+    return bool(host) and urlparse(url).scheme == "https" and any(host == d or host.endswith("." + d) for d in domains)
 
 
 def _openreview_note(url: str) -> dict | None:

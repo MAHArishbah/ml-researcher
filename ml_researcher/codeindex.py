@@ -90,16 +90,18 @@ def redact(text: str, keep_lines: bool = False) -> tuple[str, int]:
 
 # ---------- walking ----------
 def _list_dir(folder: str) -> tuple[list, list]:
-    """(subfolders to visit, code files) of one folder; like os.walk, linked folders are not followed and an
-    unreadable folder counts as empty."""
+    """(subfolders to visit, code files) of one folder. Links are not followed, to folders or to files: one in a cloned
+    repo could point at a private file elsewhere. An unreadable folder counts as empty."""
     folders, files = [], []
     try:
         with os.scandir(folder) as entries:
             for e in entries:
                 p = Path(e.path)
                 try:
+                    if e.is_symlink():
+                        continue
                     if e.is_dir():
-                        if not (e.is_symlink() or e.name in SKIP_DIRS or e.name.startswith(".")
+                        if not (e.name in SKIP_DIRS or e.name.startswith(".")
                                 or "site-packages" in e.name):
                             folders.append(e.path)
                     elif (p.suffix.lower() in CODE_EXTS and not is_secret_file(p) and not e.name.startswith("~$")

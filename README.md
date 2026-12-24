@@ -122,7 +122,7 @@ LOG_TO_GCP=true                          # optional, see Monitoring
 | `EMBED_WORKERS` | `4` | parallel embedding calls per file |
 | `EMBED_BATCH` | `64` | chunks sent per embedding request. `gemini-embedding-2` doesn't support batches (it returns one vector for the whole list); the first such reply switches the run to one chunk per request, at the cost of one wasted request |
 | `FILE_WORKERS` | `2` | files indexed in parallel |
-| `PDF_MEMORY_MB` | `2048` | memory the separate process that reads a PDF may use (each of them; `0` = no limit). A file that needs more fails with an error that says so, like one that keeps it busy for over 180 s on one page |
+| `PDF_MEMORY_MB` | `2048` | memory the separate process that reads a PDF may use (each of them; `0` = no limit); also the limit for converting an old `.doc` or `.ppt`. A file that needs more fails with an error that says so, like one that keeps it busy for over 180 s on one page |
 | `HYBRID_SEARCH` | `true` | combine BM25 keyword search with vector search |
 | `HNSW_EF_SEARCH` | `100` | Chroma search breadth |
 | `MULTI_QUERY` | `0` | extra rewordings per notes search (see Retrieval upgrades) |

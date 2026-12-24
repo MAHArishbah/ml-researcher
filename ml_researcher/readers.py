@@ -6,12 +6,15 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import config
 from .lazy import lazy
 from .pdfworker import in_helper, working
 from .vision import caption, prepare
@@ -59,18 +62,20 @@ def to_wsl_path(raw: str) -> Path:
 
 
 def _list_dir(folder: str) -> tuple[list, list]:
-    """(subfolders to visit, supported files) of one folder; like os.walk, linked folders are not followed and an
-    unreadable folder counts as empty."""
+    """(subfolders to visit, supported files) of one folder. Links are not followed, to folders or to files: one in a
+    downloaded folder could point at a private file elsewhere. An unreadable folder counts as empty."""
     folders, files = [], []
     try:
         with os.scandir(folder) as entries:
             for e in entries:
+                if e.is_symlink():
+                    continue
                 try:
                     is_dir = e.is_dir()
                 except OSError:
                     is_dir = False
                 if is_dir:
-                    if e.name not in SKIP_DIRS and not e.name.startswith(".") and not e.is_symlink():
+                    if e.name not in SKIP_DIRS and not e.name.startswith("."):
                         folders.append(e.path)
                 elif Path(e.name).suffix.lower() in EXTS and not e.name.startswith("~$"):  # ~$ = Office lock files
                     files.append(Path(e.path))
@@ -500,18 +505,65 @@ def markdown_sections(text: str) -> list[tuple[str, str]]:
     return out or [("", text)]
 
 
+def _group_memory_mb(group: int) -> float:
+    """Memory in use by every process of a group, swapped-out parts included (0 on a system without /proc)."""
+    total = 0
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        with contextlib.suppress(OSError, ValueError, IndexError):         # it has just ended
+            if int(stat.read_text(errors="replace").rpartition(")")[2].split()[2]) == group:
+                status = (stat.parent / "status").read_text(errors="replace")
+                total += sum(map(int, re.findall(r"^Vm(?:RSS|Swap):\s*(\d+) kB", status, re.M)))
+    return total / 1024
+
+
+def _run_converter(cmd: list, timeout: float) -> tuple[int, str]:
+    """(exit code, output) of a program that opens an old Office file. The file can be damaged or malicious, so the
+    program and all it started end with this call, or once they need more memory than one PDF may (PDF_MEMORY_MB)."""
+    name = Path(cmd[0]).name
+    end = time.monotonic() + timeout
+    with tempfile.TemporaryFile() as out:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        try:
+            while True:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(0.1)
+                    break
+                if 0 < config.PDF_MEMORY_MB < _group_memory_mb(proc.pid):
+                    raise RuntimeError(f"{name} needed over {config.PDF_MEMORY_MB:,} MB of memory for this file "
+                                       "(PDF_MEMORY_MB in .env sets this limit)")
+                if time.monotonic() > end:
+                    raise RuntimeError(f"{name} got stuck on this file (over {timeout:.0f} s)")
+        finally:
+            if hasattr(os, "killpg"):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)       # soffice is a script: the real work is in its children
+            elif proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        out.seek(0)
+        return proc.returncode, out.read().decode("utf-8", errors="ignore")
+
+
+def _convert_office(p: Path, to: str, folder: str) -> Path:
+    """Convert an old Office file with LibreOffice, with its own settings folder: otherwise a LibreOffice that is
+    already open would do the work, outside the limits."""
+    code, _ = _run_converter(["soffice", f"-env:UserInstallation={(Path(folder) / 'profile').as_uri()}", "--headless",
+                              "--convert-to", to, "--outdir", folder, str(p)], timeout=300)
+    if code:
+        raise RuntimeError(f"LibreOffice could not convert this file (exit code {code})")
+    return Path(folder) / f"{p.stem}.{to}"
+
+
 def _read_legacy_doc(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
     """Read legacy .doc via antiword, falling back to headless LibreOffice (.doc -> .docx) if needed."""
     if shutil.which("antiword"):
-        res = subprocess.run(["antiword", str(p)], capture_output=True, timeout=120,
-                             encoding="utf-8", errors="ignore")
-        if res.returncode == 0 and res.stdout.strip():
-            return markdown_sections(res.stdout)
+        code, text = _run_converter(["antiword", str(p)], timeout=120)
+        if code == 0 and text.strip():
+            return markdown_sections(text)
     if shutil.which("soffice"):
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["soffice", "--headless", "--convert-to", "docx", "--outdir", tmp, str(p)],
-                           check=True, capture_output=True, timeout=300)
-            converted = Path(tmp) / (p.stem + ".docx")
+            converted = _convert_office(p, "docx", tmp)
             if converted.exists():
                 return _docx_sections(converted, max_vision_pages=max_vision_pages)
     if not shutil.which("antiword") and not shutil.which("soffice"):
@@ -618,9 +670,7 @@ def read_sections(p: Path, max_vision_pages: int | None = None,
             if not shutil.which("soffice"):
                 raise RuntimeError("LibreOffice not installed (sudo apt-get install libreoffice-impress)")
             with tempfile.TemporaryDirectory() as tmp:
-                subprocess.run(["soffice", "--headless", "--convert-to", "pptx", "--outdir", tmp, str(p)],
-                               check=True, capture_output=True, timeout=300)
-                return read_sections(Path(tmp) / (p.stem + ".pptx"), max_vision_pages=max_vision_pages)
+                return read_sections(_convert_office(p, "pptx", tmp), max_vision_pages=max_vision_pages)
         return _pptx_sections(p, max_vision_pages=max_vision_pages)
     if s == ".doc":
         return _read_legacy_doc(p, max_vision_pages=max_vision_pages)

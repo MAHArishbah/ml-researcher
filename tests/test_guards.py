@@ -102,3 +102,10 @@ def test_filter_urls_turns_an_allowed_image_into_a_link():
 def test_filter_urls_leaves_code_and_relative_links_alone():
     text = "`f[i](x)` and vec![1](2), a[0](//) [local](docs/a.md) [top](#top)\n[paper](https://arxiv.org/abs/1 \"t\")"
     assert filter_urls(text, ["https://arxiv.org/abs/1"]) == (text, [])
+
+
+@pytest.mark.parametrize("url", ["https://evil.example\\.arxiv.org/x", "https://me@sub.arxiv.org/x",
+                                 "https://evil.example\uff0f.arxiv.org/x", "https://[arxiv.org/x"])
+def test_websearch_refuses_malformed_hosts(url):
+    assert not websearch._allowed(url, {"arxiv.org"})
+    assert websearch._allowed("https://www.arxiv.org/abs/1", {"arxiv.org"})

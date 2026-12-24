@@ -1,17 +1,18 @@
-"""The parallel notes listing finds the same files in the same order as os.walk did."""
+"""The parallel notes listing finds the same files in the same order as os.walk, links left out."""
 import os
 from pathlib import Path
 
 import pytest
 
-from ml_researcher import ingest, readers
+from ml_researcher import codeindex, ingest, readers
 
 
 def _one_by_one(root):
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in readers.SKIP_DIRS and not d.startswith(".")]
         for f in filenames:
-            if Path(f).suffix.lower() in readers.EXTS and not f.startswith("~$"):
+            if Path(f).suffix.lower() in readers.EXTS and not f.startswith("~$") \
+                    and not os.path.islink(os.path.join(dirpath, f)):
                 yield Path(dirpath) / f
 
 
@@ -36,8 +37,14 @@ def notes(tmp_path):
 
 def test_same_files_in_the_same_order(notes):
     got = list(readers.walk(notes))
-    assert got == list(_one_by_one(notes)) and len(got) >= 8
+    assert got == list(_one_by_one(notes)) and len(got) == 7
     assert list(readers.walk(notes / "missing")) == []
+
+
+@pytest.mark.parametrize("walk", [readers.walk, codeindex.walk])
+def test_links_are_never_followed(notes, walk):
+    names = {p.name for p in walk(notes)}
+    assert "top.md" in names and not names & {"linked_file.md", "linked.md", "broken.md"}
 
 
 def test_a_file_that_is_gone_is_left_out(notes, monkeypatch):
