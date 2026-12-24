@@ -29,13 +29,14 @@ def test_libraries_are_set_aside_after_loading(monkeypatch):
                               freeze=lambda: (calls.append("freeze"), done.set()))
     model = NoCredentials()
     scope = {"threading": threading, "contextlib": contextlib, "gc": fake_gc,
+             "remember_loaded_modules": lambda: calls.append("remember"),
              "importlib": SimpleNamespace(import_module=load),
              "llm": SimpleNamespace(FAST_LLM=model, MAIN_LLM=model, RESEARCH_LLM=model)}
     exec(compile(ast.Module([fn], []), str(PAGE), "exec"), scope)
     now = scope["load_libraries"]()
     now.set()
     assert done.wait(5)
-    assert calls[-2:] == ["collect", "freeze"] and calls.count("freeze") == 1
+    assert calls[-3:] == ["remember", "collect", "freeze"] and calls.count("freeze") == 1
     assert calls.count("model") == 3 and "import" in calls
 
 

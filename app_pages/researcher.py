@@ -14,6 +14,7 @@ import streamlit as st
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from app_pages.module_check import remember_loaded_modules
 from app_pages.shared import backend, list_threads
 from ml_researcher import (
     attachments,
@@ -206,6 +207,7 @@ def load_libraries() -> threading.Event:
 
     def load():
         now.wait(2)
+        remember_loaded_modules()                      # a click while this loads then only looks up the new ones
         for name in ("google.genai", "langchain.chat_models", "langchain_google_genai", "chromadb",
                      "ml_researcher.agents"):
             with contextlib.suppress(Exception):
@@ -213,6 +215,7 @@ def load_libraries() -> threading.Event:
         for model in (llm.FAST_LLM, llm.MAIN_LLM, llm.RESEARCH_LLM):
             with contextlib.suppress(Exception):       # e.g. no credentials: the first question reports it
                 _ = model.bound                        # build the client; no request is sent
+        remember_loaded_modules()                      # and the first click after it has nothing to look up
         # Streamlit runs a full garbage collection after every click. Set the loaded libraries (about 60,000
         # functions and classes that stay until the app closes) aside, so it only looks at what came later.
         gc.collect()
