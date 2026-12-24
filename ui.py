@@ -48,4 +48,6 @@ st.html(
     "</div>"
 )
 
+if pg.title == "Researcher":                 # once per app process, after the logo and sidebar are drawn
+    import app_pages.first_load  # noqa: F401
 pg.run()
