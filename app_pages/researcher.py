@@ -90,7 +90,9 @@ class StoppableSaver(SqliteSaver):
 def running() -> dict:
     """Conversations with a turn in progress, shared by every tab and session of this app. Two turns on one
     conversation both start from the same checkpoint and the later save drops the other's reply."""
-    return {"threads": {}, "lock": threading.Lock()}         # conversation -> token of the turn holding it
+    idle = threading.Event()
+    idle.set()
+    return {"threads": {}, "lock": threading.Lock(), "idle": idle}   # conversation -> token; idle when empty
 
 
 def release(thread_id: str, token: object) -> None:
@@ -99,6 +101,8 @@ def release(thread_id: str, token: object) -> None:
     with reg["lock"]:
         if reg["threads"].get(thread_id) is token:
             del reg["threads"][thread_id]
+            if not reg["threads"]:
+                reg["idle"].set()
 
 
 def starred_threads(saver) -> set:
@@ -204,6 +208,8 @@ def load_libraries() -> threading.Event:
     Streamlit checks every loaded module as the page finishes and the two slow each other down; set() the returned
     event to start at once."""
     now = threading.Event()
+    get_reg = globals().get("running")
+    reg = get_reg() if callable(get_reg) else None
 
     def load():
         now.wait(2)
@@ -221,8 +227,22 @@ def load_libraries() -> threading.Event:
         remember_loaded_modules()                      # and the first click after it has nothing to look up
         # Streamlit runs a full garbage collection after every click. Set the loaded libraries (about 60,000
         # functions and classes that stay until the app closes) aside, so it only looks at what came later.
-        gc.collect()
-        gc.freeze()
+        # Only freeze when no answer is running in any session, so active turn objects are never frozen.
+        if reg is not None:
+            while True:
+                with reg["lock"]:
+                    if not reg["threads"]:
+                        gc.collect()
+                        gc.freeze()
+                        break
+                    idle = reg.get("idle")
+                if idle is not None:
+                    idle.wait()
+                else:
+                    threading.Event().wait(0.05)
+        else:
+            gc.collect()
+            gc.freeze()
     threading.Thread(target=load, daemon=True).start()
     return now
 
@@ -1102,6 +1122,7 @@ def _submit_prompt(prompt: str, uploaded_files=(), photo=None) -> None:
         refused = thread in reg["threads"]
         if not refused:
             reg["threads"][thread] = token
+            reg["idle"].clear()
     if refused:
         st.session_state.turn_refused = True
         st.session_state.restore_prompt = prompt
