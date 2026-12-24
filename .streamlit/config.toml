@@ -1,0 +1,4 @@
+[server]
+# The app has no login, so only this computer can open it. To open it from another device on a network you trust:
+#   python start.py --server.address 0.0.0.0
+address = "localhost"

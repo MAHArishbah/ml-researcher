@@ -79,3 +79,16 @@ def test_waiting_for_the_server_never_takes_longer_than_said(monkeypatch):
     start.wait_for_server(15)
     assert len(given) == 4 and all(0 < left <= 15 - 4 * n for n, left in enumerate(given))
     assert clock.now <= 115.1
+
+
+def test_only_this_computer_can_open_the_app_by_default(tmp_path, monkeypatch):
+    from streamlit import config
+    monkeypatch.chdir(tmp_path)                         # must not depend on the folder it is started from
+    monkeypatch.delenv("STREAMLIT_SERVER_ADDRESS", raising=False)
+    monkeypatch.setattr(config, "_main_script_path", str(start.UI))
+    before = config.get_config_options()
+    try:
+        assert config.get_config_options(True, {})["server.address"].value == "localhost"
+        assert config.get_config_options(True, {"server.address": "0.0.0.0"})["server.address"].value == "0.0.0.0"
+    finally:
+        config._config_options = before
