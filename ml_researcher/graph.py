@@ -683,7 +683,18 @@ def _source_hits(result) -> list:
     return out
 
 
-def run_researcher(agent, topic: str, query: str) -> tuple[str, list, list, list, list]:
+_BEARER_RE = re.compile(r"(?i)\b(bearer|authorization)\s*[:=]?\s*[^\s,;\"']{6,}")
+
+
+def _clean_error(e: Exception, limit: int = 300) -> str:
+    """Shortened error text with secrets and bearer tokens removed, safe for logs."""
+    from .codeindex import redact
+    text, _ = redact(str(e))
+    text = _BEARER_RE.sub(lambda m: f"{m[1]} <redacted>", text)
+    return " ".join(text.split())[:limit]
+
+
+def run_researcher(agent, topic: str, query: str, source: str = "") -> tuple[str, list, list, list, list]:
     """(report text, hashes of the non-empty raw tool results it saw, URLs those results contained,
     names of the tools it actually ran, note/code passages it saw)."""
     task = f"Topic: {topic}\nSuggested query: {query}"
@@ -691,6 +702,10 @@ def run_researcher(agent, topic: str, query: str) -> tuple[str, list, list, list
         out = agent.invoke({"messages": [HumanMessage(task)], "task": task, "attempts": [], "repeats": 0,
                             "stop": False}, {"recursion_limit": RESEARCHER_RECURSION})
     except Exception as e:                                         # incl. GraphRecursionError (backstop)
+        err_type, err_text = type(e).__name__, _clean_error(e)
+        log.warning("researcher %s failed (%s): %s", source or "unknown", err_type, err_text,
+                    extra={"json_fields": {"event": "researcher_error", "source": source or None,
+                                           "error_type": err_type, "error": err_text}})
         return f"(no results: {e})", [], [], [], []
     attempts = out.get("attempts", [])
     return (text_of(out["messages"][-1]), [a["result"] for a in attempts if not a["empty"]],
@@ -702,7 +717,8 @@ def researcher_node(source: str):
     agent, plan_key, out_key = SOURCES[source]
 
     def node(state: ResearchState) -> dict:
-        text, keys, urls, calls, hits = run_researcher(agent, state["topic"], state["search_plan"][plan_key])
+        text, keys, urls, calls, hits = run_researcher(agent, state["topic"], state["search_plan"][plan_key],
+                                                       source=source)
         return {out_key: text, "result_keys": keys, "allowed_urls": urls, "tool_calls": calls, "source_hits": hits}
     return node
 
@@ -874,7 +890,8 @@ def followup(task: dict) -> dict:
         _log_tool("python_check", {"task": task["query"]},
                   {"status": "error" if text.startswith("(no results") else "ok", "message": text[:300]}, t0)
     else:
-        text, keys, urls, calls, hits = run_researcher(SOURCES[task["source"]][0], task["topic"], task["query"])
+        text, keys, urls, calls, hits = run_researcher(SOURCES[task["source"]][0], task["topic"], task["query"],
+                                                       source=task["source"])
     entry = {k: task[k] for k in ("source", "query", "reason", "key", "round")}
     return {"followups": [{**entry, "text": text, "result_keys": keys}], "allowed_urls": urls, "tool_calls": calls,
             "source_hits": hits}

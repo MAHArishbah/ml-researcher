@@ -7,6 +7,7 @@ Each index has its own BM25 keyword index, so code and notes never compete for t
 """
 import contextlib
 import hashlib
+import logging
 import threading
 import time
 from pathlib import Path
@@ -28,8 +29,10 @@ from .config import (
 from .context import doc_summary, embed_text
 from .embeddings import embed, embed_batch
 from .hybrid import KeywordIndex, rrf, tokenize
+from .llm import auth_wait_s
 from .readers import read_sections, section_chunks
 
+log = logging.getLogger("ml_researcher.store_chroma")
 GET_PAGE = 5000                   # one unpaged get() fails past ~32k chunks (SQLite "too many SQL variables")
 EXTRA_FIELDS = ("symbol", "line", "lang", "rel_path")   # optional per-chunk metadata (code index) returned by search
 _client, _client_lock = None, threading.Lock()
@@ -171,16 +174,26 @@ class ChromaIndex:
         the fusion, and the reranker still judges against the original query.
         neighbors: the best `neighbors` hits also get the chunks just before and after them (see with_neighbors).
         HYBRID / RERANK are read from this module on every call (the eval switches them)."""
+        t_total = time.monotonic()
+        auth_s = embed_s = index_load_s = keyword_s = rerank_s = 0.0
+        t0 = time.monotonic()
         col = self.collection()
         ext = file_type.lower().lstrip(".")
         use_rerank = RERANK and reranker.available()
         n_cands = max(top_k, RERANK_CANDIDATES) if use_rerank else top_k
         pool = min(max(n_cands * 2, 20), col.count())              # candidates per retriever before fusion
+        index_load_s += time.monotonic() - t0
         if pool == 0:
+            self._log_search(0, auth_s, embed_s, index_load_s, keyword_s, rerank_s, time.monotonic() - t_total)
             return []
         rankings, lookup, sims, kw_ids = [], {}, {}, []
         for n, q in enumerate((query, *alternates)):
-            res = col.query(query_embeddings=[embed(q, kind="query").tolist()],
+            a0, te = auth_wait_s(), time.monotonic()
+            q_vec = embed(q, kind="query").tolist()
+            a_delta = auth_wait_s() - a0
+            auth_s += a_delta
+            embed_s += max(0.0, (time.monotonic() - te) - a_delta)
+            res = col.query(query_embeddings=[q_vec],
                             n_results=pool, where={"ext": ext} if ext else None,
                             include=["documents", "metadatas", "distances"])
             ids = res["ids"][0]
@@ -189,11 +202,15 @@ class ChromaIndex:
             if n == 0:                                              # similarity to the user's own wording
                 sims = {i: round(1 - dist, 3) for i, dist in zip(ids, res["distances"][0], strict=True)}
             if HYBRID:
+                tk0 = time.monotonic()
                 kw, exts = self.keyword_index()
+                index_load_s += time.monotonic() - tk0
+                tk1 = time.monotonic()
                 # with a file type, rank the whole index THEN filter (BM25 scores every chunk anyway): filtering
                 # only the global top `pool` came back empty whenever other file types filled it
                 ranked_kw = kw.top(q, len(kw.ids) if ext else pool)
                 q_kw = [i for i in ranked_kw if not ext or exts.get(i) == ext][:pool]
+                keyword_s += time.monotonic() - tk1
                 rankings.append(q_kw)
                 kw_ids += q_kw
         ranked = (rrf(rankings) if len(rankings) > 1 else rankings[0])[:n_cands]
@@ -205,7 +222,9 @@ class ChromaIndex:
 
         scores = {}
         if use_rerank and len(ranked) > 1:
+            tr0 = time.monotonic()
             order = reranker.rerank(query, [f"{lookup[i][1]['name']}\n{lookup[i][0]}" for i in ranked], top_k)
+            rerank_s += time.monotonic() - tr0
             if order:
                 scores = {ranked[j]: s for j, s in order}
                 ranked = [ranked[j] for j, _ in order]
@@ -216,7 +235,25 @@ class ChromaIndex:
                  **{f: lookup[i][1][f] for f in EXTRA_FIELDS if f in lookup[i][1]},
                  "vector_similarity": sims.get(i), "keyword_hit": i in kw_set, "rerank_score": scores.get(i),
                  "text": lookup[i][0]} for i in ranked]
-        return self.with_neighbors(hits, neighbors) if neighbors else hits
+        out = self.with_neighbors(hits, neighbors) if neighbors else hits
+        self._log_search(len(out), auth_s, embed_s, index_load_s, keyword_s, rerank_s, time.monotonic() - t_total)
+        return out
+
+    def _log_search(self, hits: int, auth_s: float, embed_s: float, index_load_s: float,
+                    keyword_s: float, rerank_s: float, total_s: float) -> None:
+        ms = lambda s: round(s * 1000)
+        fields = {
+            "event": "notes_search" if self.name.startswith("ml_notes") else "index_search",
+            "index": self.name, "hits": hits,
+            "auth_ms": ms(auth_s), "embed_ms": ms(embed_s), "index_load_ms": ms(index_load_s),
+            "keyword_ms": ms(keyword_s), "rerank_ms": ms(rerank_s), "total_ms": ms(total_s),
+        }
+        log.info(
+            "search %s hits=%d auth_ms=%d embed_ms=%d index_load_ms=%d keyword_ms=%d rerank_ms=%d total_ms=%d",
+            self.name, hits, fields["auth_ms"], fields["embed_ms"], fields["index_load_ms"],
+            fields["keyword_ms"], fields["rerank_ms"], fields["total_ms"],
+            extra={"json_fields": fields},
+        )
 
     def with_neighbors(self, hits: list, n: int) -> list:
         """Small-to-big: search matched small chunks, but the best n hits are returned with the chunk before and
