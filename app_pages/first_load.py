@@ -12,9 +12,9 @@ import importlib
 # What the page imports, in its own order (tests/test_first_load.py compares them), and the graph that backend() builds
 FIRST_PAGE = ("app_pages.shared", "langchain_core.messages", "langgraph.checkpoint.sqlite",
               *(f"ml_researcher.{m}" for m in (
-                  "attachments", "audit", "conversations", "export", "llm", "memory", "pdfworker", "readers", "sources",
-                  "stt", "study", "tools", "vectordb", "config", "guards", "logging_config", "render", "runner",
-                  "vision", "graph")))
+                  "attachments", "audit", "conversations", "export", "llm", "memory", "readers", "sources", "stt",
+                  "study", "tools", "vectordb", "config", "guards", "logging_config", "render", "runner", "vision",
+                  "graph")))
 
 gc.disable()
 try:

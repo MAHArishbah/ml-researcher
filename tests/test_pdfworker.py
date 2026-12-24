@@ -13,7 +13,7 @@ import numpy as np
 import pymupdf
 import pytest
 
-from ml_researcher import attachments, ingest, pdfworker, readers, store_chroma
+from ml_researcher import attachments, chat, ingest, jobs, pdfworker, readers, store_chroma
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -256,6 +256,39 @@ def test_the_upload_check_says_that_the_reader_got_stuck(monkeypatch):
     monkeypatch.setattr(readers, "check_pdf", check)
     with pytest.raises(ValueError, match=r"^the PDF reader got stuck on this file$"):
         attachments.validate_document(b"%PDF", "pdf")
+
+
+def test_jobs_switch_the_helper_on(monkeypatch, tmp_path):
+    events = []
+    monkeypatch.setattr(pdfworker, "use", lambda: events.append("helper on"))
+    monkeypatch.setattr(jobs, "setup_logging", lambda app: None)
+    monkeypatch.setattr(jobs.ratelimit, "batch_mode", lambda: None)
+    monkeypatch.setattr(jobs, "run_job", lambda job_id, conn: events.append(job_id))
+    monkeypatch.setattr(sys, "argv", ["jobs", "run", "job1", "--db", str(tmp_path / "jobs.sqlite")])
+    jobs.main()
+    assert events == ["helper on", "job1"]
+
+
+def test_the_terminal_chat_goes_on_after_a_pdf_that_ends_the_reader(monkeypatch, tmp_path, uploads, capsys):
+    p = tmp_path / "stuck.pdf"
+    p.write_bytes(_pdf(1))
+    events, typed = [], iter([f"/file {p} what is it?", "/remember", "/quit"])
+
+    def read(path, **kwargs):
+        events.append(path.name)
+        raise pdfworker.HelperDied("the PDF reader got stuck on this file")
+    monkeypatch.setattr(pdfworker, "use", lambda: events.append("helper on"))
+    monkeypatch.setattr(readers, "read_sections", read)
+    monkeypatch.setattr(chat, "setup_logging", lambda app: None)
+    monkeypatch.setattr(chat, "CHECKPOINT_DB", tmp_path / "chat.sqlite")
+    monkeypatch.setattr(chat.memory, "command", lambda text: f"answer to {text}")
+    monkeypatch.setattr("builtins.input", lambda prompt: next(typed))
+    monkeypatch.setattr(sys, "argv", ["chat"])
+    chat.main()
+    assert events == ["helper on", "stuck.pdf"]
+    out = capsys.readouterr().out
+    assert "error: 'stuck.pdf': the PDF reader got stuck on this file\n" in out
+    assert out.index("answer to /remember") > out.index("error:")
 
 
 def test_save_to_notes_does_not_leave_a_pdf_that_ends_the_reader(uploads, tmp_path):

@@ -9,12 +9,14 @@ from pathlib import Path
 import streamlit as st
 
 from app_pages.shared import page_tab_title, theme_toggle
+from ml_researcher import pdfworker
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 LOGO_DARK = ASSETS_DIR / "residual_logo.svg"
 LOGO_LIGHT = ASSETS_DIR / "residual_logo_light.svg"
 LOGO_ICON = ASSETS_DIR / "residual_icon.svg"
 
+pdfworker.use()                              # every page reads PDFs outside this process
 
 pg = st.navigation([
     st.Page("app_pages/researcher.py", title="Researcher", icon="🔬", default=True),

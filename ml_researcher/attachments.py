@@ -217,7 +217,10 @@ def extract_document(item: dict | str | Path, max_vision_pages: int | None = CHA
             return hit
 
     # repair_garbled: chat uploads only (bounded by max_vision_pages); notes indexing never adds those vision calls
-    sections = readers.read_sections(path, max_vision_pages=max_vision_pages, repair_garbled=True)
+    try:
+        sections = readers.read_sections(path, max_vision_pages=max_vision_pages, repair_garbled=True)
+    except pdfworker.HelperDied as e:
+        raise pdfworker.HelperDied(f"'{name}': {e}") from e         # a turn or an agent can have several files
     formatted = []
     for sec, body in sections:
         body = body.strip()

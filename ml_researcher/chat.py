@@ -5,7 +5,7 @@ import sqlite3
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from . import memory
+from . import memory, pdfworker
 from .attachments import DOC_TYPES, is_document_name
 from .config import CHECKPOINT_DB, SQLITE_TIMEOUT_S, concurrent_pragmas, private_dir
 from .graph import build_graph
@@ -45,6 +45,7 @@ def main():
     ap.add_argument("--thread", default="default", help="conversation id; reuse it to continue later")
     args = ap.parse_args()
     setup_logging(app="chat")
+    pdfworker.use()                              # a PDF that never ends or crashes the reader fails alone
 
     private_dir(CHECKPOINT_DB.parent)
     conn = concurrent_pragmas(sqlite3.connect(str(CHECKPOINT_DB), check_same_thread=False, timeout=SQLITE_TIMEOUT_S))

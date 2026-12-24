@@ -17,7 +17,7 @@ from typing import Literal
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from . import attachments, guards, study, tools, urlreader, websearch
+from . import attachments, guards, pdfworker, study, tools, urlreader, websearch
 from . import graph as g
 from .budget import fit_sections as _fit_sections
 from .llm import MAIN_LLM, structured, text_of
@@ -141,6 +141,18 @@ def _pick_paper(papers: list[dict], topic: str) -> int:
             if len(want & have) >= 0.8 * len(want):
                 return i
     return 0
+
+
+def _read_attached(ctx, file_meta: dict, idx: int, query: str, optional: bool) -> tuple[str, dict] | None:
+    """An uploaded file as (text block, metadata). None if the PDF reader had to be stopped on it and the agent can do
+    without it: the job then goes on with its other sources, and its steps and report say so."""
+    try:
+        return attachments.prepare_document_block(file_meta, idx, query=query)
+    except pdfworker.HelperDied as e:
+        if not optional:
+            raise
+        ctx.leave_out(str(e))
+        return None
 
 
 def _try_budget(ctx, reserve: int = 0) -> bool:
@@ -514,11 +526,12 @@ def run_paper_to_code(params: dict, ctx) -> dict:
     if file_meta:
         ctx.check_cancel()
         ctx.step(f"Reading attached file {file_meta.get('name', 'document')}")
-        block, meta = attachments.prepare_document_block(file_meta, 1, query=focus or topic)
-        attached_files.append(meta)
-        sections.append(f"ATTACHED PAPER:\n{block}")
-        if not paper_title:
-            paper_title = meta["name"]
+        if read := _read_attached(ctx, file_meta, 1, focus or topic, optional=bool(paper_id or topic)):
+            block, meta = read
+            attached_files.append(meta)
+            sections.append(f"ATTACHED PAPER:\n{block}")
+            if not paper_title:
+                paper_title = meta["name"]
 
     if not paper_id and topic:
         ctx.check_cancel()
@@ -997,10 +1010,12 @@ def run_paper_comparator(params: dict, ctx) -> dict:
     for idx, fmeta in enumerate(files, 1):
         ctx.check_cancel()
         ctx.step(f"Reading attached paper {fmeta.get('name', 'document')}")
-        block, meta = attachments.prepare_document_block(fmeta, idx, query=axes)
-        attached_files.append(meta)
-        titles.append(meta["name"])
-        sections.append(f"=== ATTACHED PAPER {idx}: {meta['name']} ===\n{block}")
+        others = len(titles) + len(files) - idx                     # read so far + still to read
+        if read := _read_attached(ctx, fmeta, idx, axes, optional=others >= 2):
+            block, meta = read
+            attached_files.append(meta)
+            titles.append(meta["name"])
+            sections.append(f"=== ATTACHED PAPER {idx}: {meta['name']} ===\n{block}")
 
     ctx.check_cancel()
     ctx.step("Checking your notes for related comparisons")

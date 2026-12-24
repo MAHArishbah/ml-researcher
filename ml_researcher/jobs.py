@@ -23,7 +23,7 @@ from pathlib import Path
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from . import conversations, ratelimit, sources, study
+from . import conversations, pdfworker, ratelimit, sources, study
 from .config import CHECKPOINT_DB, DATA_DIR, SQLITE_TIMEOUT_S, concurrent_pragmas, private_dir
 from .graph import build_graph
 from .logging_config import setup_logging
@@ -331,6 +331,7 @@ class JobContext:
         self.max_wall_secs = max_wall_secs
         self.max_llm_calls = max_llm_calls
         self.llm_calls = 0
+        self.left_out: list[str] = []        # uploaded files the agent had to do without, and why
 
     def check_cancel(self) -> None:
         if is_cancelled(self.conn, self.job_id):
@@ -351,6 +352,11 @@ class JobContext:
 
     def step(self, label: str, status: str = "ok", detail: str = "") -> None:
         append_step(self.conn, self.job_id, label, status=status, detail=detail)
+
+    def leave_out(self, problem: str) -> None:
+        """The agent goes on without an uploaded file. The steps show it, run_job() puts it on top of the report."""
+        self.step("Left out an attached file", status="error", detail=problem)
+        self.left_out.append(problem)
 
 
 def _save_result_thread(
@@ -448,6 +454,8 @@ def run_job(
         ctx.step(f"Started {spec.name}")
         result = spec.runner(job["params"], ctx)
         ctx.check_cancel()
+        if ctx.left_out:
+            result["report"] = f"> ⚠️ **Left out:** {'; '.join(ctx.left_out)}\n\n{result['report']}"
 
         thread_id = _thread_slug(job["agent_id"], result.get("topic") or job["title"], job_id)
         trace = sources.build_turn_trace(
@@ -529,6 +537,7 @@ def run_job(
 def main():
     setup_logging(app="agent_worker")
     ratelimit.batch_mode()                       # background agents pace gently so interactive chat stays fast
+    pdfworker.use()                              # a PDF that never ends or crashes the reader fails alone
     ap = argparse.ArgumentParser(description="Run a background Residual agent job.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_run = sub.add_parser("run", help="Execute a queued job by id")

@@ -3,7 +3,7 @@
 PyMuPDF, its table model and one paper leave ~170 MB in the process that read them, and a large paper needs several
 hundred MB while it is read. The app only needs the text. A helper does the reading, answers further calls for
 IDLE_SECONDS, then exits and all of it goes back to the system. A PDF that crashes the library ends the helper, not
-the app. Off until use() is called: the UI and ingest do.
+the app. Off until use() is called: the UI, the terminal chat, agent jobs and ingest do.
 
 A PDF can also keep the library busy for ever. It holds Python's lock meanwhile, so no code of ours runs in the helper:
 the operating system ends it, after PAGE_SECONDS on one page or as soon as the app has ended.

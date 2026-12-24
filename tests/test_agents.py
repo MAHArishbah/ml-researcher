@@ -13,7 +13,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from ml_researcher import agents, attachments, jobs, readers, study, tools
+from ml_researcher import agents, attachments, jobs, pdfworker, readers, study, tools
 from ml_researcher import graph as g
 from tests.conftest import FakeLLM
 
@@ -313,6 +313,32 @@ def test_streamlit_agents_page_ui_launch_preview_and_cancel(agent_env, monkeypat
         monkeypatch.setattr(jobs, "_conn", None)
 
 
+def test_upload_on_the_agents_page_opened_first_is_read_in_the_helper(agent_env, monkeypatch):
+    """ui.py switches the helper on for every page, not the Researcher page for itself."""
+    from streamlit.testing.v1 import AppTest
+
+    import app_pages.shared as shared
+
+    monkeypatch.setattr(shared, "PREFS_FILE", agent_env.tmp_path / "ui_prefs.json")
+    monkeypatch.setattr(shared, "CHECKPOINT_DB", agent_env.ckpt_path)
+    monkeypatch.setattr(jobs, "_conn", agent_env.jobs_conn)
+    monkeypatch.setattr(jobs, "spawn_worker", lambda jid, db_path=None: 12345)
+    monkeypatch.setattr(pdfworker, "_on", False)
+    monkeypatch.setattr(pdfworker, "use", lambda: monkeypatch.setattr(pdfworker, "_on", True))
+    read = []
+    monkeypatch.setattr(pdfworker, "_call", lambda name, *args: read.append(name))
+    shared.backend.clear()
+    try:
+        at = AppTest.from_file(Path(__file__).resolve().parent.parent / "ui.py", default_timeout=30)
+        at.switch_page("app_pages/agents.py").run()
+        at.file_uploader(key="p2c_upload").set_value(("paper.pdf", _pdf_bytes("Attention."), "application/pdf"))
+        next(b for b in at.button if "Start Paper-to-Code" in b.label).click().run()
+        assert not at.exception and read == ["check_pdf"]
+        assert [j["params"]["file"]["name"] for j in jobs.list_jobs(agent_env.jobs_conn)] == ["paper.pdf"]
+    finally:
+        shared.backend.clear()
+
+
 def test_review_page_shows_flashcard_filter_decks_and_jump_target(agent_env, monkeypatch):
     """Even with many older Self-test cards overdue, jumping to Flashcards / a deck on Review
     immediately surfaces those flashcards and lets the user flip and browse all decks."""
@@ -446,6 +472,51 @@ def test_agent5_paper_comparator_and_validation(agent_env, monkeypatch):
     ).values["messages"][-1].content
     assert "https://arxiv.org/abs/2210.02747" in saved and "https://arxiv.org/abs/2006.11239" in saved
     assert "evil.example" not in saved
+
+
+def test_agents_go_on_without_a_pdf_that_ends_the_reader(agent_env, monkeypatch):
+    """If they have enough other sources; the steps and the report say what is missing. Otherwise the job fails."""
+    ok = attachments.save_doc_upload(_pdf_bytes("Score matching avoids the partition function Z."), "ok.pdf")
+    stuck = attachments.save_doc_upload(_pdf_bytes("Never read."), "stuck.pdf")
+    real = readers.read_sections
+
+    def read(path, *args, **kwargs):
+        if str(path) == stuck["path"]:
+            raise pdfworker.HelperDied("the PDF reader got stuck on this file")
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(readers, "read_sections", read)
+    monkeypatch.setattr(tools, "arxiv_read_paper", lambda aid, query="", max_sections=3: {
+        "status": "ok", "arxiv_id": aid, "title": f"Paper {aid}", "url": f"https://arxiv.org/abs/{aid}",
+        "sections": [{"index": 1, "text": f"Objective of {aid}."}]})
+    monkeypatch.setattr(tools, "arxiv_citations", lambda aid, **k: {"status": "error"})
+    monkeypatch.setattr(agents, "_fetch_top_github_implementation", lambda *a, **k: ("(none)", []))
+    for search in ("search_local_notes", "search_my_code"):
+        monkeypatch.setattr(tools, search, lambda q, top_k=4: {"status": "ok", "hits": []})
+    monkeypatch.setattr(g, "SANDBOX", None)
+    model = FakeLLM(AIMessage("## Report\nDone."))
+    monkeypatch.setattr(agents, "MAIN_LLM", model)
+
+    def run(agent, params):
+        job = jobs.create_job(agent_env.jobs_conn, agent, "Title", params | {"verify_math": False})
+        job = jobs.run_job(job["id"], conn=agent_env.jobs_conn, saver=agent_env.saver, study_conn=agent_env.study_conn)
+        if job["status"] == "failed":
+            return job["error"]
+        saved = g.build_graph(checkpointer=agent_env.saver).get_state(
+            {"configurable": {"thread_id": job["result_thread_id"]}}).values["messages"]
+        assert [s["detail"] for s in job["steps"] if s["status"] == "error"] == [why]
+        return saved[-1].content
+    why = "'stuck.pdf': the PDF reader got stuck on this file"
+    with_note, ids = f"> ⚠️ **Left out:** {why}\n\n## Report\nDone.", "2210.02747, 2006.11239"
+    assert run("paper_comparator", {"arxiv_ids": ids, "files": [stuck]}) == with_note
+    assert run("paper_comparator", {"arxiv_ids": "2210.02747", "files": [stuck, ok]}) == with_note
+    assert run("paper_to_code", {"arxiv_id": "2210.02747", "file": stuck}) == with_note
+    assert len(model.calls) == 3 and "stuck" not in str(model.calls)        # nothing about a file it can't see
+    assert "partition function" in str(model.calls[1])                      # the other file was read
+    for agent, params in (("paper_comparator", {"files": [ok, stuck]}), ("paper_to_code", {"file": stuck}),
+                          ("flashcard_maker", {"source_mode": "file", "file": stuck}),
+                          ("deep_verifier", {"source_mode": "file", "file": stuck})):
+        assert run(agent, params) == f"HelperDied: {why}"
+    assert len(model.calls) == 3
 
 
 def test_agent6_weak_spot_tutor_and_agent7_lecture_notes(agent_env, monkeypatch):
