@@ -26,9 +26,13 @@ class Bm25Arrays:
     def __init__(self, arrays: dict):
         self.__dict__.update(arrays)
         self.size = len(self.doc_len)
-        # computed exactly as rank_bm25 does, once instead of per query word
-        avgdl = int(self.doc_len.sum()) / self.size
-        self._norm = K1 * (1 - B + B * np.asarray(self.doc_len, dtype=np.int64) / avgdl)
+        total_len = int(self.doc_len.sum()) if self.size else 0
+        if self.size and total_len:
+            # computed exactly as rank_bm25 does, once instead of per query word
+            avgdl = total_len / self.size
+            self._norm = K1 * (1 - B + B * np.asarray(self.doc_len, dtype=np.int64) / avgdl)
+        else:
+            self._norm = np.zeros(self.size, dtype=np.float64)
 
     @classmethod
     def build(cls, token_lists) -> "Bm25Arrays":
@@ -57,13 +61,13 @@ class Bm25Arrays:
             total += logs[f]
         eps = EPSILON * (total / len(idf)) if idf else 0.0
         idf = np.array([eps if x < 0 else x for x in idf], dtype=np.float64)
-        words = list(ids)
+        words = [w.encode() for w in ids]
         order = sorted(range(len(words)), key=words.__getitem__)
         rank = np.empty(len(words), np.int32)
         rank[order] = np.arange(len(words), dtype=np.int32)
         by_term = np.argsort(rank[term_of], kind="stable")        # stable: chunks stay in order within a word
         at = lambda lens: np.concatenate([[0], np.cumsum(lens)]).astype(np.int64)
-        return cls({"terms": np.frombuffer("".join(words[i] for i in order).encode(), dtype=np.uint8),
+        return cls({"terms": np.frombuffer(b"".join(words[i] for i in order), dtype=np.uint8),
                     "term_at": at([len(words[i]) for i in order]), "idf": idf[order],
                     "post_at": at(nd[order]), "post_doc": docs[by_term], "post_tf": tfs[by_term],
                     "doc_len": np.frombuffer(doc_len, dtype=np.int32) if doc_len else np.empty(0, np.int32)})

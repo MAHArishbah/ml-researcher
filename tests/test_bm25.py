@@ -144,3 +144,40 @@ def test_every_file_is_on_the_disk_before_current_points_at_it(tmp_path, monkeyp
 
 def test_empty_index():
     assert hybrid.KeywordIndex([], []).top("anything", 5) == []
+
+
+def test_empty_and_wordless_corpora_have_no_errors_warnings_or_nan(tmp_path):
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        empty = bm25.Bm25Arrays.build([])
+        assert empty.size == 0
+        assert empty.get_scores(["a"]).tolist() == []
+        assert empty.overlaps({"a"}).tolist() == []
+        assert not np.isnan(empty._norm).any()
+
+        wordless = bm25.Bm25Arrays.build([[], []])
+        assert wordless.size == 2
+        assert wordless.get_scores(["a"]).tolist() == [0.0, 0.0]
+        assert wordless.overlaps({"a"}).tolist() == [0, 0]
+        assert not np.isnan(wordless._norm).any()
+
+        kw = hybrid.KeywordIndex(["a", "b"], ["...", "!!!"])
+        assert kw.top("hello", 5) == []
+
+        bm25.save(tmp_path / "empty", "k0", empty, [], [])
+        got_empty = bm25.load(tmp_path / "empty", "k0")
+        assert got_empty is not None and got_empty[0].size == 0
+
+        bm25.save(tmp_path / "wordless", "k2", wordless, ["a", "b"], ["md", "md"])
+        got_wordless = bm25.load(tmp_path / "wordless", "k2")
+        assert got_wordless is not None and got_wordless[0].get_scores(["a"]).tolist() == [0.0, 0.0]
+
+
+def test_non_ascii_terms_use_encoded_byte_lengths():
+    docs = [["café", "naïve", "λ"], ["café", "αβγ"]]
+    ours, theirs = bm25.Bm25Arrays.build(docs), BM25Okapi(docs)
+    for q in (["café"], ["naïve", "λ"], ["αβγ"], ["missing"]):
+        assert ours.get_scores(q).tolist() == theirs.get_scores(q).tolist()
+
