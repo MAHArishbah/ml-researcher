@@ -35,7 +35,7 @@ from ml_researcher.attachments import ALLOWED_TYPES_LABEL, MAX_DOC_BYTES, save_a
 from ml_researcher.guards import find_urls
 from ml_researcher.llm import text_of
 from ml_researcher.logging_config import setup_logging
-from ml_researcher.render import FOUND_SOURCES_CSS, found_line, to_streamlit_md
+from ml_researcher.render import FOUND_SOURCES_CSS, found_line, no_images, to_streamlit_md
 from ml_researcher.runner import REPLY_NODES, TurnCancelled, run_turn
 from ml_researcher.vision import save_upload
 
@@ -387,7 +387,7 @@ def search_dialog():
     if not query.strip():
         st.caption("Recents")
         for t in threads[:8]:
-            if st.button(t, key=f"recent_{t}", type="tertiary", icon=":material/chat_bubble:",
+            if st.button(no_images(t), key=f"recent_{t}", type="tertiary", icon=":material/chat_bubble:",
                          on_click=pick_conversation, args=(t,)):
                 st.rerun()                           # closes the dialog
         return
@@ -401,12 +401,13 @@ def search_dialog():
     for h in hits:
         by_convo.setdefault(h["thread_id"], []).append(h)
     for t, group in by_convo.items():
-        st.caption(f"{t} · {len(group)} match{'es' if len(group) > 1 else ''}")
+        st.caption(no_images(f"{t} · {len(group)} match{'es' if len(group) > 1 else ''}"))
         for h in group:
-            label = h["snippet"].replace("\n", " ").replace("$", "\\$")      # raw text: no half-cut LaTeX
+            label = no_images(h["snippet"].replace("\n", " ").replace("$", "\\$"))      # raw text: no half-cut LaTeX
             icon = ":material/person:" if h["role"] == "user" else ":material/smart_toy:"
             if st.button(label, key=f"hit_{t}_{h['idx']}", type="tertiary", icon=icon, wrap=True,
-                         help=f"{'Your question' if h['role'] == 'user' else 'Reply'} #{h['idx'] + 1} in {t}",
+                         help=no_images(f"{'Your question' if h['role'] == 'user' else 'Reply'} "
+                                        f"#{h['idx'] + 1} in {t}"),
                          on_click=open_hit, args=(t, h["idx"])):
                 st.rerun()                           # closes the dialog; the callback already opened the hit
     st.caption("Esc to close")
@@ -442,11 +443,11 @@ def pdf_preview_dialog(path: str, initial_page: int = 1):
             key=f"pdf_prev_pg_{hash(path)}",
         ))
         png = readers.pdf_page_png(p, page_no, dpi=140)
-        st.image(png, caption=f"{p.name} — Page {page_no} of {total}")
+        st.image(png, caption=no_images(f"{p.name} — Page {page_no} of {total}"))
         with st.expander("Extracted text & tables on this page"):
             st.markdown(to_streamlit_md(readers.pdf_page_text(p, page_no) or "(no extractable text on this page)"))
     except Exception as e:
-        st.error(f"Could not render PDF preview: {e}")
+        st.error(no_images(f"Could not render PDF preview: {e}"))
 
 
 def _promote_doc_button(file_meta: dict, btn_key: str):
@@ -462,7 +463,7 @@ def _promote_doc_button(file_meta: dict, btn_key: str):
             )
             st.rerun()
         except Exception as e:
-            st.error(f"Could not index into Notes: {e}")
+            st.error(no_images(f"Could not index into Notes: {e}"))
 
 
 def sources_panel(message, key: str):
@@ -526,11 +527,11 @@ def sources_panel(message, key: str):
                             first_page = next((int(h["page"]) for h in file_hits if h.get("page")), 1)
                             is_pdf = p_obj.suffix.lower() == ".pdf"
                             cols = st.columns([5, 1, 1] if (is_pdf and exists) else [5, 1])
-                            cols[0].markdown(f"**{name}**")
-                            cols[0].caption(str(p_obj.parent))
+                            cols[0].markdown(no_images(f"**{name}**"))
+                            cols[0].caption(no_images(p_obj.parent))
                             if is_pdf and exists and cols[1].button(
                                 "👁 Preview", key=f"{key}_prev_{f_no}_{p_no}", type="tertiary",
-                                help=f"Preview {name} (page {first_page}) inline",
+                                help=no_images(f"Preview {name} (page {first_page}) inline"),
                             ):
                                 pdf_preview_dialog(path, first_page)
                             cols[-1].download_button(
@@ -548,7 +549,7 @@ def sources_panel(message, key: str):
                                     loc.append(f"{h['symbol']} · line {h.get('line', '?')}")
                                 elif not loc:
                                     loc.append(f"passage {h.get('chunk', 0) + 1}")
-                                st.caption(f"Read by the researcher: {' · '.join(loc)}")
+                                st.caption(no_images(f"Read by the researcher: {' · '.join(loc)}"))
                                 st.markdown(to_streamlit_md(h["text"][:1500] + ("…" if len(h["text"]) > 1500 else "")))
                     if not hits and not trace:
                         st.caption("Passages are kept for the latest research turn unless saved in the turn trace.")
@@ -561,7 +562,7 @@ def sources_panel(message, key: str):
                         exists = bool(p_obj and p_obj.is_file())
                         cov = f" — {f['coverage']}" if f.get("coverage") else ""
                         cols = st.columns([4, 1, 1])
-                        cols[0].markdown(f"📄 **{f['name']}**{cov}")
+                        cols[0].markdown(no_images(f"📄 **{f['name']}**{cov}"))
                         if (exists and p_obj.suffix.lower() == ".pdf"
                                 and cols[1].button("👁 Preview", key=f"{key}_att_prev_{a_no}", type="tertiary")):
                             pdf_preview_dialog(p_str, 1)
@@ -578,7 +579,7 @@ def sources_panel(message, key: str):
                     node = s.get("node", "")
                     mark = {"ok": "✓", "degraded": "⚠", "error": "✗"}.get(s.get("status", "ok"), "✓")
                     dur = f" ({s['duration_ms']:,} ms)" if isinstance(s.get("duration_ms"), int) else ""
-                    st.write(f"{mark} {STEP_LABELS.get(node, node)}{dur}")
+                    st.write(no_images(f"{mark} {STEP_LABELS.get(node, node)}{dur}"))
                     if by_node_map.get(node):
                         found_item = by_node_map[node].pop(0)
                         if line := found_line(node, found_item):
@@ -588,7 +589,7 @@ def sources_panel(message, key: str):
                 for node, leftovers in by_node_map.items():
                     for found_item in leftovers:
                         if line := found_line(node, found_item):
-                            st.caption(f"Found by {STEP_LABELS.get(node, node)}")
+                            st.caption(no_images(f"Found by {STEP_LABELS.get(node, node)}"))
                             st.html(line)
 
 
@@ -606,7 +607,7 @@ def brief_panel(values: dict):
     if not (res := st.session_state.get(key)):
         return
     if "error" in res:
-        st.caption(f"Check failed: {res['error']}")
+        st.caption(no_images(f"Check failed: {res['error']}"))
         return
     checked = res["supported"] + res["unsupported"]
     label = (f"✓ All {checked} source claims supported" if not res["unsupported"] else
@@ -661,7 +662,7 @@ def _file_badges(files: list) -> str:
         chars = f.get("chars") if isinstance(f, dict) else None
         extra = f" ({chars:,} chars)" if isinstance(chars, int) else ""
         chips.append(f"📄 `{name}`{extra}")
-    return " · ".join(chips)
+    return no_images(" · ".join(chips))
 
 
 def user_bubble(m, key_prefix: str = "ub"):
@@ -688,7 +689,7 @@ def user_bubble(m, key_prefix: str = "ub"):
             if ext == ".pdf" or ext in readers.EXTS:
                 c1, c2, _ = st.columns([1.3, 1.6, 5])
                 if ext == ".pdf" and c1.button(
-                    f"👁 Preview {f.get('name', 'PDF')[:22]}", key=f"{key_prefix}_pdf_{idx}", type="tertiary"
+                    no_images(f"👁 Preview {f.get('name', 'PDF')[:22]}"), key=f"{key_prefix}_pdf_{idx}", type="tertiary"
                 ):
                     pdf_preview_dialog(f["path"], 1)
                 if ext in readers.EXTS:
@@ -787,8 +788,8 @@ with st.sidebar:
         busy_here = st.session_state.thread in reg["threads"]
     if st.session_state.thread in threads:
         with st.popover("🗑 Delete conversation", type="tertiary", disabled=busy_here):
-            st.write(f"Delete **{st.session_state.thread}**: its messages, search entries, star, memories "
-                     "learned from it, review questions and attached images. This can't be undone.")
+            st.write(no_images(f"Delete **{st.session_state.thread}**: its messages, search entries, star, memories "
+                               "learned from it, review questions and attached images. This can't be undone."))
             if st.button("Delete for good", type="primary", key="delete_confirm"):
                 with saver.lock:
                     conversations.forget(saver.conn, saver, st.session_state.thread)
@@ -816,7 +817,7 @@ with st.sidebar:
         if plan := values.get("search_plan"):
             with st.expander("Search queries"):
                 for source, query in plan.items():
-                    st.markdown(f"**{source}:** `{query}`")
+                    st.markdown(no_images(f"**{source}:** `{query}`"))
         for key, label in FINDINGS:
             if values.get(key):
                 with st.expander(f"Raw findings: {label}"):
@@ -831,7 +832,7 @@ with st.sidebar:
     memory_panel()
 
 # ---------- chat ----------
-st.markdown(f"##### Conversation · `{st.session_state.thread}`")
+st.markdown(no_images(f"##### Conversation · `{st.session_state.thread}`"))
 messages = values.get("messages", [])
 focus = st.session_state.pop("focus", None)                     # (thread, position) of a clicked search hit
 replies = 0                                                     # numbers the replies: reply 1, 2, ... (PDF names)
@@ -887,7 +888,7 @@ elif gaps:
                 st.session_state.pending_files = last_docs
         st.rerun()
 if note := st.session_state.pop("memory_note", None):     # set by /remember just before its rerun
-    st.success(note)
+    st.success(no_images(note))
 if st.session_state.pop("turn_refused", False):
     st.warning("Not sent: a turn for this conversation is already running in another tab. "
                "Your question is back in the box.")
@@ -904,8 +905,8 @@ if messages and not isinstance(messages[-1], HumanMessage):
                           if export.AVAILABLE else f"PDF export needs pandoc + XeLaTeX: {export.INSTALL}")
 
 if failure := st.session_state.pop("failed_turn", None):      # set by a failed turn just before its rerun
-    st.error(f"That turn failed and was undone, so the conversation is unchanged. Your question is back in the "
-             f"box: press Enter to resend it.\n\n`{failure[:500]}`")
+    st.error(no_images("That turn failed and was undone, so the conversation is unchanged. Your question is back in "
+                       f"the box: press Enter to resend it.\n\n`{failure[:500]}`"))
 if (restore := st.session_state.pop("restore_prompt", None)) is not None:
     st.session_state.chat_box = restore                         # before the chat box is drawn, so it shows
 
@@ -967,8 +968,8 @@ def chat_turn(prompt: str, images: list, files: list, token: object, check_math:
                 elif kind == "error":
                     failed = value
                 elif kind == "notice":                 # e.g. "Google is busy, retrying in 30 s..."
-                    status.update(label=value, state="running", expanded=True)
-                    status.write(f"\u23f3 {value}")
+                    status.update(label=no_images(value), state="running", expanded=True)
+                    status.write(no_images(f"\u23f3 {value}"))
                 elif kind == "sources":                # what a researcher just found, as it finishes
                     if line := found_line(*value):
                         status.html(line)
@@ -1006,7 +1007,7 @@ st.session_state.pending_images = [p for p in st.session_state.get("pending_imag
 st.session_state.pending_files = [f for f in st.session_state.get("pending_files", [])
                                   if isinstance(f, dict) and Path(f.get("path", "")).exists()]
 if bad := st.session_state.pop("image_error", None):
-    st.error(f"Not attached: {bad}")
+    st.error(no_images(f"Not attached: {bad}"))
 cam_col, math_col, _ = st.columns([1.4, 2.2, 6.4], vertical_alignment="center")
 with cam_col, st.popover("📷 Camera", type="tertiary", help="Take a photo with this device's camera"):
     photo = st.camera_input("Take a photo", key=f"cam_{st.session_state.cam_n}", label_visibility="collapsed")
@@ -1138,7 +1139,7 @@ def _submit_prompt(prompt: str, uploaded_files=(), photo=None) -> None:
 
 
 if voice_err := st.session_state.pop("voice_error", None):
-    st.warning(voice_err)
+    st.warning(no_images(voice_err))
 
 voice_send_now = False
 voice_draft_text = ""

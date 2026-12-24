@@ -11,7 +11,7 @@ from urllib.parse import quote
 import streamlit as st
 
 from ml_researcher import lab, lab_backlog, lab_sandbox, lab_targets, tools
-from ml_researcher.render import to_streamlit_md
+from ml_researcher.render import no_images, to_streamlit_md
 
 lab_conn = lab.connect()
 
@@ -64,9 +64,9 @@ st.caption(
 )
 
 if notice := st.session_state.pop("lab_notice", None):
-    st.success(notice)
+    st.success(no_images(notice))
 if err := st.session_state.pop("lab_error", None):
-    st.error(err)
+    st.error(no_images(err))
 
 targets = lab_targets.list_targets()
 target_by_id = {t.id: t for t in targets}
@@ -115,7 +115,7 @@ with st.container(border=True):
         help=f"{len(backlog_remaining)} of {len(backlog_total)} classic backlog papers remaining for {target.id}",
     )
     if not sbx_ok:
-        st.error(f"Sandbox check failed: {sbx_info}")
+        st.error(no_images(f"Sandbox check failed: {sbx_info}"))
     elif not data_ok:
         st.warning(data_path_preview)
     else:
@@ -124,8 +124,8 @@ with st.container(border=True):
         )
 
 with st.container(border=True):
-    st.markdown(f"#### ▶ Run an Experiment Session — {target.name}")
-    st.caption(target.description)
+    st.markdown(no_images(f"#### ▶ Run an Experiment Session — {target.name}"))
+    st.caption(no_images(target.description))
     with st.form(f"form_nightly_lab_{target.id}", clear_on_submit=False):
         r1, r2, r3 = st.columns([1, 1.4, 2])
         max_papers = r1.number_input("Papers to test", min_value=1, max_value=lab.MAX_PAPERS_CAP, value=2, step=1)
@@ -214,12 +214,12 @@ with st.expander(exp_title, expanded=bool(staged_dirs)):
 
     if (disc := st.session_state.get(disc_key)) and disc.get("mode") == "matched":
         matched_tgt = target_by_id.get(disc["matched_target_id"]) or target
-        st.markdown(
+        st.markdown(no_images(
             f"**Matched target:** `{matched_tgt.id}` ({matched_tgt.name})  \n"
             f"**Source:** `{disc['source_label']}` · **Files read:** `{', '.join(disc['files_read'])}`  \n"
             f"**Model family:** {disc['model_family']}  \n"
             f"**Already implemented (excluded):** {', '.join(disc['existing_components']) or 'none detected'}"
-        )
+        ))
         sugs = disc.get("suggestions") or []
         if not sugs:
             st.info("No new qualifying past papers found (everything relevant may already be in backlog or seen).")
@@ -229,11 +229,11 @@ with st.expander(exp_title, expanded=bool(staged_dirs)):
                 for idx, s in enumerate(sugs):
                     meta_tag = f"{s.get('year') or '?'} · {s.get('citations', 0):,} cites"
                     checked = st.checkbox(
-                        f"**{s['arxiv_id']}** — {s['short_name']} ({meta_tag})",
+                        no_images(f"**{s['arxiv_id']}** — {s['short_name']} ({meta_tag})"),
                         value=True,
                         key=f"disc_pick_{matched_tgt.id}_{idx}_{s['arxiv_id']}",
                     )
-                    st.caption(f"[{s['title']}]({s['url']}) — {s['why_relevant']}")
+                    st.caption(no_images(f"[{s['title']}]({s['url']}) — {s['why_relevant']}"))
                     if checked:
                         chosen_entries.append((s["arxiv_id"], s["short_name"]))
                 if st.form_submit_button(f"➕ Add Selected to `{matched_tgt.id}` Backlog", type="primary"):
@@ -259,22 +259,23 @@ with st.expander(exp_title, expanded=bool(staged_dirs)):
                 raw_m = tomllib.loads((sdir / "lab_target.toml").read_text(encoding="utf-8"))
             except Exception as e:
                 with st.container(border=True):
-                    st.error(f"Corrupted staged draft `{sdir.name}`: {e}")
+                    st.error(no_images(f"Corrupted staged draft `{sdir.name}`: {e}"))
                     if st.button("🗑 Discard", key=f"staged_discard_bad_{sdir.name}", type="tertiary"):
                         lab_backlog.discard_staged_target(sdir.name)
                         st.rerun()
                 continue
             sid = raw_m.get("id", sdir.name)
             with st.container(border=True):
-                st.markdown(
+                st.markdown(no_images(
                     f"**`{sid}`** — {raw_m.get('name', sid)}  \n"
                     f"Source: `{meta.get('source_label', '—')}` · Task harness: `{meta.get('task_family', '—')}` · "
                     f"Backlog papers: `{meta.get('suggestions_count', 0)}`"
-                )
+                ))
                 if meta.get("match_reason"):
-                    st.caption(f"Why new target: {meta['match_reason']}")
+                    st.caption(no_images(f"Why new target: {meta['match_reason']}"))
                 if meta.get("ast_errors"):
-                    st.warning("AST check warnings on drafted model.py: " + "; ".join(meta["ast_errors"][:3]))
+                    st.warning(no_images("AST check warnings on drafted model.py: "
+                                         + "; ".join(meta["ast_errors"][:3])))
 
                 t_m, t_t, t_toml, t_bl = st.tabs(["model.py", "train.py (audited)", "lab_target.toml", "backlog.txt"])
                 t_m.code((sdir / "model.py").read_text(encoding="utf-8"), language="python")
@@ -289,9 +290,9 @@ with st.expander(exp_title, expanded=bool(staged_dirs)):
                 smoke_ok = lab_backlog.staged_smoke_is_valid(sdir)
                 if sm_msg := st.session_state.get(smoke_state_key):
                     if sm_msg.startswith("PASS") and smoke_ok:
-                        st.success(sm_msg)
+                        st.success(no_images(sm_msg))
                     elif not sm_msg.startswith("PASS"):
-                        st.error(sm_msg)
+                        st.error(no_images(sm_msg))
                 elif smoke_ok:
                     st.success(
                         f"PASS (recorded): {meta.get('smoke_n_params') or 0:,} params, "
@@ -378,7 +379,7 @@ def lab_live_panel(active_target_id: str):
     exps = lab.list_experiments(lab_conn, limit=50, target_id=tgt.id)
 
     # 1. Experiment Leaderboard (clickable Chat & arXiv links open in a new tab with zero Lab-page rerun lag)
-    st.markdown(f"### Experiment Leaderboard — {tgt.name} ({len(exps)})")
+    st.markdown(no_images(f"### Experiment Leaderboard — {tgt.name} ({len(exps)})"))
     pick_key = f"lab_inspect_exp_{tgt.id}"
     if not exps:
         st.caption(
@@ -446,7 +447,7 @@ def lab_live_panel(active_target_id: str):
     lab.reap_stale_runs(lab_conn)
     runs = lab.list_runs(lab_conn, limit=15, target_id=tgt.id)
     st.divider()
-    st.markdown(f"### Recent Lab Runs — {tgt.name} ({len(runs)})")
+    st.markdown(no_images(f"### Recent Lab Runs — {tgt.name} ({len(runs)})"))
     if not runs:
         st.caption(
             f"No runs for `{tgt.id}` yet. Start one above, or run "
@@ -462,7 +463,7 @@ def lab_live_panel(active_target_id: str):
 
             with st.container(border=True):
                 top_l, top_r = st.columns([4, 2.2])
-                top_l.markdown(f"🧪 **{tgt.name}** — {scope} · `{steps_cfg}` steps")
+                top_l.markdown(no_images(f"🧪 **{tgt.name}** — {scope} · `{steps_cfg}` steps"))
                 top_l.caption(
                     f"{badge} · `{run['id']}` · started {when} · {_fmt_duration(run)} · "
                     f"tested: {run['papers_tested']} · wins: {run['wins']}"
@@ -497,7 +498,7 @@ def lab_live_panel(active_target_id: str):
 
                 if run["status"] == "refused":
                     if run["error"]:
-                        st.caption(run["error"])
+                        st.caption(no_images(run["error"]))
                     refused_aid = str(cfg.get("arxiv_id") or "").strip()
                     if not refused_aid and run["error"] and (
                         m_aid := re.search(r"arXiv:([A-Za-z0-9._/-]+)", run["error"])
@@ -509,7 +510,7 @@ def lab_live_panel(active_target_id: str):
                         f"--arxiv-id {aid_arg} --force`"
                     )
                 elif run["error"]:
-                    st.error(run["error"])
+                    st.error(no_images(run["error"]))
 
                 if run["report_path"]:
                     st.caption(f"📄 Local report: `{run['report_path']}`")
@@ -523,7 +524,7 @@ def lab_live_panel(active_target_id: str):
                         for s in steps_list:
                             mark = {"ok": "✓", "refused": "⛔"}.get(s.get("status"), "✗")
                             det = f" — `{s['detail']}`" if s.get("detail") else ""
-                            st.write(f"{mark} {s.get('step', '')}{det}")
+                            st.write(no_images(f"{mark} {s.get('step', '')}{det}"))
 
     # 3. Selected Paper Details
     if not exps:
@@ -552,7 +553,7 @@ def lab_live_panel(active_target_id: str):
 
     with st.container(border=True):
         hdr_l, hdr_r = st.columns([3.4, 2.2])
-        hdr_l.markdown(f"#### {_verdict_badge(exp)} — [{exp['title']}]({exp['url']})")
+        hdr_l.markdown(no_images(f"#### {_verdict_badge(exp)} — [{exp['title']}]({exp['url']})"))
         if exp.get("change_summary"):
             hdr_l.markdown(to_streamlit_md(exp["change_summary"]))
 
@@ -610,7 +611,7 @@ def lab_live_panel(active_target_id: str):
         )
 
         if exp.get("error"):
-            st.error(exp["error"])
+            st.error(no_images(exp["error"]))
 
         tab_rep, tab_curve, tab_diff = st.tabs(["📄 Report & Paper Analysis", "📈 Learning Curve", "🧩 model.py Diff"])
 

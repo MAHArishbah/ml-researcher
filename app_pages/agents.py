@@ -7,7 +7,7 @@ import streamlit as st
 
 from app_pages.shared import backend, list_threads
 from ml_researcher import agents, attachments, jobs, study, tools
-from ml_researcher.render import to_streamlit_md
+from ml_researcher.render import no_images, to_streamlit_md
 
 saver, _ = backend()
 jobs_conn = jobs.connect()
@@ -46,9 +46,9 @@ st.caption(
 )
 
 if notice := st.session_state.pop("agent_notice", None):
-    st.success(notice)
+    st.success(no_images(notice))
 if err := st.session_state.pop("agent_error", None):
-    st.error(err)
+    st.error(no_images(err))
 
 # Optional prefill from the Digest page (validated arXiv ID only; never starts an agent automatically)
 if isinstance((prefill := st.session_state.pop("agent_prefill", None)), dict):
@@ -411,7 +411,7 @@ def runs_panel():
 
         with st.container(border=True):
             top_l, top_r = st.columns([4, 2])
-            top_l.markdown(f"{icon} **{name}** — {job['title']}")
+            top_l.markdown(no_images(f"{icon} **{name}** — {job['title']}"))
             top_l.caption(f"{badge} · `{job['id']}` · started {when} · {_fmt_duration(job)}")
 
             with top_r:
@@ -431,7 +431,7 @@ def runs_panel():
                         st.rerun()
 
             if job["error"]:
-                st.error(job["error"])
+                st.error(no_images(job["error"]))
 
             artifacts = job.get("artifacts") or {}
             cards = artifacts.get("flashcards") or []
@@ -459,7 +459,8 @@ def runs_panel():
                 with st.expander(f"Preview {len(cards)} flashcards"):
                     for i, c in enumerate(cards, 1):
                         ref = f" · *{c['source_ref']}*" if c.get("source_ref") else ""
-                        st.markdown(f"**{i}. ({c.get('category', 'concept')}{ref})** {to_streamlit_md(c['question'])}")
+                        st.markdown(no_images(f"**{i}. ({c.get('category', 'concept')}{ref})** ")
+                                    + to_streamlit_md(c["question"]))
                         st.markdown(to_streamlit_md(f"> {c['answer']}"))
 
             if steps := job.get("steps"):
@@ -470,7 +471,7 @@ def runs_panel():
                         detail = s.get("detail") or ""
                         if step_lbl == "Saved result thread" and detail:
                             if st.button(
-                                f"{mark} {step_lbl} — {detail}  ↗",
+                                no_images(f"{mark} {step_lbl} — {detail}  ↗"),
                                 key=f"open_step_{job['id']}_{idx}",
                                 type="tertiary",
                                 help="Open this result thread in Chat",
@@ -479,7 +480,7 @@ def runs_panel():
                                 st.switch_page("app_pages/researcher.py")
                         else:
                             det = f" — `{detail}`" if detail else ""
-                            st.write(f"{mark} {step_lbl}{det}")
+                            st.write(no_images(f"{mark} {step_lbl}{det}"))
 
 
 runs_panel()

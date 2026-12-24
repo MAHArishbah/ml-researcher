@@ -5,6 +5,7 @@ Used to detect repeats (cycle detection) and lack of progress (identical results
   - the reviewer -> follow-up cycle (graph.reviewer).
 """
 import hashlib
+import html
 import json
 import re
 from urllib.parse import unquote, urlparse
@@ -65,8 +66,13 @@ def is_empty(result) -> bool:
 #   - links: a brief may only contain URLs that a tool returned in its structured "url" field;
 #   - instruction-like phrases in tool output are flagged (logged + a note to the model), never obeyed.
 
-_MD_LINK = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
-_BARE_URL = re.compile(r"https?://[^\s<>\"'()\[\]]+")
+_DEST = r"(<[^<>\n]*>|[^\s<>)]+)"                                    # a Markdown link destination, as written
+_MD_LINK = re.compile(rf"!?\[([^\[\]]*)\]\(\s*{_DEST}(?:\s[^)]*)?\)")   # [label](dest "title"), and images
+_MD_DEST = re.compile(rf"\]\(\s*{_DEST}(?:\s[^)]*)?\)")                 # the same behind a label with brackets in it
+_MD_REF = re.compile(rf"^([ \t>*+-]*\[[^\]\n]+\]:\s*){_DEST}", re.M)     # [label]: dest
+_BARE_URL = re.compile(r"https?://[^\s<>\"'()\[\]]+", re.I)
+_MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
+_WEB_ADDRESS = re.compile(r"(?:https?:/*|/{2,})(?=[^/])", re.I)
 _SUSPICIOUS = re.compile(
     r"ignore (all |any )?(the )?(previous|prior|above|earlier) (instructions|prompts?|messages)"
     r"|disregard (all |the )?(previous|prior|above|system)"
@@ -95,7 +101,7 @@ def find_urls(text: str) -> list:
 
 def norm_url(url: str) -> str:
     """Compare links loosely: scheme, www., trailing slash, arXiv version / abs|pdf|html, and YouTube ?t= timestamps."""
-    u = re.sub(r"^https?://(www\.)?", "", url.strip().rstrip(".,;:!?)")).lower().rstrip("/")
+    u = re.sub(r"^https?://(www\.)?", "", url.strip().rstrip(".,;:!?)").lower()).rstrip("/")
     u = re.sub(r"^arxiv\.org/(abs|pdf|html)/([^/?#]+?)(v\d+)?(\.pdf)?$", r"arxiv.org/abs/\2", u)
     u = re.sub(r"^youtu\.be/([\w-]+?)(?:\?(?:t=\d+s?))?$", r"youtube.com/watch?v=\1", u)
     return re.sub(r"^youtube\.com/watch\?v=([\w-]+?)(?:&t=\d+s?)?$", r"youtube.com/watch?v=\1", u)
@@ -112,10 +118,20 @@ def _has_dot_segments(url: str) -> bool:
     return any(seg in (".", "..") for seg in segs)
 
 
+def _web_address(dest: str) -> str | None:
+    """The http(s) address a browser would open for a Markdown link destination, or None if it isn't one (a relative
+    path, or an index call in code). Entities and backslash escapes are decoded; `//host` counts as an address."""
+    d = _MD_ESCAPE.sub(r"\1", html.unescape(dest.strip("<>")))
+    d = re.sub(r"[\x00-\x20]", "", d).replace("\\", "/")
+    m = _WEB_ADDRESS.match(d)
+    return "https://" + d[m.end():] if m else None
+
+
 def filter_urls(text: str, allowed) -> tuple[str, list]:
     """Remove links that aren't in `allowed` (or below a repo/subpath of >=2 segments, e.g. a file inside an
     allowed repo; bare domains never unlock their whole site).
-    [label](bad) keeps only the label; a bare bad URL becomes "[link removed]". Returns (text, removed)."""
+    [label](bad) keeps only the label; a bare bad URL becomes "[link removed]". An image is loaded without a click,
+    so even an allowed one becomes a link. Returns (text, removed)."""
     ok_set = {norm_url(u) for u in allowed if u}
     prefixes = tuple(a + "/" for a in ok_set if a.count("/") >= 2 and "?" not in a and "#" not in a)
     removed = []
@@ -127,10 +143,27 @@ def filter_urls(text: str, allowed) -> tuple[str, list]:
         return n in ok_set or n.startswith(prefixes)
 
     def md(m):
-        if ok(m[2]):
+        url = _web_address(m[2])
+        if url is None:
             return m[0]
+        if ok(url):
+            return m[0].removeprefix("!")
         removed.append(m[2])
         return m[1]
+
+    def dest(m):
+        url = _web_address(m[1])
+        if url is None or ok(url):
+            return m[0]
+        removed.append(m[1])
+        return "]"
+
+    def ref(m):
+        url = _web_address(m[2])
+        if url is None or ok(url):
+            return m[0]
+        removed.append(m[2])
+        return m[1] + "[link removed]"
 
     def bare(m):
         url = m[0].rstrip(".,;:!?")
@@ -139,7 +172,11 @@ def filter_urls(text: str, allowed) -> tuple[str, list]:
         removed.append(url)
         return "[link removed]" + m[0][len(url):]
 
-    return _BARE_URL.sub(bare, _MD_LINK.sub(md, text)), removed
+    for _ in range(5):                     # an image inside a link: taking out the inner one uncovers the outer one
+        text, before = _MD_LINK.sub(md, text), text
+        if text == before:
+            break
+    return _BARE_URL.sub(bare, _MD_REF.sub(ref, _MD_DEST.sub(dest, text))), removed
 
 
 def suspicious(text: str) -> list:

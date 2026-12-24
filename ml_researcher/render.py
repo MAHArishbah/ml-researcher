@@ -45,11 +45,19 @@ def _fix_prose(text: str) -> str:
     return re.sub(r"[ \t]+(\n\n\$\$\n)|(\n\$\$\n\n)[ \t]+", lambda m: m[1] or m[2], s)  # spaces around blocks
 
 
-def to_streamlit_md(md: str) -> str:
-    """Normalise \\( \\) / \\[ \\] / bare environments to $ / $$, keep currency and ~ literal."""
+def no_images(text: str) -> str:
+    """Break Markdown image syntax. A browser loads an image without a click, so text from a page, file or model
+    could send data out in its address. Any st.* text or label holding such text goes through here."""
+    return str(text).replace("![", "! [")
+
+
+def to_streamlit_md(md: str, images: bool = False) -> str:
+    """Normalise \\( \\) / \\[ \\] / bare environments to $ / $$, keep currency and ~ literal. Images never render
+    unless images=True (only for the PDF export, which embeds nothing but the app's own illustrations)."""
     parts = _CODE.split(md)
     fixed = "".join(p if i % 2 else _fix_prose(p) for i, p in enumerate(parts))
-    return re.sub(r"\n{3,}", "\n\n", fixed).strip()
+    fixed = re.sub(r"\n{3,}", "\n\n", fixed).strip()
+    return fixed if images else no_images(fixed)
 
 
 _PLAIN_MD = re.compile(r"([\\\[\]()!*_`~$#|])")

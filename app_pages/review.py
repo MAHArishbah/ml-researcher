@@ -5,7 +5,7 @@ import streamlit as st
 
 from app_pages.shared import backend, list_threads
 from ml_researcher import study
-from ml_researcher.render import to_streamlit_md
+from ml_researcher.render import no_images, to_streamlit_md
 
 saver, graph = backend()
 conn = study.connect()
@@ -132,7 +132,7 @@ with tab_study:
             badge_parts.append(src["topic"] or card["thread_id"])
             if card["lapses"]:
                 badge_parts.append(f"forgotten {card['lapses']}×")
-            st.caption(" · ".join(badge_parts))
+            st.caption(no_images(" · ".join(badge_parts)))
 
             st.markdown(to_streamlit_md(card["question"]))
             attempt = st.text_area(
@@ -147,7 +147,7 @@ with tab_study:
                         view["check"] = study.check_answer(conn, card, attempt)
                         view["answer"] = card["answer"]
                     except Exception as e:
-                        st.error(f"Check failed: {type(e).__name__}: {str(e)[:300]}")
+                        st.error(no_images(f"Check failed: {type(e).__name__}: {str(e)[:300]}"))
             ans_lbl = "Flip / Show answer" if card.get("answer") else "Show answer"
             ans_help = ("Show the stored flashcard answer (instant, no model call)" if card.get("answer")
                         else "Write a model answer from this question's brief (one model call the first time)")
@@ -156,7 +156,7 @@ with tab_study:
                     try:
                         view["answer"] = study.model_answer(conn, card)
                     except Exception as e:
-                        st.error(f"Couldn't write the answer: {type(e).__name__}: {str(e)[:300]}")
+                        st.error(no_images(f"Couldn't write the answer: {type(e).__name__}: {str(e)[:300]}"))
 
             if chk := view["check"]:
                 icon = {"correct": "✅", "partly correct": "🟡", "incorrect": "❌"}[chk["verdict"]]
@@ -195,8 +195,9 @@ with tab_browse:
             d_cards = study.list_cards(conn, thread_id=d["thread_id"], kind=kind_filter, limit=200)
             with st.container(border=True):
                 dl, dm, dr = st.columns([4, 1.3, 1.3])
-                dl.markdown(f"{icon} **{d['topic']}**")
-                dl.caption(f"{d['due']} due · {d['learned']} learned · {d['total']} total · `{d['thread_id']}`")
+                dl.markdown(no_images(f"{icon} **{d['topic']}**"))
+                dl.caption(no_images(f"{d['due']} due · {d['learned']} learned · {d['total']} total · "
+                                     f"`{d['thread_id']}`"))
                 if dm.button("🎯 Study deck", key=f"study_deck_{d['thread_id']}", type="secondary"):
                     st.session_state.review_jump_thread = d["thread_id"]
                     st.rerun()
@@ -230,8 +231,8 @@ with tab_browse:
             icon = "🃏" if c["kind"] == "flashcard" else "📝"
             meta_bits = [b for b in (c.get("category"), c.get("source_ref"), c["thread_id"]) if b]
             preview = " ".join(c["question"].split())[:95]
-            with st.expander(f"{idx}. {icon} {preview}"):
-                st.caption(" · ".join(meta_bits))
+            with st.expander(no_images(f"{idx}. {icon} {preview}")):
+                st.caption(no_images(" · ".join(meta_bits)))
                 st.markdown(f"**Q:** {to_streamlit_md(c['question'])}")
                 if c.get("answer"):
                     st.markdown(f"**A:** {to_streamlit_md(c['answer'])}")

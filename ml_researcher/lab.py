@@ -1867,6 +1867,7 @@ def _write_morning_report(
 
     if not report_md:
         report_md = _fallback_report(run_id, target, baseline, experiments, repo_dir)
+        report_md, _ = guards.filter_urls(report_md, allowed_urls)
 
     private_dir(LAB_REPORTS_DIR)
     date_tag = datetime.now(UTC).strftime("%Y-%m-%d")

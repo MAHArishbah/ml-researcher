@@ -117,7 +117,7 @@ def _render_pdf(markdown: str, title: str) -> tuple[bytes, bool]:
     """(PDF bytes, rendered_ok). Never raises: see the module docstring for the fallbacks."""
     if not AVAILABLE:
         return _note_pdf(f"PDF export needs pandoc and XeLaTeX. Install them in WSL with: {INSTALL}"), False
-    md = to_streamlit_md(markdown)
+    md = to_streamlit_md(markdown, images=True)
     with tempfile.TemporaryDirectory(prefix="mlr-pdf-") as d:
         tmp = Path(d)
         md = _stage_generated_images(md, tmp)

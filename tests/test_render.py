@@ -6,7 +6,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-from ml_researcher.render import FOUND_SOURCES_CSS, found_line, short_url
+from ml_researcher.render import FOUND_SOURCES_CSS, found_line, no_images, short_url
 from ml_researcher.render import to_streamlit_md as md
 
 
@@ -287,3 +287,12 @@ def test_dark_light_theme_toggle_persists_and_switches_streamlit_config(tmp_path
         assert shared.load_theme() == "dark"
     finally:
         st._config.set_option("theme.base", prev_base)
+
+
+@pytest.mark.parametrize("text", [
+    "![a](https://x.example/p)", "![a][r]\n\n[r]: //x.example/p", "`` ` `` ![a](//x.example/p)",
+    "```\nopen fence ![a](//x.example/p)", "$x$![a](//x.example/p)", "[![a](//x.example/p)](//x.example/q)",
+])
+def test_images_never_render_in_the_app(text):
+    assert "![" not in md(text) and "![" not in no_images(text)
+    assert "![" in md(text, images=True)               # the PDF export stages the app's own illustrations itself

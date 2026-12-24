@@ -1,6 +1,8 @@
 """Link and query guards: only links a tool returned may appear in a reply; query relaxation isn't blocked."""
 from types import SimpleNamespace
 
+import pytest
+
 from ml_researcher import websearch
 from ml_researcher.guards import call_key, filter_urls, find_urls, norm_url, source_urls
 
@@ -79,3 +81,24 @@ def test_find_urls():
     assert find_urls("a https://x.org/y, b (see https://z.io/p).") == ["https://x.org/y,", "https://z.io/p"]
     assert norm_url("https://x.org/y,") == norm_url("https://x.org/y")
     assert find_urls(None) == []
+
+
+@pytest.mark.parametrize("text", [
+    "![a](https://evil.example/p?d=1)", "![a](HTTPS://evil.example/p)", "![a](//evil.example/p)",
+    "![a](https&#58;//evil.example/p)", "![a](\\/\\/evil.example/p)", "![a](/\\evil.example/p)",
+    "![a](https:evil.example/p)", '![a]( <//evil.example/p> "t")', "![a [b] c](//evil.example/p)",
+    "[![a](//evil.example/p)](//evil.example/q)", "![a][r]\n\n[r]: //evil.example/p", "> [r]: HTTPS://evil.example/p",
+])
+def test_filter_urls_removes_every_spelling_of_an_unknown_address(text):
+    out, removed = filter_urls(text, ["https://arxiv.org/abs/1"])
+    assert "evil" not in out and removed
+
+
+def test_filter_urls_turns_an_allowed_image_into_a_link():
+    out, removed = filter_urls("![fig](https://github.com/a/b/fig.png?d=1)", ["https://github.com/a/b"])
+    assert (out, removed) == ("[fig](https://github.com/a/b/fig.png?d=1)", [])
+
+
+def test_filter_urls_leaves_code_and_relative_links_alone():
+    text = "`f[i](x)` and vec![1](2), a[0](//) [local](docs/a.md) [top](#top)\n[paper](https://arxiv.org/abs/1 \"t\")"
+    assert filter_urls(text, ["https://arxiv.org/abs/1"]) == (text, [])
