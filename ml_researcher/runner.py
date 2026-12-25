@@ -303,9 +303,9 @@ def run_turn(graph, thread_id: str, prompt: str,
         values = graph.get_state(cfg).values
         turn = sum(isinstance(m, HumanMessage) for m in values.get("messages", []))
         tpot = (t_last - t_first) / (reply_tokens - 1) if t_first and reply_tokens > 1 else None
-        # tools run this turn; an answer-only turn runs none (the state still holds the last research turn's list)
-        calls = ((values.get("tool_calls") or []) + (["url_reader"] if values.get("read_url") else [])
-                 if values.get("route") == "research" else [])
+        # tools run this turn; an answer-only turn runs none (the state still holds the earlier turns' lists)
+        calls = {"research": (values.get("tool_calls") or []) + (["url_reader"] if values.get("read_url") else []),
+                 "activity": values.get("activity_calls") or []}.get(values.get("route"), [])
         fields = {**ids, "event": "request", "status": status, "error_code": error_code, "error": error,
                   "route": values.get("route"), "turn": turn,
                   "main_model": MAIN_MODEL.split(":", 1)[-1], "researcher_model": RESEARCHER_MODEL.split(":", 1)[-1],

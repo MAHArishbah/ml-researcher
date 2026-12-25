@@ -153,16 +153,18 @@ def dashboard():
                "the turn axis, drag to pan, double-click to reset.")
 
     # ---- 5. tool mix ----
-    st.header("5. Tool mix (research turns)")
+    st.header("5. Tool mix")
     tools = log_data.tool_counts(req)
     if tools.empty:
-        st.info("No research turns in this range.")
+        st.info("No tools used in this range.")
     else:
         st.altair_chart(alt.Chart(tools).mark_bar().encode(
-            y=alt.Y("tool:N", sort="-x", title=None), x=alt.X("per_turn:Q", title="calls per research turn"),
+            y=alt.Y("tool:N", sort="-x", title=None), x=alt.X("per_turn:Q", title="calls per turn"),
             tooltip=["tool:N", "calls:Q", alt.Tooltip("per_turn:Q", format=".2f"),
                      alt.Tooltip("turns_using:Q", format=".0%", title="share of turns using it")]
         ).properties(height=30 * len(tools) + 20), width="stretch")
+        st.caption("Paper, notes, code and video tools: per research turn. W&B, GitHub activity and git tools: per "
+                   "turn about your own runs and commits.")
     quality = log_data.tool_quality(calls[calls["request_id"].isin(req["request_id"])])
     if not quality.empty:
         st.dataframe(quality, hide_index=True, width="stretch", column_config={

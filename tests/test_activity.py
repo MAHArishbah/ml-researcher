@@ -1,12 +1,15 @@
 """Questions about the user's own W&B runs, GitHub activity and git history: read-only, only when asked for."""
 import json
+import logging
 import subprocess
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
 
-from ml_researcher import activity, graph
+from ml_researcher import activity, graph, log_data, runner
 
 RUN = {"id": "x", "name": "ab12cd34", "displayName": "big", "state": "finished", "createdAt": "2026-12-20",
        "config": json.dumps({"lr": {"value": 0.1}, "_wandb": {"value": {}}, "key": {"value": "sk-" + "a1" * 15}}),
@@ -142,6 +145,26 @@ def test_turn_answers_from_what_was_read(servers, monkeypatch):
     assert out["route"] == "activity" and "val loss 1.5" in seen[0]
     assert good in out["messages"][-1].content and planted not in out["messages"][-1].content
     assert out["messages"][0].content == "How did my last run do?"           # findings are not saved in the chat
+
+
+def test_the_log_counts_this_turns_tools(servers, monkeypatch, caplog):
+    """Not the earlier turns' and not an earlier research turn's, and the Dashboard shows them."""
+    used = [["wandb_runs", "wandb_runs"], ["github_activity"]]
+    monkeypatch.setattr(graph, "run_researcher", lambda *a: ("found", ["k"], [], used.pop(0), []))
+    monkeypatch.setattr(graph.cache, "invoke", lambda *a, **kw: AIMessage(content="1.5"))
+    g = graph.build_graph(InMemorySaver())
+    g.update_state({"configurable": {"thread_id": "t"}}, {"route": "research", "tool_calls": ["arxiv_search"] * 3},
+                   as_node="answer")
+    with caplog.at_level(logging.INFO):
+        runner.run_turn(g, "t", "How did my last run do?")
+        runner.run_turn(g, "t", "What did I commit this week?")
+    logged = [r.json_fields for r in caplog.records if getattr(r, "json_fields", {}).get("event") == "request"]
+    assert [r["tool_call_counts"] for r in logged] == [{"wandb_runs": 2}, {"github_activity": 1}]
+    assert [r["tool_calls"] for r in logged] == [2, 1]
+    research = [{"route": "research", "tool_call_counts": {"arxiv_search": 3}}] * 4
+    shown = log_data.tool_counts(pd.DataFrame(logged + research)).set_index("tool")
+    assert shown.loc["wandb_runs", ["calls", "per_turn", "turns_using"]].tolist() == [2, 1, 0.5]
+    assert shown.loc["arxiv_search", ["calls", "per_turn", "turns_using"]].tolist() == [12, 3, 1]
 
 
 def _route(monkeypatch, action, text, previous=None):

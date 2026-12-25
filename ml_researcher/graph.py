@@ -124,6 +124,7 @@ class ResearchState(TypedDict, total=False):
     page_findings: str                        # the article's text (untrusted data), or why it couldn't be read
     activity_findings: str                    # activity turns: what W&B, GitHub or git returned (untrusted data)
     activity_urls: list                       # ... and the links it contained
+    activity_calls: list                      # ... and the name of every tool run for it (this turn only)
     memory_context: str                       # /memory turns: profile + recalled memories, as a prompt block
     memory_used: list                         # the memories recalled this turn: id, text, score (for the UI)
     check_math: bool | None                   # UI "Check math" checkbox: True=run, False=skip, None=use MATH_CHECK
@@ -300,7 +301,7 @@ def activity_researcher(state: ResearchState) -> dict:
     text, _, urls, calls, _ = run_researcher(agent, topic, "choose the tool and its arguments from the request")
     _flag("activity findings", text)
     return {"activity_findings": text[:FINDINGS_LIMIT], "activity_urls": urls, "allowed_urls": urls,
-            "tool_calls": calls}
+            "activity_calls": calls}
 
 
 def web_researcher(state: ResearchState) -> dict:

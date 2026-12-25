@@ -189,14 +189,17 @@ def phase_spans(req: pd.DataFrame, steps: pd.DataFrame) -> pd.DataFrame:
 
 
 def tool_counts(req: pd.DataFrame) -> pd.DataFrame:
-    """Calls per tool over research turns: total, per research turn, and share of turns that used it."""
-    research = req[req["route"] == "research"] if not req.empty else req
-    rows = [(tool, n) for counts in research.get("tool_call_counts", pd.Series(dtype=object)).dropna()
-            for tool, n in counts.items()]
-    if not rows:
+    """Calls per tool: total, per turn, and share of turns that used it. Research and activity turns (own runs and
+    commits) have different tools, so each tool is compared with the turns of its own kind."""
+    parts = []
+    for route in ("research", "activity"):
+        turns = req[req["route"] == route] if not req.empty else req
+        rows = [(tool, n) for counts in turns.get("tool_call_counts", pd.Series(dtype=object)).dropna()
+                for tool, n in counts.items()]
+        if rows:
+            out = (pd.DataFrame(rows, columns=["tool", "n"]).groupby("tool")
+                   .agg(calls=("n", "sum"), turns=("n", "size")).reset_index())
+            parts.append(out.assign(per_turn=out["calls"] / len(turns), turns_using=out["turns"] / len(turns)))
+    if not parts:
         return pd.DataFrame(columns=["tool", "calls", "per_turn", "turns_using"])
-    df = pd.DataFrame(rows, columns=["tool", "n"])
-    out = df.groupby("tool").agg(calls=("n", "sum"), turns=("n", "size")).reset_index()
-    out["per_turn"] = out["calls"] / len(research)
-    out["turns_using"] = out["turns"] / len(research)
-    return out.sort_values("calls", ascending=False)
+    return pd.concat(parts, ignore_index=True).sort_values("calls", ascending=False)
