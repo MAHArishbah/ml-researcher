@@ -2,6 +2,7 @@
 The embeddings client is the real SDK client; only the layer that would send its requests is replaced."""
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import httpx
@@ -162,3 +163,55 @@ def test_a_cache_that_times_out_falls_back_to_the_plain_call_and_can_be_created_
     assert cache.get_or_create("gemini-3.8-flash", "k", "system", PREFIX, 600) == "cachedContents/7"
     assert len(google.sent) == google.paced == 2
     assert set(google.sent[0].extensions["timeout"].values()) == {30}
+
+
+@pytest.fixture
+def slow_create(monkeypatch):
+    """Creating a cache for a prefix that starts with "slow" gets no answer until .answer is set; .created: every
+    request, by the first word of its prefix."""
+    s = SimpleNamespace(created=[], asked=threading.Event(), answer=threading.Event())
+
+    def create(model, config):
+        word = config.contents[0].parts[0].text.split()[0]
+        s.created.append(word)
+        if word == "slow":
+            s.asked.set()
+            assert s.answer.wait(20)
+        return SimpleNamespace(name=f"cachedContents/{word}", usage_metadata=None)
+    caches = SimpleNamespace(create=create, delete=lambda name: None)
+    monkeypatch.setattr(embeddings, "client", lambda: SimpleNamespace(caches=caches))
+    monkeypatch.setattr(cache.ratelimit, "wait", lambda: None)
+    monkeypatch.setattr(cache, "_caches", {"done": ("cachedContents/done", 9e12)})
+    monkeypatch.setattr(cache, "_failed", {})
+    yield s
+    s.answer.set()
+
+
+def _create(word: str, key: str) -> str | None:
+    return cache.get_or_create("gemini-3.8-flash", key, "system", [HumanMessage(f"{word} " + PREFIX[0].content)], 600)
+
+
+def test_a_slow_cache_of_another_conversation_holds_nobody_up(slow_create):
+    other = next(k for k in map(str, range(1000)) if hash(k) % 64 != hash("slow") % 64)
+    with ThreadPoolExecutor(2) as ex:
+        slow = ex.submit(_create, "slow", "slow")
+        assert slow_create.asked.wait(10)
+
+        def meanwhile():
+            cache.drop("done")                                   # a finished answer
+            return _create("quick", other)                       # another conversation's next question
+        try:
+            assert ex.submit(meanwhile).result(timeout=5) == "cachedContents/quick"
+            assert "done" not in cache._caches and not slow.done()
+        finally:
+            slow_create.answer.set()
+        assert slow.result(timeout=10) == "cachedContents/slow"
+
+
+def test_calls_with_the_same_prefix_still_create_one_cache(slow_create):
+    with ThreadPoolExecutor(3) as ex:
+        calls = [ex.submit(_create, "slow", "slow") for _ in range(3)]
+        assert slow_create.asked.wait(10)
+        slow_create.answer.set()
+        assert [c.result(timeout=10) for c in calls] == ["cachedContents/slow"] * 3
+    assert slow_create.created == ["slow"]

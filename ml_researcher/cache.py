@@ -31,7 +31,8 @@ MAX_CACHES = 256
 MAX_FAILED = 1024
 _caches: dict[str, tuple[str, float]] = {}   # key -> (cache name, expiry epoch) (Gemini explicit caches)
 _failed: dict[str, bool] = {}                # keys permanently rejected (400 INVALID_ARGUMENT, e.g. < 4096 tokens)
-_lock = threading.Lock()
+_lock = threading.Lock()                     # for the two dicts above; never held during a request
+_creating = [threading.Lock() for _ in range(64)]      # picked by key: calls with the same prefix create one cache
 
 
 def _plain(llm, schema):
@@ -60,15 +61,17 @@ def _content(msg) -> "types.Content":
 
 
 def get_or_create(model: str, key: str, system: str, prefix: list, ttl: int) -> str | None:
-    """Gemini cache name for (system, prefix messages), creating it if needed; None if caching isn't possible."""
-    with _lock:
-        now = time.time()
-        _evict_expired(now)
-        hit = _caches.get(key)
-        if hit and hit[1] > now + 30:                       # keep a margin so it can't expire mid-call
-            return hit[0]
-        if key in _failed or len(system) + sum(len(text_of(m)) for m in prefix) < MIN_CACHE_CHARS:
-            return None
+    """Gemini cache name for (system, prefix messages), creating it if needed; None if caching isn't possible.
+    A slow request only holds up calls with the same prefix, not other conversations or drop()."""
+    with _creating[hash(key) % len(_creating)]:
+        with _lock:
+            now = time.time()
+            _evict_expired(now)
+            hit = _caches.get(key)
+            if hit and hit[1] > now + 30:                   # keep a margin so it can't expire mid-call
+                return hit[0]
+            if key in _failed or len(system) + sum(len(text_of(m)) for m in prefix) < MIN_CACHE_CHARS:
+                return None
         t0 = time.monotonic()
         try:
             ratelimit.wait()
@@ -77,13 +80,16 @@ def get_or_create(model: str, key: str, system: str, prefix: list, ttl: int) -> 
         except Exception as e:
             permanent = _is_permanent(e)
             if permanent:
-                if len(_failed) >= MAX_FAILED:
-                    _failed.pop(next(iter(_failed)))
-                _failed[key] = True
+                with _lock:
+                    if len(_failed) >= MAX_FAILED:
+                        _failed.pop(next(iter(_failed)))
+                    _failed[key] = True
             log.warning("cache create failed: %s", str(e)[:200], extra={"json_fields": {
                 "event": "cache_error", "key": key, "permanent": permanent, "error": str(e)[:300]}})
             return None
-        _caches[key] = (c.name, time.time() + ttl)
+        with _lock:
+            _evict_expired(time.time())                     # others may have been added meanwhile: keep to MAX_CACHES
+            _caches[key] = (c.name, time.time() + ttl)
     tokens = getattr(c.usage_metadata, "total_token_count", None)
     log.info("cache created %s (%s tokens)", key, tokens, extra={"json_fields": {
         "event": "cache_create", "key": key, "tokens": tokens, "ttl_s": ttl,
