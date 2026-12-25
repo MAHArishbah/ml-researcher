@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pandas as pd
@@ -130,7 +131,8 @@ def test_local_commits(tmp_path, monkeypatch):
     monkeypatch.setattr(activity, "_repos", {"at": 0.0, "dirs": {}})
     assert [h["text"] for h in activity.local_commits("proj", text="first [x]")["hits"]] == ["First [x]"]
     assert "proj" in activity.local_commits("other")["message"]
-    assert {h["text"] for h in activity.local_commits()["hits"]} == {"First [x]", "Second"}
+    recent = activity.local_commits()["hits"][0]["text"].split("\n")
+    assert [line.split(" Me: ")[1] for line in recent] == ["Second", "First [x]"]
 
 
 def _old_commit(git: list, message: str, date: str) -> None:
@@ -152,15 +154,53 @@ def test_recent_commits_of_all_projects_at_once(tmp_path, monkeypatch):
             subprocess.run([*git, "commit", "-q", "-m", "New\n\nwith a long explanation"], check=True)
     monkeypatch.setattr(activity, "CODE_DIRS", [tmp_path])
     monkeypatch.setattr(activity, "_repos", {"at": 0.0, "dirs": {}})
-    texts = lambda **kw: [h["text"] for h in activity.local_commits(**kw)["hits"]]
-    assert texts() == ["New", "quiet old"]                                   # subjects only, newest first
-    assert texts(since="2020-01-02") == ["New", "busy old", "quiet old"] or \
-           texts(since="2020-01-02") == ["New", "quiet old", "busy old"]
-    assert texts(project="busy", max_results=1) == ["New\n\nwith a long explanation"]
-    assert "1 file changed" in texts(project="busy", max_results=1, sizes=True)[0]
+    lists = lambda **kw: {h["project"]: [line.split(" Me: ")[1] for line in h["text"].split("\n")]
+                          for h in activity.local_commits(**kw)["hits"]}
+    assert lists() == {"busy": ["New"], "quiet": ["quiet old"]} and list(lists()) == ["busy", "quiet"]   # newest first
+    assert lists(since="2020-01-02") == {"busy": ["New", "busy old"], "quiet": ["quiet old"]}
+    full = activity.local_commits("busy", max_results=1)
+    assert full["hits"][0]["text"] == "New\n\nwith a long explanation" and "Only the newest 1" in full["note"]
+    assert "1 file changed" in activity.local_commits("busy", max_results=1, sizes=True)["hits"][0]["text"]
     assert activity.local_commits(since="last week")["status"] == "error"
-    monkeypatch.setattr(activity, "MAX_COMMITS", 2)
-    assert sorted(h["project"] for h in activity.local_commits(since="2020-01-01")["hits"]) == ["busy", "quiet"]
+
+
+def test_a_shortened_commit_list_says_so(tmp_path, monkeypatch):
+    day = lambda n: datetime(2026, 12, 1, tzinfo=UTC) + timedelta(minutes=n)
+    found = {"small": [(day(0), "small one")], "big": [(day(n), f"big {n:03}") for n in range(300, 0, -1)]}
+    monkeypatch.setattr(activity, "LIST_CHARS", 700)
+    out = activity._commit_lists(found, "")
+    big, small = out["hits"]
+    assert big["text"].startswith("big 300\nbig 299") and small["text"] == "small one"       # no project disappears
+    assert big["commits"] == "300+" and big["older_not_shown"] == f"{300 - len(big['text'].splitlines())}+"
+    assert "older_not_shown" in out["note"] and "older_not_shown" not in small
+    assert "older_not_shown" not in str(activity._commit_lists({"small": found["small"]}, ""))
+
+
+def test_the_last_run_is_in_the_project_used_last(servers):
+    """Not in the one created last."""
+    asked = []
+
+    def reply(args):
+        if args["query"] == activity._PROJECTS:
+            return {"models": {"edges": [{"node": n} for n in (
+                {"name": "newest", "createdAt": "2026-12-20", "lastActive": "2026-12-21", "runCount": 1},
+                {"name": "empty", "createdAt": "2026-12-19", "lastActive": None, "runCount": 0},
+                {"name": "in-use", "createdAt": "2026-11-01", "lastActive": "2026-12-22", "runCount": 7})]}}
+        asked.append(args["variables"]["project"])
+        return {"project": {"runs": {"edges": [{"node": RUN}]}}}
+    servers.replies["query_wandb_tool"] = reply
+    out = activity.wandb_runs()
+    assert [p["project"] for p in out["projects"]] == ["in-use", "newest", "empty"] and asked == ["in-use"]
+    assert out["hits"][0]["url"].endswith("/in-use/runs/ab12cd34") and "latest runs of in-use" in out["note"]
+
+
+def test_metrics_logged_at_different_steps(servers):
+    servers.replies["query_wandb_tool"] = lambda a: {"project": {"run": {"displayName": "big", "sampledHistory": [
+        [{"_step": 1, "train": 2.5}, {"_step": 2, "train": 2.0}], [{"_step": 10, "val": 3.0}], []]}}}
+    text = activity.wandb_history("p", ["r1"], ["train", "val", "typo"])["hits"][0]["text"]
+    assert text == "step, train\n1, 2.5\n2, 2\n\nstep, val\n10, 3\n\nstep, typo\n(no points)"
+    specs = [json.loads(s)["keys"] for s in servers.sent[0][2]["variables"]["specs"]]
+    assert specs == [["_step", "train"], ["_step", "val"], ["_step", "typo"]]
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -327,7 +367,7 @@ def test_results_reach_the_answer_as_they_came(servers, monkeypatch, caplog):
         out = _activity_turn(monkeypatch, model)
     assert len(model.seen) == 2 and "Already read" in model.seen[0] and "nanogpt" in model.seen[0]
     found = out["activity_findings"]
-    assert found.index("Call again with one") < found.index("ab12cd34") and '\\"val/loss\\": 1.5' in found
+    assert found.index("Most recently active") < found.index("ab12cd34") and '\\"val/loss\\": 1.5' in found
     assert "DONE" not in found and "sk-a1" not in found
     assert out["activity_calls"] == ["wandb_runs", "wandb_runs"]
     assert out["activity_urls"] == ["https://wandb.ai/me/nanogpt", "https://wandb.ai/me/nanogpt/runs/ab12cd34"]

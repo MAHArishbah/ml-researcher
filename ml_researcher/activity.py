@@ -24,6 +24,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
+from itertools import zip_longest
 from pathlib import Path
 
 from . import codeindex
@@ -39,8 +40,10 @@ IDLE_S = 300.0                            # a connection is kept open this long 
 MAX_ITEMS = 20
 MAX_KEYS = 40                             # config values / metrics kept per run
 HISTORY_POINTS = 40
+LATEST_RUNS = 3                           # shown with the list of projects
 TEXT_CHARS = 2000                         # of one issue, pull request or commit message
-RECENT_DAYS, MAX_COMMITS = 14, 60         # commits listed when no project is named
+RECENT_DAYS = 14                          # commits listed when no project is named,
+MAX_LOOK, LIST_CHARS = 200, 9000          # ... at most this many per project, and characters in all
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}")
 _METRIC = re.compile(r"[\w][\w ./:@\-]{0,99}")
@@ -256,7 +259,7 @@ def _checked(pattern: re.Pattern, value: str, what: str) -> str:
 _VIEWER = "query Viewer { viewer { entity } }"
 _PROJECTS = """query Projects($entity: String!, $limit: Int) {
   models(entityName: $entity, first: $limit) {
-    edges { node { id name createdAt } } pageInfo { endCursor hasNextPage } } }"""
+    edges { node { id name createdAt lastActive runCount } } pageInfo { endCursor hasNextPage } } }"""
 _RUN_LIST = """query Runs($entity: String!, $project: String!, $limit: Int, $order: String, $filters: JSONString) {
   project(name: $project, entityName: $entity) {
     runs(first: $limit, order: $order, filters: $filters) {
@@ -308,7 +311,7 @@ def wandb_runs(project: str = "", name: str = "", state: str = "", sort_by: str 
     """List the user's own Weights & Biases runs with their settings and final metrics, newest first.
 
     Args:
-        project: W&B project name. Leave empty to get the list of projects first.
+        project: W&B project name. Leave empty to get all projects and the latest runs of the most recently active one.
         name: only runs whose display name contains this text.
         state: only runs in this state: running, finished, failed or crashed.
         sort_by: a final metric to rank by, e.g. val_loss, instead of newest first.
@@ -318,9 +321,16 @@ def wandb_runs(project: str = "", name: str = "", state: str = "", sort_by: str 
     entity, n = _wandb_entity(), _count(max_results)
     if not project:
         nodes = [e["node"] for e in _gql(_PROJECTS, {"entity": entity, "limit": MAX_ITEMS})["models"]["edges"]]
-        return {"projects": [{"project": p["name"], "created": p.get("createdAt"),
-                              "url": f"https://wandb.ai/{entity}/{p['name']}"} for p in nodes
-                             if _NAME.fullmatch(p["name"])], "note": "Call again with one of these projects."}
+        nodes = sorted((p for p in nodes if _NAME.fullmatch(p["name"])), reverse=True,
+                       key=lambda p: p.get("lastActive") or p.get("createdAt") or "")
+        found = {"projects": [{"project": p["name"], "last_active": p.get("lastActive"), "runs": p.get("runCount"),
+                               "url": f"https://wandb.ai/{entity}/{p['name']}"} for p in nodes],
+                 "note": "Most recently active project first. Call again with a project to see its runs."}
+        latest = wandb_runs(nodes[0]["name"], max_results=LATEST_RUNS).get("hits") if nodes else None
+        if latest:
+            found |= {"hits": latest, "note": f"Most recently active project first; hits: the latest runs of "
+                                              f"{nodes[0]['name']}. Call again with another project to see its runs."}
+        return found
     project = _checked(_NAME, project, "project")
     filters = {}
     if name:
@@ -360,17 +370,19 @@ def wandb_history(project: str, run_ids: list[str], metrics: list[str]) -> dict:
         raise ValueError("give at least one run id and one metric")
     hits = []
     for run in (_checked(_NAME, r, "run id") for r in run_ids[:3]):
+        # one series per metric: asked for together, W&B returns only the steps that have all of them, often none
         found = (_gql(_HISTORY, {"entity": entity, "project": project, "run": run, "specs": [
-            json.dumps({"keys": ["_step", *keys], "samples": HISTORY_POINTS})]}).get("project") or {}).get("run")
+            json.dumps({"keys": ["_step", k], "samples": HISTORY_POINTS}) for k in keys]}).get("project")
+            or {}).get("run")
         if not found:
             raise RuntimeError(f"W&B has no run {run} in {project}")
-        rows = (found.get("sampledHistory") or [[]])[0]
-        lines = ["step, " + ", ".join(keys)]
-        for row in rows:
-            lines.append(", ".join(f"{v:.5g}" if isinstance(v := row.get(k), float) else str(v)[:30]
-                                   for k in ("_step", *keys)))
-        hits.append({"run_id": run, "run": _clean(found.get("displayName"), 200), "points": len(rows),
-                     "url": f"https://wandb.ai/{entity}/{project}/runs/{run}", "text": "\n".join(lines)})
+        series = []
+        for k, rows in zip_longest(keys, (found.get("sampledHistory") or [])[:len(keys)]):
+            lines = [", ".join(f"{v:.5g}" if isinstance(v := row.get(c), float) else str(v)[:30] for c in ("_step", k))
+                     for row in rows or []]
+            series.append("\n".join([f"step, {k}", *(lines or ["(no points)"])]))
+        hits.append({"run_id": run, "run": _clean(found.get("displayName"), 200),
+                     "url": f"https://wandb.ai/{entity}/{project}/runs/{run}", "text": "\n\n".join(series)})
     return {"hits": hits}
 
 
@@ -522,45 +534,65 @@ def _commits(folder: Path, n: int, *extra: str) -> list:
             for r in rows]
 
 
+def _subjects(folder: Path, filters: list) -> list:
+    """[(date, "day sha author: first line")] newest first, unredacted; without filters only recent ones or the last."""
+    try:
+        out = _git(folder, "log", f"-n{MAX_LOOK}", "--date=iso-strict", "--pretty=format:%ad%x1f%h%x1f%an%x1f%s",
+                   *filters)
+    except (RuntimeError, OSError, subprocess.SubprocessError):                  # e.g. no commit yet
+        return []
+    rows = [r.split("\x1f", 3) for r in out.split("\n") if r.count("\x1f") >= 3]
+    start = datetime.now(UTC) - timedelta(days=RECENT_DAYS)
+    kept = [r for i, r in enumerate(rows) if filters or i == 0 or datetime.fromisoformat(r[0]) > start]
+    return [(datetime.fromisoformat(day), f"{day[:10]} {sha} {author[:40]}: {subject[:120]}")
+            for day, sha, author, subject in kept]
+
+
+def _commit_lists(found: dict, period: str) -> dict:
+    """One hit per project, the most recently changed one first. To fit LIST_CHARS the oldest commits of the longest
+    lists are left out, and counted: an answer must not pass a shortened list off as everything."""
+    shown = {name: [line for _, line in rows] for name, rows in found.items()}
+    size = sum(len(line) + 1 for lines in shown.values() for line in lines)
+    while size > LIST_CHARS and len(longest := max(shown.values(), key=len)) > 1:
+        size -= len(longest.pop()) + 1
+    hits, cut = [], False
+    for name in sorted(found, key=lambda n: found[n][0][0], reverse=True):
+        total, lines = len(found[name]), shown[name]
+        hits.append({"project": name, "commits": f"{total}{'+' if total >= MAX_LOOK else ''}",
+                     "text": codeindex.redact("\n".join(lines))[0]})
+        if len(lines) < total or total >= MAX_LOOK:
+            cut = hits[-1]["older_not_shown"] = f"{total - len(lines)}{'+' if total >= MAX_LOOK else ''}"
+    return {"hits": hits, "note": period + "First lines only; name a project for whole messages." + (
+        " Some lists are cut (older_not_shown): the answer must give the full count and say so." if cut else "")}
+
+
 @_tool
 def local_commits(project: str = "", text: str = "", since: str = "", sizes: bool = False,
                   max_results: int = 10) -> dict:
     """Read the git history of the user's projects on this computer, including commits that were never pushed.
 
     Args:
-        project: project folder name. Leave empty for all projects: the first line of each one's recent commits.
+        project: project folder name. Leave empty for all projects: the first lines of the last 14 days' commits.
         text: only commits whose message contains this text.
         since: only commits after this date, e.g. 2026-12-01.
         sizes: True = also how many files and lines each commit changed (slow; needs a project).
-        max_results: commits to return (1-20), per project if project is empty.
+        max_results: with a project: commits to return (1-20).
     """
     repos, n = _local_repos(), _count(max_results)
     extra = ["-i", "--fixed-strings", f"--grep={text[:200]}"] if text else []
     if since:
         extra.append(f"--since={_checked(_DAY, since[:10], 'date')}T00:00:00")
     if not project:
-        recent = datetime.now(UTC) - timedelta(days=RECENT_DAYS)
-
-        def look(item):
-            try:
-                found = _commits(item[1], n, *extra)
-            except (RuntimeError, OSError, subprocess.SubprocessError):          # e.g. no commit yet
-                return []
-            return [{"project": item[0], **c, "text": c["text"].split("\n", 1)[0][:200]} for i, c in enumerate(found)
-                    if extra or i == 0 or datetime.fromisoformat(c["date"]) > recent]
+        names = list(repos)[:60]
         with ThreadPoolExecutor(8) as ex:
-            found = list(ex.map(look, list(repos.items())[:60]))
-        date = lambda h: datetime.fromisoformat(h["date"])
-        latest, older = [h for hs in found for h in hs[:1]], [h for hs in found for h in hs[1:]]
-        hits = (latest + sorted(older, key=date, reverse=True))[:MAX_COMMITS]     # every project stays in the list
-        return {"hits": sorted(hits, key=date, reverse=True),
-                "note": f"At most {n} commits per project" + ("." if extra else f", from the last {RECENT_DAYS} days "
-                        "or else the latest one.") + " Name a project for whole messages and older commits."}
+            found = dict(zip(names, ex.map(lambda name: _subjects(repos[name], extra), names), strict=True))
+        return _commit_lists({name: rows for name, rows in found.items() if rows},
+                             "" if extra else f"The last {RECENT_DAYS} days, or else the latest commit. ")
     folder = next((d for n, d in repos.items() if n.lower() == project.strip().lower()), None)
     if folder is None:
         raise ValueError(f"no git project named {project[:80]!r}; known: {', '.join(list(repos)[:40])}")
-    return {"hits": [{"project": folder.name, **c}
-                     for c in _commits(folder, n, *extra, *(["--shortstat"] if sizes else []))]}
+    hits = [{"project": folder.name, **c} for c in _commits(folder, n, *extra, *(["--shortstat"] if sizes else []))]
+    return {"hits": hits, **({"note": f"Only the newest {n}: there can be more."} if len(hits) == n else {})}
 
 
 def tools() -> list:

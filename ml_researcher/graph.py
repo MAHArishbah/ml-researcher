@@ -315,7 +315,8 @@ def activity_researcher(state: ResearchState) -> dict:
                           *([f"Already read:\n{known}"] if known else [])])
     text, _, urls, calls, _ = run_researcher(agent, topic, "choose the tools and their arguments from the request")
     text = "\n\n".join(t for t in (known, text) if t)
-    urls, calls = [u for r in lists for u in source_urls(r)] + urls, [tool.__name__ for tool in first] + calls
+    urls = list(dict.fromkeys([u for r in lists for u in source_urls(r)] + urls))
+    calls = [tool.__name__ for tool in first] + calls
     _flag("activity findings", text)
     return {"activity_findings": text[:ACTIVITY_LIMIT], "activity_urls": urls, "allowed_urls": urls,
             "activity_calls": calls}
