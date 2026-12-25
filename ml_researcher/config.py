@@ -36,6 +36,9 @@ VISION_MODEL = _spec(os.getenv("VISION_MODEL") or RESEARCHER_MODEL)       # imag
 WEB_SEARCH = os.getenv("WEB_SEARCH", "true").lower() == "true"          # allow /web questions (Gemini grounding)
 CODE_DIRS = [Path(os.path.expanduser(p.strip())) for p in os.getenv("CODE_DIRS", "/mnt/e/AI_ML/Prac").split(",")
              if p.strip()]                                            # your code, indexed with ingest --code
+# folders inside CODE_DIRS that are left out, by full path; default: this project's own scratch folder
+CODE_SKIP_DIRS = [Path(os.path.expanduser(p.strip())) for p in os.getenv(
+    "CODE_SKIP_DIRS", str(Path(__file__).resolve().parent.parent / "experiments")).split(",") if p.strip()]
 CODE_SANDBOX = os.getenv("CODE_SANDBOX", "auto").lower()                  # auto (MAIN_MODEL's provider) | google_genai
                                                                           # | anthropic | none
 

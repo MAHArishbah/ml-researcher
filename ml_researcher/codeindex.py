@@ -22,7 +22,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .config import CODE_DIRS
+from .config import CODE_DIRS, CODE_SKIP_DIRS
 from .store_chroma import ChromaIndex
 
 log = logging.getLogger("ml_researcher.codeindex")
@@ -139,7 +139,7 @@ def _list_dir(folder: str) -> tuple[list, list]:
                         continue
                     if e.is_dir():
                         if not (e.name in SKIP_DIRS or e.name.startswith(".")
-                                or "site-packages" in e.name):
+                                or "site-packages" in e.name or p in CODE_SKIP_DIRS):
                             folders.append(e.path)
                     elif (p.suffix.lower() in CODE_EXTS and not is_secret_file(p) and not e.name.startswith("~$")
                           and e.stat().st_size <= MAX_BYTES.get(p.suffix.lower(), DEFAULT_MAX_BYTES)):

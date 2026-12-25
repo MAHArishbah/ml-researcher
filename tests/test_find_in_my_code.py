@@ -1,9 +1,12 @@
 """Live code search: the files as they are now, no secrets, right line numbers, nothing silently left out."""
 import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from ml_researcher import codeindex, tools
+from ml_researcher import codeindex, config, tools
 from ml_researcher import graph as g
 from ml_researcher.guards import call_key
 
@@ -153,3 +156,21 @@ def test_walk_keeps_its_rules(project, tmp_path):
     project("big.py", "x" * (codeindex.DEFAULT_MAX_BYTES + 1))
     assert sorted(codeindex.walk(tmp_path)) == sorted(keep)
     assert list(codeindex.walk(tmp_path / "missing")) == []
+
+
+def test_a_left_out_folder_is_not_searched_or_indexed(project, tmp_path, monkeypatch):
+    from ml_researcher import ingest
+    scratch = project("app/experiments/try.py", "def draft():\n    pass\n")
+    project("other/experiments/kept.py", "def draft():\n    pass\n")          # same folder name, another project
+    monkeypatch.setattr(codeindex, "CODE_SKIP_DIRS", [tmp_path / "app" / "experiments"])
+    assert _found("draft") == [("other/experiments/kept.py", "draft", 1)]
+    monkeypatch.setattr(ingest, "WALK", codeindex.walk)
+    monkeypatch.setattr(ingest, "STORE", SimpleNamespace(indexed_files=lambda: {str(scratch): 1.0}))
+    state = {"roots": [str(tmp_path)]}
+    plan = ingest.plan(state | ingest.discover(state))
+    assert plan["gone"] == [str(scratch)] and [Path(f["path"]).name for f in plan["todo"]] == ["kept.py"]
+
+
+@pytest.mark.skipif("CODE_SKIP_DIRS" in os.environ, reason="set in .env")
+def test_only_this_projects_scratch_folder_is_left_out_by_default():
+    assert [Path(config.__file__).resolve().parent.parent / "experiments"] == config.CODE_SKIP_DIRS
