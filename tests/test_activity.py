@@ -38,6 +38,18 @@ def servers(monkeypatch):
     ("How do I log my training runs to wandb?", False), ("explain my run-length encoding idea", False),
     ("latest commits to pytorch", False), ("derive the ELBO", False), ("what do my notes say about my runs?", False),
     ("in my code, where are commits parsed?", False), ("how does flow matching run in latent space?", False),
+    ("show my runs", True), ("my best runs with lr 0.1", True), ("why did my last two sweeps fail?", True),
+    ("what changed in my last commit?", True), ("last commit to my nanogpt repo", True), ("issues on my github", True),
+    ("What did I merge yesterday?", True), ("are my PRs reviewed?", True),
+    # ordinary questions with the same words: these need research, not the git history
+    ("What are the issues in my derivation of the ELBO?", False), ("open issues in our field", False),
+    ("are there any issues in my training loop?", False), ("should I commit to my current architecture?", False),
+    ("why does my training run out of memory?", False), ("my GPU runs out of memory with batch size 64", False),
+    ("my model runs slowly on CPU, why?", False), ("my model runs on the CPU, how do I fix it?", False),
+    ("what if my optimizer runs AdamW with weight decay?", False), ("compare our method with PRs we read about", False),
+    ("why does my PR curve drop at high recall?", False), ("our PR-AUC is 0.4, is that bad?", False),
+    ("did I merge the attention heads correctly?", False),
+    ("how many epochs should my training run for?", False),
 ])
 def test_only_questions_about_own_activity(servers, text, expected):
     assert activity.wanted(text) is expected

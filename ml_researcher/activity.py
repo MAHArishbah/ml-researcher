@@ -43,14 +43,26 @@ _SHA = re.compile(r"[0-9a-fA-F]{7,40}")
 
 
 # ---------- which questions this is for ----------
-_OWN = r"\b(?:my|our)\s+(?:[\w&/.\-]+\s+){0,3}?"
+# "my last two runs", but not across a preposition: "our method with PRs"
+_OWN = r"\b(?:my|our)\s+(?:(?!(?:with|in|on|to|for|from|of|and|or|than|against)\b)[\w&/.\-]+\s+){0,3}?"
 _WANDB_WORD = r"(?:\bwandb\b|\bw&b|\bweights\s*(?:&|and)\s*biases\b)"
 _RUNS = re.compile(rf"{_OWN}(?<!to )(?:runs?|sweeps?)\b|\bmy\s+{_WANDB_WORD}"
                    rf"|^(?=.*{_WANDB_WORD}).*\b(?:last|latest|newest|recent|best|which|compare|list|show)\s+"
                    r"(?:[\w&/.\-]+\s+){0,3}?(?<!to )runs?\b", re.IGNORECASE | re.DOTALL)
-_CHANGES = re.compile(rf"{_OWN}(?:commits?|pull\s+requests?|prs?|github\s+issues?|git\s+(?:log|history))\b"
-                      r"|\b(?:commits?|issues?|pull\s+requests?|prs?)\s+(?:in|on|to|of|from)\s+(?:my|our)\b"
-                      r"|\bmy\s+github\b|\bdid\s+i\s+(?:commit|push|merge)\b", re.IGNORECASE)
+# "run" as a verb: my GPU runs out of memory, my model runs on the CPU
+_RUN_VERB = re.compile(r"\bruns?\s+(?:out|into|slow(?:ly|er)?|fast(?:er)?)\b"
+                       r"|\b(?:models?|[cgt]pus?|code|scripts?|loops?|optimi[sz]ers?|networks?|notebooks?|laptop|computer"
+                       r"|machine|program|app|server|pipeline|kernel)\s+runs?\s+(?:on|in|at|with|without|for|only|the|an?"
+                       r"|and|adamw?|sgd)\b|\bshould\s+(?:my|our)\s+(?:[\w\-]+\s+){0,3}?run\b", re.IGNORECASE)
+_REPO = r"(?:my|our)\s+(?:[\w.\-]+\s+){0,3}?(?:repos?|repositor(?:y|ies)|github)\b"
+# PR is also precision-recall: "my PR curve"
+_PRS = r"(?:pull\s+requests?|prs?(?![\s\-]+(?:curves?|auc|area|plots?|space|scores?)\b))"
+# "issues in my derivation" and "commit to my architecture" are ordinary questions: those words need a repository
+_CHANGES = re.compile(rf"{_OWN}(?:commits?|{_PRS}|github\s+issues?|git\s+(?:log|history))\b"
+                      rf"|\b(?:commits|{_PRS})\s+(?:in|on|to|of|from)\s+(?:my|our)\b"
+                      rf"|\b(?:commit|issues?)\s+(?:in|on|to|of|from|for)\s+{_REPO}"
+                      r"|\bmy\s+github\b|\bdid\s+i\s+commit\b|\b(?:what|when|which)\b.*\bdid\s+i\s+(?:push|merge)\b",
+                      re.IGNORECASE)
 _HOW_TO = re.compile(r"^\s*(?:how\s+(?:do|can|could|should|would|to)\b|can\s+you\s+explain|explain\b)", re.IGNORECASE)
 _OWN_FILES = re.compile(r"\bmy\s+(?:own\s+)?(?:notes?|code|notebooks?)\b", re.IGNORECASE)
 _COMMAND = re.compile(r"(?<!\S)/activity(?!\S)", re.IGNORECASE)
@@ -79,7 +91,8 @@ def wanted(typed: str) -> bool:
         return bool(tools())
     if _HOW_TO.search(typed) or _OWN_FILES.search(typed):
         return False
-    return bool((wandb_on() and _RUNS.search(typed)) or ((github_on() or git_on()) and _CHANGES.search(typed)))
+    runs = wandb_on() and _RUNS.search(_RUN_VERB.sub(" ", typed))
+    return bool(runs or ((github_on() or git_on()) and _CHANGES.search(typed)))
 
 
 # ---------- MCP ----------
