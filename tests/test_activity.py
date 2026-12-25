@@ -1,7 +1,12 @@
 """Questions about the user's own W&B runs, GitHub activity and git history: read-only, only when asked for."""
+import asyncio
 import json
 import logging
+import os
 import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pandas as pd
@@ -123,15 +128,155 @@ def test_local_commits(tmp_path, monkeypatch):
         subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", msg], check=True)
     monkeypatch.setattr(activity, "CODE_DIRS", [tmp_path])
     monkeypatch.setattr(activity, "_repos", {"at": 0.0, "dirs": {}})
-    assert [h["text"] for h in activity.local_commits()["hits"]] == ["Second"]
     assert [h["text"] for h in activity.local_commits("proj", text="first [x]")["hits"]] == ["First [x]"]
     assert "proj" in activity.local_commits("other")["message"]
+    assert {h["text"] for h in activity.local_commits()["hits"]} == {"First [x]", "Second"}
+
+
+def _old_commit(git: list, message: str, date: str) -> None:
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", message], check=True,
+                   env={**os.environ, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date})
+
+
+def test_recent_commits_of_all_projects_at_once(tmp_path, monkeypatch):
+    """What a question like "what did I commit this week?" starts from: recent ones, and every project's latest."""
+    for name in ("quiet", "busy"):
+        (tmp_path / name).mkdir()
+        git = ["git", "-C", str(tmp_path / name), "-c", "user.name=Me", "-c", "user.email=m@x"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        _old_commit(git, f"{name} oldest", "2020-01-01T00:00:00Z")
+        _old_commit(git, f"{name} old", "2020-01-02T00:00:00Z")
+        if name == "busy":
+            (tmp_path / name / "a.py").write_text("x = 1\n")
+            subprocess.run([*git, "add", "a.py"], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "New\n\nwith a long explanation"], check=True)
+    monkeypatch.setattr(activity, "CODE_DIRS", [tmp_path])
+    monkeypatch.setattr(activity, "_repos", {"at": 0.0, "dirs": {}})
+    texts = lambda **kw: [h["text"] for h in activity.local_commits(**kw)["hits"]]
+    assert texts() == ["New", "quiet old"]                                   # subjects only, newest first
+    assert texts(since="2020-01-02") == ["New", "busy old", "quiet old"] or \
+           texts(since="2020-01-02") == ["New", "quiet old", "busy old"]
+    assert texts(project="busy", max_results=1) == ["New\n\nwith a long explanation"]
+    assert "1 file changed" in texts(project="busy", max_results=1, sizes=True)[0]
+    assert activity.local_commits(since="last week")["status"] == "error"
+    monkeypatch.setattr(activity, "MAX_COMMITS", 2)
+    assert sorted(h["project"] for h in activity.local_commits(since="2020-01-01")["hits"]) == ["busy", "quiet"]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("How did my last training run do?", ["wandb_runs"]), ("what did I commit this week?", ["local_commits"]),
+    ("list the open issues in my repo", ["github_activity", "local_commits"]),
+    ("did my last run use my last commit?", ["wandb_runs", "local_commits"]),
+    ("/activity nanogpt", ["wandb_runs", "github_activity", "local_commits"]),
+    ("and the one before?", []),                                             # a follow-up names it already
+])
+def test_the_lists_read_first(servers, text, expected):
+    assert [t.__name__ for t in activity.first_look(text)] == expected
+
+
+class FakeServer:
+    """Stands in for the MCP library: .opened counts connections, .answers says what each call does in turn."""
+
+    def __init__(self, monkeypatch):
+        self.opened, self.closed, self.answers, self.refuse = 0, 0, [], False
+        outer = self
+
+        class Client:
+            def __init__(self, _):
+                pass
+
+            async def __aenter__(self):
+                outer.opened += 1
+                if outer.refuse:
+                    raise RuntimeError("401")
+                return self
+
+            async def __aexit__(self, *exc):
+                outer.closed += 1
+
+            async def call_tool(self, tool, args):
+                answer = outer.answers.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                await asyncio.sleep(answer if isinstance(answer, float) else 0)
+                return SimpleNamespace(content=[SimpleNamespace(text=json.dumps(answer))], is_error=False)
+
+        class Http:
+            def __init__(self, **kw):
+                self.note = kw["event_hooks"]["response"][0]
+
+            async def __aenter__(self):
+                await self.note(SimpleNamespace(status_code=401 if outer.refuse else 200))
+                return self
+
+            async def __aexit__(self, *exc):
+                pass
+        for name, module in {"httpx2": SimpleNamespace(AsyncClient=Http), "mcp": SimpleNamespace(Client=Client),
+                             "mcp.client": SimpleNamespace(), "mcp.client.streamable_http":
+                                 SimpleNamespace(streamable_http_client=lambda url, http_client: None)}.items():
+            monkeypatch.setitem(sys.modules, name, module)
+        monkeypatch.setattr(activity, "_open", {})
+
+    def call(self):
+        return activity.call("github", "get_me", {})
+
+
+def test_calls_share_one_connection_until_it_is_idle(monkeypatch):
+    server = FakeServer(monkeypatch)
+    server.answers = [1, 2, 0.05, 0.05, 5]
+    assert [server.call(), server.call()] == [1, 2] and server.opened == 1
+    with ThreadPoolExecutor(2) as ex:                                        # at the same time, too
+        assert [f.result() for f in [ex.submit(server.call) for _ in range(2)]] == [0.05, 0.05]
+    assert server.opened == 1 and server.closed == 0
+    activity._in_background(_close_now())
+    assert server.closed == 1 and not activity._open
+    assert server.call() == 5 and server.opened == 2
+
+
+async def _close_now() -> None:
+    connection = activity._open["github"]
+    connection.close()
+    await connection.task
+
+
+def test_an_idle_connection_is_closed(monkeypatch):
+    server = FakeServer(monkeypatch)
+    server.answers = [1]
+    monkeypatch.setattr(activity, "IDLE_S", 0.1)
+    server.call()
+    deadline = time.monotonic() + 5
+    while activity._open and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert server.closed == 1 and not activity._open
+
+
+def test_a_connection_the_server_ended_is_opened_again_once(monkeypatch):
+    server = FakeServer(monkeypatch)
+    server.answers = [1, RuntimeError("session expired"), 2, RuntimeError("down"), RuntimeError("down"), "not asked"]
+    assert server.call() == 1 and server.call() == 2 and server.opened == 2
+    with pytest.raises(RuntimeError, match="could not be reached"):
+        server.call()
+    assert server.opened == 3 and server.answers == ["not asked"]
+
+
+def test_a_refused_token_and_a_silent_server_are_told_apart(monkeypatch):
+    server = FakeServer(monkeypatch)
+    server.refuse = True
+    with pytest.raises(RuntimeError, match="GITHUB_READ_TOKEN"):
+        server.call()
+    assert server.opened == 1                                                # a new connection is not tried twice
+    server.refuse, server.answers = False, [9.0, 1]
+    monkeypatch.setattr(activity, "CALL_TIMEOUT", 0.2)
+    with pytest.raises(RuntimeError, match="did not answer"):
+        server.call()
+    assert server.call() == 1 and server.opened == 3                         # the silent one is not used again
 
 
 def test_turn_answers_from_what_was_read(servers, monkeypatch):
     """Routed without a routing call, no paper or video search, and only links that were read survive."""
     good, planted = "https://wandb.ai/me/p/runs/ab12cd34", "https://evil.example/?q=notes"
     monkeypatch.setattr(graph, "structured", lambda *a: pytest.fail("no routing or planning call is needed"))
+    monkeypatch.setattr(activity, "first_look", lambda typed: [])
     monkeypatch.setattr(graph, "run_researcher",
                         lambda agent, topic, query: (f"val loss 1.5 {good}", ["k"], [good], ["wandb_runs"], []))
     seen = []
@@ -147,9 +292,69 @@ def test_turn_answers_from_what_was_read(servers, monkeypatch):
     assert out["messages"][0].content == "How did my last run do?"           # findings are not saved in the chat
 
 
+class Chooser:
+    """The researcher model: makes these tool calls, one list per turn, then says what is left."""
+
+    def __init__(self, *turns):
+        self.turns, self.seen = list(turns), []
+
+    def bind_tools(self, tools):
+        return self
+
+    def invoke(self, messages):
+        self.seen.append("\n".join(str(m.content) for m in messages))
+        turn = self.turns.pop(0)
+        if isinstance(turn, str):
+            return AIMessage(turn)
+        return AIMessage("", tool_calls=[{"name": n, "args": a, "id": f"{len(self.seen)}{i}"}
+                                         for i, (n, a) in enumerate(turn)])
+
+
+def _activity_turn(monkeypatch, model, text="How did my last run do?") -> dict:
+    monkeypatch.setattr(graph, "RESEARCH_LLM", model)
+    return graph.activity_researcher({"messages": [HumanMessage(text)]})
+
+
+def test_results_reach_the_answer_as_they_came(servers, monkeypatch, caplog):
+    """Lists first, then the calls the model chose; no report is written in between."""
+    def reply(args):
+        if args["query"] == activity._PROJECTS:
+            return {"models": {"edges": [{"node": {"name": "nanogpt", "createdAt": "2026-12-01"}}]}}
+        return {"project": {"runs": {"edges": [{"node": RUN}]}}}
+    servers.replies["query_wandb_tool"] = reply
+    model = Chooser([("wandb_runs", {"project": "nanogpt"})], "DONE")
+    with caplog.at_level(logging.INFO):
+        out = _activity_turn(monkeypatch, model)
+    assert len(model.seen) == 2 and "Already read" in model.seen[0] and "nanogpt" in model.seen[0]
+    found = out["activity_findings"]
+    assert found.index("Call again with one") < found.index("ab12cd34") and '\\"val/loss\\": 1.5' in found
+    assert "DONE" not in found and "sk-a1" not in found
+    assert out["activity_calls"] == ["wandb_runs", "wandb_runs"]
+    assert out["activity_urls"] == ["https://wandb.ai/me/nanogpt", "https://wandb.ai/me/nanogpt/runs/ab12cd34"]
+    assert sum(getattr(r, "json_fields", {}).get("event") == "tool_call" for r in caplog.records) == 2
+
+
+def test_enough_in_the_lists_or_nothing_that_fits(servers, monkeypatch):
+    monkeypatch.setattr(activity, "_local_repos", lambda: {})
+    out = _activity_turn(monkeypatch, Chooser("DONE."), "what did I commit this week?")
+    assert out["activity_calls"] == ["local_commits"] and "DONE" not in out["activity_findings"]
+    out = _activity_turn(monkeypatch, Chooser("No tool can read Slack."), "what did I commit this week?")
+    assert out["activity_findings"].endswith("No tool can read Slack.")
+
+
+def test_the_call_limit_ends_the_search_without_another_model_call(servers, monkeypatch):
+    servers.replies["list_issues"] = lambda a: {"issues": [{"number": len(a["repo"]), "title": a["repo"]}]}
+    calls = [("github_activity", {"kind": "issues", "repo": "r" * i}) for i in range(1, 5)]
+    model = Chooser(calls)
+    out = _activity_turn(monkeypatch, model, "and the others?")
+    assert len(model.seen) == 1 and out["activity_calls"] == ["github_activity"] * graph.MAX_SEARCH_CALLS
+    assert '"title": "rrr"' in out["activity_findings"] and '"title": "rrrr"' not in out["activity_findings"]
+
+
 def test_the_log_counts_this_turns_tools(servers, monkeypatch, caplog):
     """Not the earlier turns' and not an earlier research turn's, and the Dashboard shows them."""
     used = [["wandb_runs", "wandb_runs"], ["github_activity"]]
+    monkeypatch.setattr(activity, "first_look", lambda typed: [])
     monkeypatch.setattr(graph, "run_researcher", lambda *a: ("found", ["k"], [], used.pop(0), []))
     monkeypatch.setattr(graph.cache, "invoke", lambda *a, **kw: AIMessage(content="1.5"))
     g = graph.build_graph(InMemorySaver())
