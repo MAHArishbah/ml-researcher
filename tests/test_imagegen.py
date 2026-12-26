@@ -221,6 +221,8 @@ def test_invariant3_text_only_capped_prompt_and_no_followup_image_resend(img_env
     assert len(fake.calls) == 1
     assert fake.calls[0]["contents"] == ["a" * 40]          # text-only, capped at IMAGE_MAX_PROMPT_CHARS
     assert fake.calls[0]["config"].candidate_count == 1
+    assert fake.calls[0]["config"].response_modalities == ["IMAGE"]
+    assert fake.calls[0]["config"].system_instruction == imagegen.IMAGE_SYSTEM_INSTRUCTION
     assert "AI-generated illustration (model: gemini-3.1-flash-image)" in reply
     assert "Clean vector diagram." in reply
     assert "not sent" in reply                              # explicit notice that attachments were not sent

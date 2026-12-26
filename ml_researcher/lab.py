@@ -1435,15 +1435,17 @@ def implement_and_smoke_test(
             else f"Repairing arXiv:{aid} variant (retry {attempt}/{max_repairs})"
         )
         budget.step(label)
-        err_block = f"\n\n<previous_error>\n{last_error[:2000]}\n</previous_error>" if last_error else ""
+        safe_err = last_error[:2000].replace("</", "&lt;/")
+        err_block = f"\n\n<previous_error>\n{safe_err}\n</previous_error>" if last_error else ""
+        safe_title = str(paper.get("title") or "").replace("</", "&lt;/")[:300]
+        safe_change = str(paper.get("change_summary") or "").replace("</", "&lt;/")[:500]
+        safe_body = paper_body[:12000].replace("</", "&lt;/")
         raw_reply = _llm_stream_text(budget, LAB_CODER_LLM, [
             SystemMessage(prompt("LAB_IMPLEMENT", target_description=tgt.description, contract=tgt.contract)),
             HumanMessage(
-                f"PAPER: {paper['title']} (arXiv:{aid})\n"
-                f"TARGET: {tgt.name} ({tgt.id})\n"
-                f"TARGET CHANGE: {paper.get('change_summary', '')}\n\n"
+                f"TARGET: {tgt.name} ({tgt.id}) — arXiv:{aid}\n\n"
                 f"<baseline_model_py>\n{baseline_model_src}\n</baseline_model_py>\n\n"
-                f"<paper>\n{paper_body[:12000]}\n</paper>{err_block}"
+                f"<paper>\nTITLE: {safe_title}\nSUMMARY: {safe_change}\n\n{safe_body}\n</paper>{err_block}"
             ),
         ])
         parsed_summary, code = _parse_model_response(raw_reply)

@@ -22,9 +22,11 @@ import json
 import math
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -199,11 +201,9 @@ ALLOWED_IMPORTS = frozenset({
     "itertools",
     "math",
     "numbers",
-    "operator",
     "torch",
     "torch.nn",
     "torch.nn.functional",
-    "torch.utils",
     "torch.utils.checkpoint",
     "typing",
 })
@@ -224,30 +224,48 @@ FORBIDDEN_CALLS = frozenset({
     "vars",
 })
 
+FORBIDDEN_NAMES = FORBIDDEN_CALLS | frozenset({
+    "__builtins__",
+    "__loader__",
+    "__spec__",
+    "__build_class__",
+})
+
+ALLOWED_DUNDER_ATTRS = frozenset({
+    "__init__",
+    "__call__",
+    "__len__",
+    "__getitem__",
+    "__repr__",
+    "__post_init__",
+    "__enter__",
+    "__exit__",
+})
+
 FORBIDDEN_ATTRS = frozenset({
     "_C",
-    "__builtins__",
-    "__class__",
-    "__code__",
-    "__dict__",
-    "__globals__",
-    "__import__",
-    "__loader__",
-    "__mro__",
-    "__spec__",
-    "__subclasses__",
+    "ag_frame",
+    "attrgetter",
     "builtins",
+    "cell_contents",
     "cpp_extension",
+    "cr_frame",
     "ctypes",
     "execv",
     "execve",
+    "f_back",
+    "f_builtins",
+    "f_globals",
+    "f_locals",
     "fork",
     "from_file",
+    "gi_frame",
     "hub",
     "importlib",
     "jit",
     "link",
     "load",
+    "methodcaller",
     "multiprocessing",
     "numpy",
     "onnx",
@@ -264,6 +282,7 @@ FORBIDDEN_ATTRS = frozenset({
     "symlink",
     "sys",
     "system",
+    "tb_frame",
     "tofile",
 })
 
@@ -338,8 +357,14 @@ def validate_model_code(
                 errors.append(f"forbidden import from '{node.module}' (line {node.lineno})")
             else:
                 for alias in node.names:
+                    if alias.name == "*":
+                        errors.append(f"wildcard import not allowed (line {node.lineno})")
+                        continue
                     full = f"{node.module}.{alias.name}"
                     if alias.name in FORBIDDEN_ATTRS or (
+                        alias.name.startswith("__") and alias.name.endswith("__")
+                        and alias.name not in ALLOWED_DUNDER_ATTRS
+                    ) or (
                         node.module == "torch" and alias.name in ("load", "save", "hub", "jit", "serialization")
                     ):
                         errors.append(f"forbidden imported symbol '{full}' (line {node.lineno})")
@@ -347,9 +372,13 @@ def validate_model_code(
             if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_CALLS:
                 errors.append(f"forbidden builtin call '{node.func.id}()' (line {node.lineno})")
         elif isinstance(node, ast.Attribute):
-            if node.attr in FORBIDDEN_ATTRS:
+            is_bad_dunder = (
+                node.attr.startswith("__") and node.attr.endswith("__")
+                and node.attr not in ALLOWED_DUNDER_ATTRS
+            )
+            if node.attr in FORBIDDEN_ATTRS or is_bad_dunder:
                 errors.append(f"forbidden attribute access '.{node.attr}' (line {node.lineno})")
-        elif isinstance(node, ast.Name) and node.id in ("__builtins__", "__loader__", "__spec__"):
+        elif isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
             errors.append(f"forbidden name '{node.id}' (line {node.lineno})")
 
     for cls_name in required_classes:
@@ -401,6 +430,7 @@ def _build_bwrap_cmd(
     venv_dir: Path | None = None,
     use_systemd_scope: bool = True,
     data_ro_bind: tuple[Path, str] | None = None,
+    max_mem_mb: int = 3072,
 ) -> list[str]:
     bw = bwrap_path()
     if not bw:
@@ -411,7 +441,12 @@ def _build_bwrap_cmd(
     if use_systemd_scope and _systemd_scope_available():
         sr = shutil.which("systemd-run")
         if sr:
-            prefix = [sr, "--user", "--scope", "-q", "-p", f"TasksMax={TASKS_MAX}", "--"]
+            prefix = [
+                sr, "--user", "--scope", "-q",
+                "-p", f"TasksMax={TASKS_MAX}",
+                "-p", f"MemoryMax={int(max_mem_mb)}M",
+                "--",
+            ]
 
     cmd = [
         *prefix,
@@ -634,7 +669,14 @@ def run_in_sandbox(
             data_bind = (Path(data_path).resolve(), tgt.data_mount_name)
 
         out_name = "smoke.json" if mode == "smoke" else "metrics.json"
-        train_args = [
+        extra_args = dict(tgt.harness_args)
+        if block_size is not None and "block_size" in extra_args:
+            extra_args["block_size"] = block_size
+        # Place target extra_args BEFORE host-enforced flags so host limits can never be overridden
+        train_args: list[str] = []
+        for k, v in extra_args.items():
+            train_args += [f"--{k.replace('_', '-')}", str(v)]
+        train_args += [
             "--mode", mode,
             "--data", f"/work/data/{tgt.data_mount_name}",
             "--out", f"/out/{out_name}",
@@ -648,39 +690,75 @@ def run_in_sandbox(
             "--param-min", str(tgt.param_range[0]),
             "--param-max", str(tgt.param_range[1]),
         ]
-        extra_args = dict(tgt.harness_args)
-        if block_size is not None and "block_size" in extra_args:
-            extra_args["block_size"] = block_size
-        for k, v in extra_args.items():
-            train_args += [f"--{k.replace('_', '-')}", str(v)]
 
-        cmd = _build_bwrap_cmd(work_dir, out_dir, train_args, venv_dir=eff_venv, data_ro_bind=data_bind)
-        try:
-            proc = subprocess.run(
+        cmd = _build_bwrap_cmd(
+            work_dir, out_dir, train_args, venv_dir=eff_venv, data_ro_bind=data_bind, max_mem_mb=max_mem_mb
+        )
+        max_output_bytes = 4 * 1024 * 1024
+
+        def _tail(f) -> str:
+            f.flush()
+            size = f.tell()
+            f.seek(max(0, size - 4000))
+            return f.read().decode("utf-8", errors="replace")[-4000:]
+
+        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=err_f,
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired as e:
+            deadline = time.monotonic() + timeout_s
+            timed_out = False
+            output_overflow = False
+            try:
+                while proc.poll() is None:
+                    if time.monotonic() > deadline:
+                        timed_out = True
+                        break
+                    if (out_f.tell() + err_f.tell()) > max_output_bytes:
+                        output_overflow = True
+                        break
+                    time.sleep(0.05)
+            finally:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    proc.wait()
+            stdout_tail = _tail(out_f)
+            stderr_tail = _tail(err_f)
+            returncode = proc.returncode if proc.returncode is not None else 1
+
+        if timed_out:
             return SandboxResult(
                 ok=False,
                 metrics={"ok": False, "status": "timeout", "error": f"Timed out after {timeout_s} s"},
-                stdout=(e.stdout or "")[-4000:] if isinstance(e.stdout, str) else "",
+                stdout=stdout_tail,
                 stderr=f"Timed out after {timeout_s} s",
                 returncode=124,
+            )
+        if output_overflow:
+            return SandboxResult(
+                ok=False,
+                metrics={"ok": False, "status": "error", "error": "Sandbox output exceeded 4 MiB limit"},
+                stdout=stdout_tail,
+                stderr="Sandbox output exceeded 4 MiB limit",
+                returncode=137,
             )
 
         out_file = out_dir / out_name
         metrics = _read_sandbox_metrics(out_file, mode, target=tgt)
-        ok = proc.returncode == 0 and bool(metrics.get("ok"))
+        ok = returncode == 0 and bool(metrics.get("ok"))
         if not ok and "error" not in metrics:
-            metrics["error"] = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[-500:]
+            metrics["error"] = (stderr_tail or stdout_tail or f"exit code {returncode}").strip()[-500:]
         return SandboxResult(
             ok=ok,
             metrics=metrics,
-            stdout=(proc.stdout or "")[-4000:],
-            stderr=(proc.stderr or "")[-4000:],
-            returncode=proc.returncode,
+            stdout=stdout_tail,
+            stderr=stderr_tail,
+            returncode=returncode,
         )

@@ -67,12 +67,15 @@ def is_empty(result) -> bool:
 #   - instruction-like phrases in tool output are flagged (logged + a note to the model), never obeyed.
 
 _DEST = r"(<[^<>\n]*>|[^\s<>)]+)"                                    # a Markdown link destination, as written
-_MD_LINK = re.compile(rf"!?\[([^\[\]]*)\]\(\s*{_DEST}(?:\s[^)]*)?\)")   # [label](dest "title"), and images
-_MD_DEST = re.compile(rf"\]\(\s*{_DEST}(?:\s[^)]*)?\)")                 # the same behind a label with brackets in it
-_MD_REF = re.compile(rf"^([ \t>*+-]*\[[^\]\n]+\]:\s*){_DEST}", re.M)     # [label]: dest
-_BARE_URL = re.compile(r"https?://[^\s<>\"'()\[\]]+", re.I)
+_MD_LINK = re.compile(rf"!?\[([^\[\]]*)\]\(\s*{_DEST}(?:\s[^\n)]{{0,300}})?\)")  # [label](dest "title"), and images
+_MD_DEST = re.compile(rf"\]\(\s*{_DEST}(?:\s[^\n)]{{0,300}})?\)")     # behind a label with brackets
+_MD_REF = re.compile(rf"^((?:[ \t>*+-]|\d+[.)])*\[[^\]]+\]:\s*){_DEST}", re.M)   # [label]: dest (ordered/multiline)
+_BARE_URL = re.compile(r"https?://(?:\[[0-9a-fA-F:.]+\]|[^\s<>\"'()\[\]])[^\s<>\"'()\[\]]*", re.I)
+_BARE_WWW = re.compile(r"(?<![/\w.@])www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[^\s<>\"'()\[\]]*)?", re.I)
 _MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 _WEB_ADDRESS = re.compile(r"(?:https?:/*|/{2,})(?=[^/])", re.I)
+_ANY_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)
+_PREFIX_HOSTS = ("github.com/", "huggingface.co/")
 _SUSPICIOUS = re.compile(
     r"ignore (all |any )?(the )?(previous|prior|above|earlier) (instructions|prompts?|messages)"
     r"|disregard (all |the )?(previous|prior|above|system)"
@@ -119,28 +122,51 @@ def _has_dot_segments(url: str) -> bool:
 
 
 def _web_address(dest: str) -> str | None:
-    """The http(s) address a browser would open for a Markdown link destination, or None if it isn't one (a relative
-    path, or an index call in code). Entities and backslash escapes are decoded; `//host` counts as an address."""
+    """The http(s) address a browser would open for a Markdown link destination, "" for a disallowed non-HTTP
+    URI scheme (javascript:, data:, file:, vbscript:, ...), or None if it isn't a URL (relative path or code)."""
     d = _MD_ESCAPE.sub(r"\1", html.unescape(dest.strip("<>")))
     d = re.sub(r"[\x00-\x20]", "", d).replace("\\", "/")
     m = _WEB_ADDRESS.match(d)
-    return "https://" + d[m.end():] if m else None
+    if m:
+        return "https://" + d[m.end():]
+    if _ANY_SCHEME.match(d):               # non-http(s) explicit scheme (javascript:, data:, file:, ...) -> block
+        return ""
+    return None
 
 
-def filter_urls(text: str, allowed) -> tuple[str, list]:
-    """Remove links that aren't in `allowed` (or below a repo/subpath of >=2 segments, e.g. a file inside an
-    allowed repo; bare domains never unlock their whole site).
-    [label](bad) keeps only the label; a bare bad URL becomes "[link removed]". An image is loaded without a click,
-    so even an allowed one becomes a link. Returns (text, removed)."""
+def _allow_matcher(allowed):
     ok_set = {norm_url(u) for u in allowed if u}
-    prefixes = tuple(a + "/" for a in ok_set if a.count("/") >= 2 and "?" not in a and "#" not in a)
-    removed = []
+    # Prefix expansion is restricted strictly to 2-segment repo roots on github.com / huggingface.co
+    # so an arbitrary read_url webpage never unlocks its own subtree for exfiltration.
+    prefixes = tuple(
+        a + "/" for a in ok_set
+        if a.startswith(_PREFIX_HOSTS) and a.count("/") == 2 and "?" not in a and "#" not in a
+    )
 
-    def ok(url):
-        if _has_dot_segments(url):         # github.com/org/repo/../../evil/x must not pass as "inside" org/repo
+    def ok(url: str) -> bool:
+        if not url or _has_dot_segments(url):
             return False
         n = norm_url(url)
         return n in ok_set or n.startswith(prefixes)
+
+    return ok
+
+
+def is_url_allowed(url: str, allowed) -> bool:
+    """Positive fail-closed check: True ONLY if `url` is a valid http(s) URL matching `allowed`."""
+    u = (url or "").strip()
+    if not u or not _WEB_ADDRESS.match(u):
+        return False
+    return _allow_matcher(allowed)(u)
+
+
+def filter_urls(text: str, allowed) -> tuple[str, list]:
+    """Remove links that aren't in `allowed` (or below an allowed github.com / huggingface.co repo root;
+    bare domains and arbitrary webpages never unlock their subtrees).
+    [label](bad) keeps only the label; a bare bad URL becomes "[link removed]". An image is loaded without a click,
+    so even an allowed one becomes a link. Returns (text, removed)."""
+    ok = _allow_matcher(allowed)
+    removed = []
 
     def md(m):
         url = _web_address(m[2])
@@ -172,11 +198,19 @@ def filter_urls(text: str, allowed) -> tuple[str, list]:
         removed.append(url)
         return "[link removed]" + m[0][len(url):]
 
+    def bare_www(m):
+        url = m[0].rstrip(".,;:!?")
+        if ok("https://" + url):
+            return m[0]
+        removed.append(url)
+        return "[link removed]" + m[0][len(url):]
+
     for _ in range(5):                     # an image inside a link: taking out the inner one uncovers the outer one
         text, before = _MD_LINK.sub(md, text), text
         if text == before:
             break
-    return _BARE_URL.sub(bare, _MD_REF.sub(ref, _MD_DEST.sub(dest, text))), removed
+    text = _BARE_URL.sub(bare, _MD_REF.sub(ref, _MD_DEST.sub(dest, text)))
+    return _BARE_WWW.sub(bare_www, text), removed
 
 
 def suspicious(text: str) -> list:

@@ -4,7 +4,7 @@ description = "a small (~1.5M-param, 4-layer, CPU-trained) pure-PyTorch Vision T
 
 editable_files = ["model.py"]
 harness = "train.py"
-harness_sha256 = "def614eedd9b615b45e3cc3f2de00ff6a59f4ef1d626481edafda82c38da83ab"
+harness_sha256 = "2108a2db0563a9716fa3f4ef31953c89fb580bf83875a04bfca8783d24c595f1"
 
 data = "~/.ml_researcher/lab_data/cifar-10-python.tar.gz"
 data_env = "LAB_VIT_DATA_PATH"

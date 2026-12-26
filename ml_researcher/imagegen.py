@@ -65,6 +65,11 @@ _BLOCKED_FINISH_REASONS = frozenset({
 })
 DECLINED_MSG = "The image model declined this request"
 NO_IMAGE_MSG = "No image was returned. Try a shorter, purely visual description."
+IMAGE_SYSTEM_INSTRUCTION = (
+    "You are a technical illustrator for a machine learning study assistant. "
+    "Always generate exactly one clear, well-labeled diagram or visual illustration "
+    "depicting the user's description. Never reply with text alone."
+)
 
 _usage_lock = threading.Lock()
 _pil_lock = threading.Lock()
@@ -495,7 +500,8 @@ def generate(
             raise ImageGenCancelled()
         client = _get_client()
         gen_cfg = genai_types.GenerateContentConfig(
-            response_modalities=["TEXT", "IMAGE"],
+            system_instruction=IMAGE_SYSTEM_INSTRUCTION,
+            response_modalities=["IMAGE"],
             candidate_count=1,
         )
         resp = None

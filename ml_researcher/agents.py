@@ -154,11 +154,22 @@ def _paper_missing(ctx, problem: str, enough: bool, error: Exception | None = No
         raise RuntimeError(f"Too few papers could be read: {'; '.join([*ctx.left_out, problem])}") from error
 
 
+def _require_uploaded_file(file_meta: dict) -> dict:
+    """Verify an agent job's file parameter points to a regular file inside `attachments.DOC_DIR`."""
+    if not isinstance(file_meta, dict) or not file_meta.get("path"):
+        raise ValueError("Missing uploaded document path.")
+    valid = attachments._in_doc_dir(file_meta["path"])
+    if valid is None:
+        raise ValueError("Uploaded document must reside inside the uploads folder and cannot be a symlink.")
+    return {**file_meta, "path": str(valid), "ext": valid.suffix.lower().lstrip(".")}
+
+
 def _read_attached(ctx, file_meta: dict, idx: int, query: str, optional: bool) -> tuple[str, dict] | None:
     """An uploaded paper as (text block, metadata). None if it has no text or the PDF reader had to be stopped on it,
     and the agent can do without it (see _paper_missing)."""
+    safe_meta = _require_uploaded_file(file_meta)
     try:
-        block, meta = attachments.prepare_document_block(file_meta, idx, query=query)
+        block, meta = attachments.prepare_document_block(safe_meta, idx, query=query)
     except pdfworker.HelperDied as e:
         _paper_missing(ctx, str(e), optional, e)
         return None
@@ -689,7 +700,9 @@ def run_code_auditor(params: dict, ctx) -> dict:
 
     if file_meta:
         ctx.step(f"Reading attached code file {file_meta.get('name', 'file')}")
-        block, meta = attachments.prepare_document_block(file_meta, 1, query=ref_topic or project_query)
+        block, meta = attachments.prepare_document_block(
+            _require_uploaded_file(file_meta), 1, query=ref_topic or project_query
+        )
         attached_files.append(meta)
         sections.append(f"ATTACHED CODE FILE:\n{block}")
 
@@ -843,7 +856,7 @@ def run_flashcard_maker(params: dict, ctx) -> dict:
         if not file_meta:
             raise ValueError("Upload a document or code file to build flashcards from.")
         ctx.step(f"Extracting {file_meta.get('name', 'attached file')}")
-        block, meta = attachments.prepare_document_block(file_meta, 1, query=topic)
+        block, meta = attachments.prepare_document_block(_require_uploaded_file(file_meta), 1, query=topic)
         attached_files.append(meta)
         source_blocks.append(block)
         label = topic or meta["name"]
@@ -1335,7 +1348,7 @@ def run_deep_verifier(params: dict, ctx) -> dict:
         if not file_meta:
             raise ValueError("Upload a document (PDF/DOCX/MD/TEX) to verify.")
         ctx.step(f"Reading attached file {file_meta.get('name', 'document')}")
-        block, meta = attachments.prepare_document_block(file_meta, 1, query=focus)
+        block, meta = attachments.prepare_document_block(_require_uploaded_file(file_meta), 1, query=focus)
         attached_files.append(meta)
         target_text = block
         target_label = meta["name"]

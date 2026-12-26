@@ -41,12 +41,17 @@ def test_router_failure_falls_back_to_answer_after_a_brief(monkeypatch):
     assert r["route"] == "answer"
 
 
-def test_image_blocks_only_for_this_turn(tmp_path):
-    img = tmp_path / "a.jpg"
+def test_image_blocks_only_for_this_turn(uploads, tmp_path):
+    img = uploads.UPLOADS / "a.jpg"
     img.write_bytes(b"\xff\xd8 fake jpeg")
-    q = HumanMessage("explain", additional_kwargs={"images": [str(img), str(tmp_path / "gone.jpg")]})
+    outside = tmp_path / "outside.jpg"
+    outside.write_bytes(b"\xff\xd8 outside secret")
+    q = HumanMessage(
+        "explain",
+        additional_kwargs={"images": [str(img), str(outside), str(uploads.UPLOADS / "gone.jpg")]},
+    )
     blocks = g._image_blocks({"messages": [q]})
-    assert len(blocks) == 1 and blocks[0]["mime_type"] == "image/jpeg"     # the missing file is skipped
+    assert len(blocks) == 1 and blocks[0]["mime_type"] == "image/jpeg"     # outside & missing files are skipped
     msg = g._with_images(q, blocks)
     assert [b["type"] for b in msg.content] == ["text", "text", "image"]
     assert g._image_blocks({"messages": [q, AIMessage("a"), HumanMessage("next")]}) == []   # a later turn

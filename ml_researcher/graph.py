@@ -307,15 +307,26 @@ def activity_researcher(state: ResearchState) -> dict:
     with ThreadPoolExecutor(len(first) or 1) as ex:                # the copied context keeps the log's request_id
         lists = [f.result() for f in [ex.submit(contextvars.copy_context().run, read, tool) for tool in first]]
     known = "\n\n".join(_wrap(tool.__name__, shown_result(r)[1]) for tool, r in zip(first, lists, strict=True))
+    first_urls = [u for r in lists for u in source_urls(r)]
 
     agent = make_researcher(activity.tools(), "", prompt("RESEARCHER_ACTIVITY", today=time.strftime("%Y-%m-%d")),
-                            collect=True)
-    earlier = "\n\n".join(_spoken(m)[:1500] for m in state["messages"][-3:-1])
-    topic = "\n\n".join([request, *([f"Earlier in this conversation:\n{earlier}"] if earlier else []),
-                          *([f"Already read:\n{known}"] if known else [])])
+                            collect=True, initial_urls=first_urls)
+    # Never feed untrusted <attached_file>/<attached_image> bodies from earlier turns into activity_researcher
+    earlier_parts = [
+        (_typed_of(m) if isinstance(m, HumanMessage) else _spoken(m))[:1500]
+        for m in state["messages"][-3:-1]
+    ]
+    earlier = "\n\n".join(p for p in earlier_parts if p).replace(
+        "</earlier_conversation>", "&lt;/earlier_conversation&gt;"
+    )
+    topic = "\n\n".join([
+        request,
+        *([f"<earlier_conversation>\n{earlier}\n</earlier_conversation>"] if earlier else []),
+        *([f"Already read:\n{known}"] if known else []),
+    ])
     text, _, urls, calls, _ = run_researcher(agent, topic, "choose the tools and their arguments from the request")
     text = "\n\n".join(t for t in (known, text) if t)
-    urls = list(dict.fromkeys([u for r in lists for u in source_urls(r)] + urls))
+    urls = list(dict.fromkeys(first_urls + urls))
     calls = [tool.__name__ for tool in first] + calls
     _flag("activity findings", text)
     return {"activity_findings": text[:ACTIVITY_LIMIT], "activity_urls": urls, "allowed_urls": urls,
@@ -568,14 +579,23 @@ def _log_tool(name: str, args: dict, result, started: float | None = None) -> No
 
 
 _GH_REPO_FROM_URL = re.compile(r"^https://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", re.I)
+_GH_COMMIT_FROM_URL = re.compile(
+    r"^https://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/commit/([0-9a-f]{7,40})$", re.I
+)
+_GH_PR_FROM_URL = re.compile(
+    r"^https://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pull|issues)/(\d+)$", re.I
+)
+_WANDB_RUN_FROM_URL = re.compile(r"^https://wandb\.ai/[^/]+/([^/]+)/runs/([^/?#]+)$", re.I)
 _YT_VID_FROM_URL = re.compile(r"(?:youtube\.com/watch\?v=|youtu\.be/)([A-Za-z0-9_-]{11})")
 _HIT_PAGE_RE = re.compile(r"\[Page\s+(\d+)\]", re.I)
 
 
-def _check_followup_tool_allowlist(tool_name: str, args: dict, attempts: list, task_text: str) -> str | None:
+def _check_followup_tool_allowlist(
+    tool_name: str, args: dict, attempts: list, task_text: str, initial_urls: list | None = None
+) -> str | None:
     """Defense-in-depth URL/resource guard: secondary reader tools may ONLY inspect items already returned by a
     search tool in this researcher run (or an arXiv ID explicitly named in the task). Returns error string or None."""
-    seen_urls = [u for a in attempts for u in a.get("urls", []) if isinstance(u, str)]
+    seen_urls = [*(initial_urls or []), *(u for a in attempts for u in a.get("urls", []) if isinstance(u, str))]
     if tool_name == "github_read_file":
         allowed_repos = {m[1].lower() for u in seen_urls if (m := _GH_REPO_FROM_URL.match(u))}
         req_repo = str(args.get("repo") or "").strip().strip("/").lower()
@@ -595,10 +615,45 @@ def _check_followup_tool_allowlist(tool_name: str, args: dict, attempts: list, t
         req = _parse_arxiv_id(str(args.get("arxiv_id") or ""))
         if not req or req[1] not in allowed_aids:
             return "Call arxiv_search first; only papers returned by search (or named in the topic) may be inspected."
+    elif tool_name == "wandb_history":
+        allowed_runs = {(m[1].lower(), m[2]) for u in seen_urls if (m := _WANDB_RUN_FROM_URL.match(u))}
+        req_proj = str(args.get("project") or "").strip().lower()
+        raw_ids = args.get("run_ids") or []
+        req_ids = [raw_ids] if isinstance(raw_ids, str) else list(raw_ids)
+        if not req_proj or not req_ids or not all((req_proj, str(rid).strip()) in allowed_runs for rid in req_ids):
+            return "Call wandb_runs first; only W&B runs returned by search may have history inspected."
+    elif tool_name == "github_change":
+        req_repo = str(args.get("repo") or "").strip().strip("/").lower()
+        commit = str(args.get("commit") or "").strip().lower()
+        pr = args.get("pull_request")
+        if commit:
+            matched = False
+            for u in seen_urls:
+                if m := _GH_COMMIT_FROM_URL.match(u):
+                    full_r, short_r, sha = f"{m[1]}/{m[2]}".lower(), m[2].lower(), m[3].lower()
+                    if req_repo in (full_r, short_r) and len(commit) >= 7 and sha.startswith(commit):
+                        matched = True
+                        break
+            if not matched:
+                return "Call github_activity first; only commits returned by search may be inspected."
+        elif pr is not None:
+            try:
+                pr_num = int(pr)
+            except (TypeError, ValueError):
+                return "Invalid pull_request number."
+            matched = False
+            for u in seen_urls:
+                if m := _GH_PR_FROM_URL.match(u):
+                    full_r, short_r, num = f"{m[1]}/{m[2]}".lower(), m[2].lower(), int(m[3])
+                    if req_repo in (full_r, short_r) and num == pr_num:
+                        matched = True
+                        break
+            if not matched:
+                return "Call github_activity first; only pull requests returned by search may be inspected."
     return None
 
 
-def make_researcher(tools, source: str, report: str, collect: bool = False):
+def make_researcher(tools, source: str, report: str, collect: bool = False, initial_urls: list | None = None):
     """An agent that calls the tools and writes a report. collect=True: it only chooses the calls, `report` is its
     whole system prompt, and its last message holds the tool results themselves."""
     tool_list = list(tools) if isinstance(tools, (list, tuple)) else [tools]
@@ -650,7 +705,9 @@ def make_researcher(tools, source: str, report: str, collect: bool = False):
                     f"Tool budget used ({MAX_SEARCH_CALLS} searches; only one deep read may follow); not run.")}
                 _log_tool(tname, tc["args"], result)
                 refused = True
-            elif guard_err := _check_followup_tool_allowlist(tname, tc["args"], attempts, state.get("task", "")):
+            elif guard_err := _check_followup_tool_allowlist(
+                tname, tc["args"], attempts, state.get("task", ""), initial_urls=initial_urls
+            ):
                 result = {"status": "error", "message": guard_err}
                 _log_tool(tname, tc["args"], result)
                 repeats += 1        # repeated refused reads would otherwise loop into the recursion limit and
@@ -660,7 +717,7 @@ def make_researcher(tools, source: str, report: str, collect: bool = False):
                 try:
                     result = fn(**tc["args"])
                 except Exception as e:                             # bad arguments etc.
-                    result = {"status": "error", "message": f"{type(e).__name__}: {e}"}
+                    result = {"status": "error", "message": f"{type(e).__name__}: {_clean_error(e)}"}
                 _log_tool(tname, tc["args"], result, t0)
                 rkey = digest(result)
                 if rkey in by_result:                              # no progress: same output as before
@@ -1113,8 +1170,9 @@ def answer(state: ResearchState) -> dict:
                 tail[-1] = HumanMessage(f"{text_of(tail[-1])}\n\n{fresh}")
     mine = state.get("route") == "activity"
     if mine:
+        safe_findings = (state.get("activity_findings") or "(none)").replace("</findings>", "&lt;/findings&gt;")
         tail[-1] = HumanMessage(f"{text_of(tail[-1])}\n\n"
-                                f"{prompt('ANSWER_ACTIVITY', findings=state.get('activity_findings') or '(none)')}")
+                                f"{prompt('ANSWER_ACTIVITY', findings=safe_findings)}")
     if images := _image_blocks(state):              # this turn's question is always the last message of the tail
         tail = [*tail[:-1], _with_images(tail[-1], images)]
     reply = _busy_retry("answer", lambda: cache.invoke(MAIN_LLM, system, prefix, tail,

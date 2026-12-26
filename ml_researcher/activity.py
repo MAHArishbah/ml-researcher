@@ -14,7 +14,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -499,9 +498,17 @@ _repos, _repos_lock = {"at": 0.0, "dirs": {}}, threading.Lock()
 
 
 def _git(folder: Path, *args: str) -> str:
-    """One read-only git command. Settings of the repository that could start a program are switched off."""
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    """One read-only git command. Settings of the repository that could start a program are switched off,
+    and child env is stripped of `.env` secrets."""
+    from . import config
+    env = config.minimal_subprocess_env({
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    })
     r = subprocess.run(["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false",
+                        "-c", "diff.external=", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
                         "-C", str(folder), *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
                        timeout=20, env=env, stdin=subprocess.DEVNULL)
     if r.returncode:
@@ -537,8 +544,8 @@ def _commits(folder: Path, n: int, *extra: str) -> list:
 def _subjects(folder: Path, filters: list) -> list:
     """[(date, "day sha author: first line")] newest first, unredacted; without filters only recent ones or the last."""
     try:
-        out = _git(folder, "log", f"-n{MAX_LOOK}", "--date=iso-strict", "--pretty=format:%ad%x1f%h%x1f%an%x1f%s",
-                   *filters)
+        out = _git(folder, "log", f"-n{MAX_LOOK}", "--no-ext-diff", "--no-textconv",
+                   "--date=iso-strict", "--pretty=format:%ad%x1f%h%x1f%an%x1f%s", *filters)
     except (RuntimeError, OSError, subprocess.SubprocessError):                  # e.g. no commit yet
         return []
     rows = [r.split("\x1f", 3) for r in out.split("\n") if r.count("\x1f") >= 3]

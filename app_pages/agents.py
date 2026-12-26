@@ -5,10 +5,12 @@ from datetime import datetime
 
 import streamlit as st
 
+from app_pages.login import require_login
 from app_pages.shared import backend, list_threads
 from ml_researcher import agents, attachments, jobs, study, tools
 from ml_researcher.render import no_images, to_streamlit_md
 
+require_login()
 saver, _ = backend()
 jobs_conn = jobs.connect()
 threads = list_threads(saver)

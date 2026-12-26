@@ -68,14 +68,17 @@ MAX_FSIZE_BYTES = 64 * 1024 * 1024
 
 def _apply_limits(max_mem_mb: int, threads: int) -> None:
     torch.set_num_threads(max(1, threads))
-    for lim, value in (
+    limits = [
         (resource.RLIMIT_AS, int(max_mem_mb) * 1024 * 1024),
         (resource.RLIMIT_FSIZE, MAX_FSIZE_BYTES),
-    ):
+    ]
+    if hasattr(resource, "RLIMIT_NPROC"):
+        limits.append((resource.RLIMIT_NPROC, 64))
+    for lim, value in limits:
         try:
             _soft, hard = resource.getrlimit(lim)
-            if hard == resource.RLIM_INFINITY or value <= hard:
-                resource.setrlimit(lim, (value, hard))
+            eff = value if hard == resource.RLIM_INFINITY else min(value, hard)
+            resource.setrlimit(lim, (eff, eff))
         except (OSError, ValueError):
             pass
 
@@ -442,15 +445,24 @@ def _enrich_with_arxiv_categories(candidates: dict[str, dict]) -> None:
         log.warning("batched arXiv enrichment failed (continuing with S2 metadata): %s", e)
 
 
+_SAFE_FP_CHARS = re.compile(r"[^A-Za-z0-9 ._/\-]+")
+
+
+def _clean_fp_label(text: str, max_len: int, default: str = "") -> str:
+    s = _SAFE_FP_CHARS.sub(" ", str(text or ""))
+    s = " ".join(s.split()).strip()[:max_len]
+    return s or default
+
+
 def _fingerprint_repo(inspected: dict, existing_targets: list[lab_targets.LabTarget]) -> RepoFingerprint:
-    ctx_text = inspected["context_text"]
-    if hits := guards.suspicious(ctx_text):
+    ctx_text = inspected["context_text"].replace("</", "&lt;/")
+    if hits := guards.suspicious(inspected["context_text"]):
         log.warning("suspicious phrases in inspected repo %s: %s", inspected["source_label"], hits[:5])
 
     targets_listing = "\n".join(
         f"- {t.id} ({t.name}): {t.description}" for t in existing_targets
     )
-    return g._busy_retry(
+    fp = g._busy_retry(
         "lab_backlog_fp",
         lambda: structured(MAIN_LLM, RepoFingerprint).invoke([
             SystemMessage(prompt("LAB_REPO_FINGERPRINT")),
@@ -461,6 +473,13 @@ def _fingerprint_repo(inspected: dict, existing_targets: list[lab_targets.LabTar
             ),
         ]),
     )
+    # Sanitize untrusted LLM-extracted labels before they ever enter privileged SystemMessages or lab_target.toml
+    fp.model_family = _clean_fp_label(fp.model_family, 50, default="PyTorch model")
+    fp.existing_components = [
+        c for raw_c in (fp.existing_components or [])[:12]
+        if (c := _clean_fp_label(raw_c, 40))
+    ]
+    return fp
 
 
 def _curate_papers_for_spec(

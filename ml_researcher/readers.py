@@ -383,14 +383,52 @@ def _read_pdf(p: Path) -> str:
     return "\n\n".join(t for _, t in _pdf_sections(p))
 
 
-def _pptx_shapes(shapes, texts: list, imgs: list):
+OOXML_MAX_ENTRIES = 2000
+OOXML_MAX_UNCOMPRESSED = 200 * 1024 * 1024   # 200 MB uncompressed ceiling for .docx/.pptx archives
+OOXML_MAX_RATIO = 100.0
+PPTX_MAX_GROUP_DEPTH = 16
+MAX_CONVERTER_STDOUT = 50 * 1024 * 1024      # 50 MB stdout cap for antiword/soffice
+
+
+def check_ooxml_zip(source: bytes | Path) -> None:
+    """Reject ZIP bombs in .docx/.pptx archives before python-docx/python-pptx decompresses them in-process."""
+    import io
+    import zipfile
+    buf = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
+    try:
+        with zipfile.ZipFile(buf) as zf:
+            infos = zf.infolist()
+            if len(infos) > OOXML_MAX_ENTRIES:
+                raise ValueError(f"archive has too many entries ({len(infos)}; max {OOXML_MAX_ENTRIES})")
+            total_uncompressed = 0
+            total_compressed = 0
+            for info in infos:
+                if info.file_size < 0 or info.compress_size < 0:
+                    raise ValueError("archive contains invalid entry sizes")
+                total_uncompressed += info.file_size
+                total_compressed += max(info.compress_size, 1)
+                if total_uncompressed > OOXML_MAX_UNCOMPRESSED:
+                    raise ValueError(
+                        f"archive uncompressed size exceeds {OOXML_MAX_UNCOMPRESSED // (1024 * 1024)} MB limit"
+                    )
+                if info.file_size > 1024 * 1024 and (info.file_size / max(info.compress_size, 1)) > OOXML_MAX_RATIO:
+                    raise ValueError("archive rejected by compression-ratio bomb guard")
+            if total_uncompressed > 1024 * 1024 and (total_uncompressed / max(total_compressed, 1)) > OOXML_MAX_RATIO:
+                raise ValueError("archive rejected by compression-ratio bomb guard")
+    except zipfile.BadZipFile as e:
+        raise ValueError("not a valid Office ZIP archive") from e
+
+
+def _pptx_shapes(shapes, texts: list, imgs: list, _depth: int = 0):
+    if _depth > PPTX_MAX_GROUP_DEPTH:
+        return
     from pptx.shapes.autoshape import Shape
     from pptx.shapes.graphfrm import GraphicFrame
     from pptx.shapes.group import GroupShape
     from pptx.shapes.picture import Picture
     for sh in shapes:
         if isinstance(sh, GroupShape):
-            _pptx_shapes(sh.shapes, texts, imgs)
+            _pptx_shapes(sh.shapes, texts, imgs, _depth + 1)
         elif isinstance(sh, Picture):
             imgs.append((sh.image.blob, sh.image.content_type))
         elif isinstance(sh, GraphicFrame) and sh.has_table:
@@ -408,6 +446,7 @@ def _pptx_shapes(shapes, texts: list, imgs: list):
 
 def _pptx_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
     from pptx import Presentation
+    check_ooxml_zip(p)
     slides = []
     for slide in Presentation(str(p)).slides:
         title = ""
@@ -444,6 +483,7 @@ def _read_pptx(p: Path) -> str:
 
 def _docx_sections(p: Path, max_vision_pages: int | None = None) -> list[tuple[str, str]]:
     from docx.table import Table
+    check_ooxml_zip(p)
     d = docx.Document(str(p))
     out: list[tuple[str, str]] = []
     stack: list[tuple[int, str]] = []
@@ -523,7 +563,7 @@ def _run_converter(cmd: list, timeout: float) -> tuple[int, str]:
     end = time.monotonic() + timeout
     with tempfile.TemporaryFile() as out:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
-                                start_new_session=True)
+                                start_new_session=True, env=config.minimal_subprocess_env())
         try:
             while True:
                 with contextlib.suppress(subprocess.TimeoutExpired):
@@ -532,6 +572,8 @@ def _run_converter(cmd: list, timeout: float) -> tuple[int, str]:
                 if 0 < config.PDF_MEMORY_MB < _group_memory_mb(proc.pid):
                     raise RuntimeError(f"{name} needed over {config.PDF_MEMORY_MB:,} MB of memory for this file "
                                        "(PDF_MEMORY_MB in .env sets this limit)")
+                if out.tell() > MAX_CONVERTER_STDOUT:
+                    raise RuntimeError(f"{name} output exceeded {MAX_CONVERTER_STDOUT // (1024 * 1024)} MB limit")
                 if time.monotonic() > end:
                     raise RuntimeError(f"{name} got stuck on this file (over {timeout:.0f} s)")
         finally:
@@ -542,7 +584,7 @@ def _run_converter(cmd: list, timeout: float) -> tuple[int, str]:
                 proc.kill()
             proc.wait()
         out.seek(0)
-        return proc.returncode, out.read().decode("utf-8", errors="ignore")
+        return proc.returncode, out.read(MAX_CONVERTER_STDOUT).decode("utf-8", errors="ignore")
 
 
 def _convert_office(p: Path, to: str, folder: str) -> Path:

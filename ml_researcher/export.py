@@ -14,6 +14,7 @@ text; if that fails too, the "PDF" is a one-page note saying why. Clicking downl
 """
 import functools
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ from collections import OrderedDict
 from datetime import date
 from pathlib import Path
 
-from .render import to_streamlit_md
+from .render import no_images, to_streamlit_md
 
 log = logging.getLogger("ml_researcher.export")
 
@@ -61,16 +62,46 @@ def _font_vars() -> list:
     return out
 
 
+# Dangerous TeX control sequences that must never execute inside math mode (file I/O, shell escape,
+# catcode/macro redefinition, external image/Lua hooks).
+_DANGEROUS_TEX_CMD = re.compile(
+    r"\\(?:input|include|openin|openout|read|write|immediate|catcode|csname|endcsname|"
+    r"def|edef|gdef|xdef|let|futurelet|expandafter|directlua|latelua|luaexec|"
+    r"XeTeX[A-Za-z]*|special|usepackage|RequirePackage|documentclass|includegraphics|"
+    r"verbatiminput|lstinputlisting|pdffiledump|pdfobj|pdfximage|scantokens|"
+    r"every[a-z]+|outer|global|long|protected|toks|font|batchmode|nonstopmode|"
+    r"scrollmode|errorstopmode|newwrite|newread|closein|closeout|shipout|"
+    r"message|errmessage|show|tracing[a-z]*)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_MATH_SPAN = re.compile(r"(\$\$[\s\S]*?\$\$|\$(?!\s)(?:\\.|[^$\\\n])+(?<!\s)\$)")
+
+
+def _sanitize_math_latex(md: str) -> str:
+    """Strip dangerous TeX primitives inside `$...$` / `$$...$$` math spans before Pandoc runs."""
+    if "\\" not in md or "$" not in md:
+        return md
+
+    def _clean(m: re.Match) -> str:
+        return _DANGEROUS_TEX_CMD.sub(lambda cmd: cmd.group(0)[1:], m.group(0))
+
+    return _MATH_SPAN.sub(_clean, md)
+
+
 def _pandoc(md: str, title: str, out: Path, tmp: Path, math: bool) -> tuple[bool, str]:
     header = tmp / "header.tex"
     header.write_text(HEADER)
-    reader = "markdown-raw_tex-raw_attribute" + ("" if math else "-tex_math_dollars")
-    cmd = [PANDOC, "-f", reader, "-o", str(out), f"--pdf-engine={ENGINE}", "--sandbox",
-           "-H", str(header), "-M", f"title={title}", "-M", f"date={date.today():%d %B %Y}",
+    clean_title = re.sub(r"[\r\n\x00-\x1f]+", " ", str(title or "Residual")).strip()[:200] or "Residual"
+    reader = "markdown-raw_tex-raw_attribute-yaml_metadata_block-latex_macros" + ("" if math else "-tex_math_dollars")
+    cmd = [PANDOC, "-f", reader, "-o", str(out), f"--pdf-engine={ENGINE}",
+           "--pdf-engine-opt=-no-shell-escape", "--sandbox",
+           "-H", str(header), "-M", f"title={clean_title}", "-M", f"date={date.today():%d %B %Y}",
            "-V", "geometry:margin=2cm", "-V", "fontsize=11pt", "-V", "colorlinks=true",
            "-V", "linkcolor=blue", "-V", "urlcolor=blue", *_font_vars()]
+    # Paranoid TeX file-access limits: reads/writes confined to cwd (tmp), shell escape disabled
+    tex_env = {**os.environ, "openin_any": "p", "openout_any": "p", "shell_escape": "f"}
     try:
-        r = subprocess.run(cmd, input=md, capture_output=True, text=True, timeout=TIMEOUT, cwd=tmp)
+        r = subprocess.run(cmd, input=md, capture_output=True, text=True, timeout=TIMEOUT, cwd=tmp, env=tex_env)
     except subprocess.TimeoutExpired:
         return False, f"timed out after {TIMEOUT} s"
     ok = r.returncode == 0 and out.exists() and out.stat().st_size > 0
@@ -82,24 +113,40 @@ _pdf_cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
 _pdf_cache_lock = threading.Lock()
 
 
-_MD_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
+_MD_IMAGE = re.compile(r"!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(([^)\n]+)\)")
+_STAGED_OR_REMOTE_IMG = re.compile(
+    r"^!\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]\((?:gen_\d+\.png|https?://[^)\s]+)\)$"
+)
+
+
+def _extract_img_target(raw_dest: str) -> str:
+    """Extract the destination path/URL from an inline Markdown image `(dest "optional title")`."""
+    s = raw_dest.strip()
+    if s.startswith("<") and ">" in s:
+        return s[1:s.index(">")].strip()
+    return s.split(None, 1)[0] if s else ""
 
 
 def _stage_generated_images(md: str, tmp: Path) -> str:
     """Copy ONLY local image references that pass `imagegen._in_generated()` into `tmp` so pandoc `--sandbox`
-    embeds them safely. Arbitrary local paths outside GENERATED_DIR become plain alt text; remote http(s) images
-    stay remote so pandoc `--sandbox` turns them into alt text as before."""
+    embeds them safely. Arbitrary local paths (including titled inline images, reference-style images, and
+    symlinks/outside paths) are turned into plain alt text; remote http(s) images stay remote so pandoc
+    `--sandbox` turns them into alt text as before."""
     if "![" not in md:
         return md
     from .imagegen import _in_generated
     idx = 0
+    kept_tokens: dict[str, str] = {}
 
     def repl(m: re.Match) -> str:
         nonlocal idx
-        alt, target = m.group(1), m.group(2)
+        alt = m.group(1)
+        target = _extract_img_target(m.group(2))
         low = target.lower()
-        if low.startswith(("http://", "https://")):
-            return m.group(0)                    # pandoc --sandbox refuses remote fetch -> alt text
+        if low.startswith(("http://", "https://")) and not any(ch in target for ch in " \t\r\n"):
+            token = f"MLRIMGKEEPTOKEN{len(kept_tokens)}END"
+            kept_tokens[token] = f"![{alt}]({target})"
+            return token                         # pandoc --sandbox refuses remote fetch -> alt text
         if low.startswith(("data:", "javascript:", "file:")):
             return alt
         valid = _in_generated(target)
@@ -108,9 +155,17 @@ def _stage_generated_images(md: str, tmp: Path) -> str:
         staged = tmp / f"gen_{idx}.png"
         idx += 1
         shutil.copyfile(valid, staged)
-        return f"![{alt}]({staged.name})"
+        token = f"MLRIMGKEEPTOKEN{len(kept_tokens)}END"
+        kept_tokens[token] = f"![{alt}]({staged.name})"
+        return token
 
-    return _MD_IMAGE.sub(repl, md)
+    out = _MD_IMAGE.sub(repl, md)
+    # Any remaining `![` (reference-style images `![alt][id]`, shortcut refs, malformed inline syntax) is
+    # neutralized so Pandoc can never emit `\includegraphics` for an unverified path.
+    out = no_images(out)
+    for token, replacement in kept_tokens.items():
+        out = out.replace(token, replacement)
+    return out
 
 
 def _render_pdf(markdown: str, title: str) -> tuple[bytes, bool]:
@@ -121,8 +176,9 @@ def _render_pdf(markdown: str, title: str) -> tuple[bytes, bool]:
     with tempfile.TemporaryDirectory(prefix="mlr-pdf-") as d:
         tmp = Path(d)
         md = _stage_generated_images(md, tmp)
+        md_math = _sanitize_math_latex(md)
         out = tmp / "reply.pdf"
-        ok, err = _pandoc(md, title, out, tmp, math=True)
+        ok, err = _pandoc(md_math, title, out, tmp, math=True)
         if not ok:
             log.warning("pdf export failed, retrying without math: %s", err[-300:], extra={"json_fields": {
                 "event": "pdf_export_error", "stage": "math", "error": err[-1000:]}})

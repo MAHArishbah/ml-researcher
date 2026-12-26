@@ -296,3 +296,30 @@ def test_dark_light_theme_toggle_persists_and_switches_streamlit_config(tmp_path
 def test_images_never_render_in_the_app(text):
     assert "![" not in md(text) and "![" not in no_images(text)
     assert "![" in md(text, images=True)               # the PDF export stages the app's own illustrations itself
+
+
+def test_prompt_history_script_survives_dompurify_safe_for_xml():
+    """Prompts containing math like `F<d`, HTML tags, or `</script>` must never trigger DOMPurify's
+    SAFE_FOR_XML `/<[/\\w!]/` check (which otherwise deletes the entire <script> tag in Streamlit st.html)."""
+    import ast
+    import json
+    import re
+
+    src = (Path(__file__).resolve().parent.parent / "app_pages" / "researcher.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    ns: dict = {"json": json}
+    for node in tree.body:
+        is_fn = isinstance(node, ast.FunctionDef) and node.name == "_js_json"
+        is_js = isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "PROMPT_HISTORY_JS" for t in node.targets
+        )
+        if is_fn or is_js:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "researcher.py", "exec"), ns)
+
+    tricky = ["Why is F<d unable to resolve superposition?", "</script><img onerror=1>", "<!-- x & y > z -->"]
+    rendered = ns["PROMPT_HISTORY_JS"] % ns["_js_json"](tricky)
+    m = re.search(r"<script[^>]*>(.*?)</script>", rendered, re.S)
+    assert m is not None
+    # DOMPurify's SAFE_FOR_XML regex `ze = /<[/\w!]/g` strips any element whose textContent matches it
+    assert not re.search(r"<[/\w!]", m.group(1)), f"DOMPurify would strip script: {re.findall(r'<[/\\w!]', m.group(1))}"
+    assert json.loads(ns["_js_json"](tricky)) == tricky

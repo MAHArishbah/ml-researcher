@@ -8,7 +8,24 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).parent.parent / ".env")
+if os.getenv("ML_RESEARCHER_NO_DOTENV") != "1":
+    load_dotenv(Path(__file__).parent.parent / ".env")
+
+
+_SAFE_SUBPROCESS_ENV_KEYS = (
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP",
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ", "LD_LIBRARY_PATH",
+    "VIRTUAL_ENV", "PYTHONPATH", "SYSTEMROOT", "WINDIR",
+)
+
+
+def minimal_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Allow-listed environment for child processes (PDF/Office parsers, local git): passes runtime paths
+    and locale without leaking `.env` API keys, tokens, or cloud credentials."""
+    env = {k: os.environ[k] for k in _SAFE_SUBPROCESS_ENV_KEYS if k in os.environ}
+    if extra:
+        env.update(extra)
+    return env
 
 
 PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT", "")
@@ -170,6 +187,11 @@ def write_json(path: Path, data: dict, indent: int | None = None) -> None:
             tmp.unlink(missing_ok=True)
         raise
 
+
+# Single-user UI authentication (optional on localhost unless set; mandatory if bound beyond localhost)
+APP_PASSWORD_HASH = os.getenv("APP_PASSWORD_HASH", "").strip()
+AUTH_MAX_ATTEMPTS = max(1, int(os.getenv("AUTH_MAX_ATTEMPTS", "5")))
+AUTH_LOCKOUT_SECONDS = max(10, int(os.getenv("AUTH_LOCKOUT_SECONDS", "300")))
 
 SQLITE_TIMEOUT_S = 30.0          # wait up to 30 s for another process's write instead of "database is locked"
 

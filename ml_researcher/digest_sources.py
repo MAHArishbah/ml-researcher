@@ -112,11 +112,18 @@ def clean_text(raw: str, max_len: int) -> str:
     return s[:max_len]
 
 
+_UNSAFE_LINK_CHARS = frozenset("()<>[]\"'\\")
+
+
 def is_safe_item_link(url: str, allowed_hosts: Iterable[str]) -> bool:
-    """True only if `url` is https, has no whitespace/control chars, no dot segments, and its host is in
-    `allowed_hosts` (exact host or subdomain match)."""
+    """True only if `url` is https, <= 2048 chars, has no whitespace/control/zero-width/BiDi or Markdown-breakout
+    chars, no dot segments, and its host is in `allowed_hosts` (exact host or subdomain match)."""
     u = (url or "").strip()
-    if not u or any(ch.isspace() or ord(ch) < 32 for ch in u):
+    if not u or len(u) > 2048:
+        return False
+    if _CTRL_AND_ZW.search(u):
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or (127 <= ord(ch) <= 159) or ch in _UNSAFE_LINK_CHARS for ch in u):
         return False
     if not urlreader._host_allowed(u, allowed_hosts):
         return False

@@ -916,6 +916,18 @@ def _safe_db_url(item: dict) -> str:
     return url if digest_sources.is_safe_item_link(url, allowed) else ""
 
 
+_DANGEROUS_HTML_TAG = re.compile(
+    r"</?(?:script|iframe|img|svg|object|embed|style|a|link|meta|form|base)\b[^>]*>",
+    re.IGNORECASE,
+)
+
+
+def _clean_digest_prose(text: str, allowed_urls: list[str]) -> tuple[str, list]:
+    cleaned, removed = guards.filter_urls(text or "", allowed_urls)
+    cleaned = render.no_images(_DANGEROUS_HTML_TAG.sub("", cleaned))
+    return cleaned, removed
+
+
 def _render_digest_markdown(
     date_str: str,
     shortlist: list[dict],
@@ -925,7 +937,7 @@ def _render_digest_markdown(
     allowed_urls: list[str],
 ) -> str:
     """Assemble final Markdown deterministically from DB titles/links + URL-filtered model prose."""
-    clean_overview, _ = guards.filter_urls(overview or "", allowed_urls)
+    clean_overview, _ = _clean_digest_prose(overview or "", allowed_urls)
 
     lines = [f"# Nightly ML Digest — {date_str}", ""]
     if clean_overview:
@@ -954,7 +966,7 @@ def _render_digest_markdown(
             if it.get("tags"):
                 meta_parts.append(", ".join(render.plain(t) for t in it["tags"][:3]))
             raw_prose = prose_by_id.get(it["id"]) or it.get("why") or ""
-            clean_prose, removed = guards.filter_urls(raw_prose, allowed_urls)
+            clean_prose, removed = _clean_digest_prose(raw_prose, allowed_urls)
             if removed:
                 log.warning(
                     "digest scrubbed %d unverified link(s) from write-up",

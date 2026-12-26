@@ -3,10 +3,12 @@ import time
 
 import streamlit as st
 
+from app_pages.login import require_login
 from app_pages.shared import backend, list_threads
 from ml_researcher import study
 from ml_researcher.render import no_images, to_streamlit_md
 
+require_login()
 saver, graph = backend()
 conn = study.connect()
 

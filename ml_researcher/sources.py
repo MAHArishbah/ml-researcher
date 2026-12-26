@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import PurePath
 from urllib.parse import urlparse
 
-from .guards import filter_urls, find_urls, norm_url
+from .guards import find_urls, is_url_allowed, norm_url
 
 MIN_NAME = 5                         # ignore very short names ("a.py") that would match by accident
 PAPER_HOSTS = (
@@ -131,8 +131,7 @@ def build_turn_trace(
             for u in candidates or []:
                 if not isinstance(u, str) or not is_safe_http_url(u):
                     continue
-                _, removed = filter_urls(u, allowed)
-                if not removed and u not in out:
+                if is_url_allowed(u, allowed) and u not in out:
                     out.append(u)
             return out
 

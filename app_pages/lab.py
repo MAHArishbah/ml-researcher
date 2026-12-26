@@ -10,9 +10,11 @@ from urllib.parse import quote
 
 import streamlit as st
 
+from app_pages.login import require_login
 from ml_researcher import lab, lab_backlog, lab_sandbox, lab_targets, tools
 from ml_researcher.render import no_images, to_streamlit_md
 
+require_login()
 lab_conn = lab.connect()
 
 STATUS_BADGE = {

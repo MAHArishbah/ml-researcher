@@ -8,6 +8,7 @@ from pathlib import Path
 
 import streamlit as st
 
+from app_pages.login import render_sign_out_button, require_login
 from app_pages.shared import page_tab_title, theme_toggle
 from ml_researcher import pdfworker
 
@@ -17,6 +18,8 @@ LOGO_LIGHT = ASSETS_DIR / "residual_logo_light.svg"
 LOGO_ICON = ASSETS_DIR / "residual_icon.svg"
 
 pdfworker.use()                              # every page reads PDFs outside this process
+
+require_login()                              # blocks navigation, sidebar and data loading until signed in
 
 pg = st.navigation([
     st.Page("app_pages/researcher.py", title="Researcher", icon="🔬", default=True),
@@ -38,6 +41,7 @@ st.html("""<style>
 
 mode = theme_toggle()
 st.logo(str(LOGO_LIGHT if mode == "light" else LOGO_DARK), icon_image=str(LOGO_ICON), size="medium")
+render_sign_out_button()
 
 # Keep "Residual" visible in the main view on every page (both sidebar open and collapsed, light & dark themes).
 st.html(

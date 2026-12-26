@@ -45,21 +45,34 @@ LANG = {".py": "python", ".ipynb": "python", ".js": "javascript", ".jsx": "javas
         ".tsx": "typescript", ".sh": "shell", ".md": "markdown", ".yaml": "yaml", ".yml": "yaml", ".toml": "toml"}
 
 # ---------- secrets ----------
-_SECRET_FILE = re.compile(r"^\.env|\.(pem|key|p12|pfx|jks)$|^id_(rsa|ed25519|ecdsa)|^\.netrc$|"
-                          r"(credential|secret|service[_-]?account).*\.(json|ya?ml|txt)$", re.IGNORECASE)
+_SECRET_FILE = re.compile(
+    r"(?:^|[._-])env(?:\.|$)|\.(pem|key|p12|pfx|jks)$|^id_(rsa|ed25519|ecdsa)|^\.netrc$|"
+    r"(credential|secret|service[_-]?account)s?.*\.(json|ya?ml|toml|txt|ini|cfg|sh|py)$",
+    re.IGNORECASE,
+)
 _SECRETS = [
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+    re.compile(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+        r"(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+    ),
+    re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s:/@\"'<>]+:[^\s/@\"'<>]{4,}@[^\s/\"'<>]+", re.IGNORECASE),  # user:pass@host
     re.compile(r"AIza[0-9A-Za-z_\-]{30,}"),                              # Google API key
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{30,}"),
     re.compile(r"\bsk-(?:ant-|proj-)?[0-9A-Za-z_\-]{20,}"),                # OpenAI / Anthropic
+    re.compile(r"\bsk_(?:live|test)_[0-9A-Za-z]{16,}"),                    # Stripe
     re.compile(r"\bhf_[0-9A-Za-z]{30,}"),                                 # Hugging Face
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),                                  # AWS access key id
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),                          # AWS access key id / STS
+    re.compile(r"\b(?:glpat-[0-9A-Za-z_\-]{16,}|pypi-[0-9A-Za-z_\-]{20,}|npm_[0-9A-Za-z]{20,})"),
     re.compile(r"\bxox[abposr]-[0-9A-Za-z\-]{10,}"),                      # Slack
     re.compile(r"\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{5,}"),                 # JSON web token
-    re.compile(r"(?i)(?<=\bbearer )(?=[a-z._~+/=-]*\d)[\w.~+/=-]{20,}"),   # Authorization header
+    re.compile(r"(?i)(?<=\bbearer )(?=[a-z._~+/=-]*\d)[\w.~+/=-]{20,}"),   # Authorization Bearer header
+    re.compile(r"(?i)(?<=\bbasic )[A-Za-z0-9+/=]{16,}"),                   # Authorization Basic header
 ]
 _SECRET_NAME = r"[\w-]{0,40}(?:api[_-]?key|secret|token|passw(?:or)?d|pwd)[\w-]{0,40}"
-_ASSIGNED = re.compile(rf"(?i)\b({_SECRET_NAME})(['\"]?\]?\s*[:=]\s*)" r"(['\"])([^'\"\n]{6,})\3")
+_ASSIGNED = re.compile(
+    rf"(?i)\b({_SECRET_NAME})(['\"]?\]?\s*[:=]\s*)"
+    r"(\"\"\"|'''|['\"`])([^\n]{6,}?)\3"
+)
 # without quotes, as in YAML, .ini, shell and command lines: api_key: x, export API_KEY=x, --api-key x
 _BARE = re.compile(rf"(?i)(?<![\w-])(--|export[ \t]+)?({_SECRET_NAME})(['\"]?[ \t]*[:=][ \t]*|[ \t]+)"
                    r"([^\s<>{}()\[\]'\"`,;$=&*!][^\s<>{}()\[\]'\"`,;]{11,})(?=([ \t\r]*(?:#.*)?$)|[\s,;})'\"])", re.M)
@@ -71,16 +84,28 @@ _ATTRIBUTE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+|\w*(?:Tensor|Array)") 
 
 _SPECIAL_TOKEN = re.compile(r"(?i)(pad|eos|bos|unk|sep|cls|mask|start|end|special)_?tokens?$|token_?(id|ids|type)")
 _SECRET_VALUE = re.compile(r"(?=[^\s<>{}]*\d)(?=[^\s<>{}]*[A-Za-z])[^\s<>{}]{12,}")   # 12+ chars, letters+digits
+_QUOTED_SECRET_VALUE = re.compile(
+    r"(?:(?=[^\s<>{}]*\d)(?=[^\s<>{}]*[A-Za-z])[^\s<>{}]{8,}|[A-Za-z0-9_\-/+=]{16,}|[^\r\n<>{}]{16,})"
+)
 
 
 def is_secret_file(p: Path) -> bool:
     return bool(_SECRET_FILE.search(p.name))
 
 
-def _may_be_secret(name: str, value: str) -> bool:
+def _may_be_secret(name: str, value: str, *, quoted: bool = False) -> bool:
     """The name says secret and the value looks like one (not pad_token = "<eos>")."""
-    return bool(re.search(_SECRET_NAME, _TOKENIZER.sub("", name), re.I) and not _SPECIAL_TOKEN.search(name)
-                and _SECRET_VALUE.fullmatch(value) and not _URL.fullmatch(value))
+    if not (re.search(_SECRET_NAME, _TOKENIZER.sub("", name), re.I) and not _SPECIAL_TOKEN.search(name)):
+        return False
+    if _NOT_THE_SECRET.search(name) or _URL.fullmatch(value):
+        return False
+    if quoted:
+        if any(ch in value for ch in "<>{}") or value.strip().lower() in ("changeme", "your_api_key", "placeholder"):
+            return False
+        if " " in value and not re.search(r"passw(?:or)?d|pwd|secret", name, re.I):
+            return False
+        return bool(_QUOTED_SECRET_VALUE.fullmatch(value))
+    return bool(_SECRET_VALUE.fullmatch(value))
 
 
 def _bare_secret(m) -> bool:
@@ -93,23 +118,29 @@ def _bare_secret(m) -> bool:
         return False
     if prefix or (sep == "=" and name.isupper()):
         return True
+    if re.fullmatch(r"\w*(?:Tensor|Array)", value):
+        return False
+    if sep == ":" and rest_empty is not None:
+        return True
     if _ATTRIBUTE.fullmatch(value):
         return False
-    return (sep == ":" and rest_empty is not None) or len(re.findall(r"\d+", value)) >= 3
+    return len(re.findall(r"\d+", value)) >= 3
 
 
 def redact(text: str, keep_lines: bool = False) -> tuple[str, int]:
     """Replace secret-looking values with <redacted>. Returns (text, how many were replaced).
     keep_lines: a multi-line key leaves its line breaks behind, so later line numbers still match the file."""
     n = 0
-    for pat in _SECRETS:
+    for i, pat in enumerate(_SECRETS):
+        if i == 0 and "-----END " not in text:          # fast path avoids scanning files without PEM end markers
+            continue
         text, k = pat.subn(lambda m: "<redacted>" + "\n" * (m[0].count("\n") if keep_lines else 0), text)
         n += k
     hits = 0
 
     def assigned(m):
         nonlocal hits
-        if not _may_be_secret(m[1], m[4]):
+        if not _may_be_secret(m[1], m[4], quoted=True):
             return m[0]
         hits += 1
         return f"{m[1]}{m[2]}{m[3]}<redacted>{m[3]}"
@@ -223,19 +254,22 @@ def _python_units(src: str) -> list:
     return units
 
 
-def _notebook_units(raw: str) -> list:
-    """[(symbol, first cell number, text)] packing consecutive cells, outputs trimmed."""
+def _notebook_units(raw: str) -> tuple[list, int]:
+    """([(symbol, first cell number, text)], redacted_count) packing consecutive cells, redacting before trim."""
     cells = json.loads(raw).get("cells", [])
-    units, buf, first = [], [], 1
+    units, buf, first, total_redacted = [], [], 1, 0
     for n, cell in enumerate(cells, 1):
-        src = "".join(cell.get("source", []))
+        src, n_src = redact("".join(cell.get("source", [])))
+        total_redacted += n_src
         out = []
         for o in cell.get("outputs", []) if cell.get("cell_type") == "code" else []:
             text = o.get("text") or (o.get("data") or {}).get("text/plain") or ""
             out.append("".join(text) if isinstance(text, list) else str(text))
         block = src.strip()
         if out and "".join(out).strip():
-            block += "\n# output:\n" + "".join(out).strip()[:OUTPUT_CHARS]
+            red_out, n_out = redact("".join(out).strip())
+            total_redacted += n_out
+            block += "\n# output:\n" + red_out[:OUTPUT_CHARS]
         if not block:
             continue
         if buf and sum(len(b) for b in buf) + len(block) > CODE_CHUNK:
@@ -244,7 +278,7 @@ def _notebook_units(raw: str) -> list:
         buf.append(block[:CODE_CHUNK])
     if buf:
         units.append((f"cells {first}-{len(cells)}", first, "\n\n".join(buf)))
-    return units
+    return units, total_redacted
 
 
 def _block_units(src: str) -> list:
@@ -262,18 +296,27 @@ def _block_units(src: str) -> list:
 
 
 def pieces(p: Path) -> list:
-    """[(chunk text, metadata)] for one file, secrets redacted."""
+    """[(chunk text, metadata)] for one file, secrets redacted BEFORE chunking so multi-line secrets
+    (e.g. 4096-bit PEM private keys) can never evade redaction across chunk boundaries."""
     try:
         src = p.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return []
     ext = p.suffix.lower()
-    try:
-        units = (_python_units(src) if ext == ".py" else _notebook_units(src) if ext == ".ipynb"
-                 else _block_units(src))
-    except (SyntaxError, ValueError):                        # broken .py / notebook: plain blocks instead
-        units = _block_units(src)
-    rel, out, redacted = _rel(p), [], 0
+    redacted = 0
+    if ext == ".ipynb":
+        try:
+            units, redacted = _notebook_units(src)
+        except (SyntaxError, ValueError):
+            src, redacted = redact(src, keep_lines=True)
+            units = _block_units(src)
+    else:
+        src, redacted = redact(src, keep_lines=True)
+        try:
+            units = _python_units(src) if ext == ".py" else _block_units(src)
+        except (SyntaxError, ValueError):                    # broken .py: plain blocks instead
+            units = _block_units(src)
+    rel, out = _rel(p), []
     for symbol, line, code in units:
         for k, (part, first) in enumerate(_split_lines(code, line) if len(code) > CODE_CHUNK else [(code, line)]):
             if not part.strip():

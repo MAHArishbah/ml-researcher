@@ -4,7 +4,7 @@ description = "a small (~1.8M-param, 4-layer, CPU-trained) LLaMA-style char-leve
 
 editable_files = ["model.py"]
 harness = "train.py"
-harness_sha256 = "309f23aa396ba7bde36c0eb237d796e31ff8908b9060eb2b5bae271408c5665c"
+harness_sha256 = "b1b633f8f3a11ce386e11bd2cba0f815c213f8b71e78a12a3687deafaed7338b"
 
 data = "/mnt/e/AI_ML/Prac/NanoGpt/shakespeare_input.txt"
 data_env = "LAB_DATA_PATH"

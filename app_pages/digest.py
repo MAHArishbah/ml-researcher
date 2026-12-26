@@ -11,8 +11,10 @@ from datetime import UTC, datetime
 
 import streamlit as st
 
+from app_pages.login import require_login
 from ml_researcher import config, digest, digest_launcher, digest_sources, render, tools
 
+require_login()
 digest_conn = digest.connect()
 
 STATUS_BADGE = {

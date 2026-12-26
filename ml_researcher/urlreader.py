@@ -242,19 +242,32 @@ def _pdf_text(body: bytes) -> tuple[str, str]:
     return title, "\n\n".join(parts)
 
 
-def read(url: str) -> dict:
+def _accepts_kw(fn, name: str) -> bool:
+    import inspect
+    params = inspect.signature(fn).parameters
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _call_download(url: str, *, allowed_hosts=None, **kw):
+    if allowed_hosts is not None and _accepts_kw(_download, "allowed_hosts"):
+        kw["allowed_hosts"] = allowed_hosts
+    return _download(url, **kw)
+
+
+def read(url: str, *, allowed_hosts: set | list | tuple | frozenset | None = None) -> dict:
     """{'url', 'title', 'text', 'chars', 'truncated'}; raises ReadError when the page can't be read safely.
     For canonical https://arxiv.org/abs/<id> links, automatically reads the full paper via arxiv.org/html/<id>
-    with fallback to arxiv.org/pdf/<id>.pdf (still strictly pinned to arxiv.org via _download)."""
+    with fallback to arxiv.org/pdf/<id>.pdf (strictly pinned to arxiv.org on every hop)."""
     m = _ARXIV_ABS.match((url or "").strip())
     if m:
         arxiv_id = m[1]
+        arxiv_hosts = {"arxiv.org"} if allowed_hosts is None else set(allowed_hosts)
         try:
-            final, body, ctype = _download(f"https://arxiv.org/html/{arxiv_id}")
+            final, body, ctype = _call_download(f"https://arxiv.org/html/{arxiv_id}", allowed_hosts=arxiv_hosts)
         except ReadError:
-            final, body, ctype = _download(f"https://arxiv.org/pdf/{arxiv_id}.pdf")
+            final, body, ctype = _call_download(f"https://arxiv.org/pdf/{arxiv_id}.pdf", allowed_hosts=arxiv_hosts)
     else:
-        final, body, ctype = _download(url)
+        final, body, ctype = _call_download(url, allowed_hosts=allowed_hosts)
     title, text = _pdf_text(body) if ctype == "application/pdf" else _html_text(body)
     text = text.strip()
     if not text:

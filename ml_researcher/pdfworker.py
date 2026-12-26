@@ -79,7 +79,13 @@ def _send(pipe, message) -> None:
     pipe.flush()
 
 
+MAX_IPC_HEADER_BYTES = 16 * 1024 * 1024      # 16 MiB JSON metadata cap
+MAX_IPC_BLOB_BYTES = 64 * 1024 * 1024        # 64 MiB binary blob cap
+
+
 def _read(pipe, n: int) -> bytes:
+    if not isinstance(n, int) or n < 0 or n > MAX_IPC_BLOB_BYTES:
+        raise EOFError
     data = pipe.read(n)
     if len(data) != n:
         raise EOFError
@@ -87,7 +93,10 @@ def _read(pipe, n: int) -> bytes:
 
 
 def _receive(pipe):
-    head = _read(pipe, struct.unpack("<Q", _read(pipe, 8))[0])
+    head_len = struct.unpack("<Q", _read(pipe, 8))[0]
+    if head_len > MAX_IPC_HEADER_BYTES:
+        raise EOFError
+    head = _read(pipe, head_len)
 
     def unpack(d):                           # called in the order the objects end, which is the order of the blobs
         if "$path" in d:
@@ -101,11 +110,12 @@ class _Helper:
     def __init__(self):
         theirs, ours = os.pipe()             # nothing is ever written to it; our end closes however the app ends
         self.alive = os.fdopen(ours, "wb", 0)
+        child_env = config.minimal_subprocess_env({"ML_RESEARCHER_NO_DOTENV": "1", "LOG_TO_GCP": "false"})
         try:
             self.proc = subprocess.Popen([sys.executable, "-m", "ml_researcher.pdfworker",
                                           str(IDLE_SECONDS), str(PAGE_SECONDS), str(theirs)],
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=[theirs],
-                                         cwd=Path(__file__).resolve().parent.parent)
+                                         cwd=Path(__file__).resolve().parent.parent, env=child_env)
         except OSError:
             self.alive.close()
             raise

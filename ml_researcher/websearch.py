@@ -133,9 +133,13 @@ def _openreview_note(url: str) -> dict | None:
         return None
 
 
-def _read_venue(url: str) -> tuple[str, str] | None:
-    """Safely read an allow-listed ML venue page via urlreader (DNS-pinned HTTPS + redirect host re-check).
-    Returns (verified_final_url, formatted_entry) or None if reading fails or redirects off-allowlist."""
+_REDIRECT_REJECTED = "__redirect_rejected__"
+
+
+def _read_venue(url: str) -> tuple[str, str] | str | None:
+    """Safely read an allow-listed ML venue page via urlreader (DNS-pinned HTTPS + per-hop allowed_hosts check).
+    Returns (verified_final_url, formatted_entry), _REDIRECT_REJECTED if an off-allowlist redirect occurred,
+    or None on transient read errors."""
     if not _allowed(url, VENUE_READ_DOMAINS) or not _has_nonroot_path(url):
         return None
     if _host(url) == "huggingface.co" and not urlparse(url).path.startswith("/papers/"):
@@ -145,14 +149,26 @@ def _read_venue(url: str) -> tuple[str, str] | None:
             log.warning("suspicious text in OpenReview note %s", note["url"])
         return note["url"], note["summary"]
     try:
-        page = urlreader.read(url)
+        if urlreader._accepts_kw(urlreader.read, "allowed_hosts"):
+            page = urlreader.read(url, allowed_hosts=VENUE_READ_DOMAINS)
+        else:
+            page = urlreader.read(url)
+    except urlreader.ReadError as e:
+        if "not in allowed hosts" in str(e).lower():
+            log.warning("dropped web venue redirect leaving allow-list: %s (%s)", url, e)
+            return _REDIRECT_REJECTED
+        return None
     except Exception:
         return None
     final_url = page["url"]
-    # Post-redirect defense: final URL must STILL be on VENUE_READ_DOMAINS with a non-root path
-    if not _allowed(final_url, VENUE_READ_DOMAINS) or not _has_nonroot_path(final_url):
+    # Post-redirect defense: final URL must STILL be on VENUE_READ_DOMAINS with a non-root path & HF /papers/ rule
+    if (
+        not _allowed(final_url, VENUE_READ_DOMAINS)
+        or not _has_nonroot_path(final_url)
+        or (_host(final_url) == "huggingface.co" and not urlparse(final_url).path.startswith("/papers/"))
+    ):
         log.warning("dropped web venue redirect leaving allow-list: %s -> %s", url, final_url)
-        return None
+        return _REDIRECT_REJECTED
     excerpt = re.sub(r"\s+", " ", page["text"]).strip()[:1200]
     if suspicious(excerpt):
         log.warning("suspicious phrases in web venue %s", final_url)
@@ -195,14 +211,20 @@ def search(topic: str) -> tuple[str, list, dict]:
 
     to_read = [u for u in links if _allowed(u, VENUE_READ_DOMAINS)][:MAX_VENUE_READS]
     read_map: dict[str, tuple[str, str]] = {}
+    rejected_redirects: set[str] = set()
     if to_read:
         with ThreadPoolExecutor(min(3, len(to_read))) as ex:
             for orig, res in zip(to_read, ex.map(_read_venue, to_read), strict=True):
-                if res is not None:
+                if res == _REDIRECT_REJECTED:
+                    rejected_redirects.add(orig)
+                    dropped.append(_host(orig) or "redirect_rejected")
+                elif res is not None:
                     read_map[orig] = res
 
     venue_verified = 0
     for u in links:
+        if u in rejected_redirects:
+            continue
         if u in read_map:
             final_u, formatted = read_map[u]
             parts.append(formatted)

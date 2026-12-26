@@ -5,7 +5,7 @@ import json
 import re
 import time
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 import lxml.etree
 import requests
@@ -588,9 +588,7 @@ def youtube_search(query: str, max_results: int = 5) -> dict:
 
 
 def _is_youtube_https(url: str) -> bool:
-    parts = urlparse(url or "")
-    host = (parts.hostname or "").lower()
-    return parts.scheme == "https" and (host == "youtube.com" or host.endswith(".youtube.com"))
+    return urlreader._host_allowed(url or "", {"youtube.com"})
 
 
 def _extract_caption_track_url(watch_html: str) -> str | None:
@@ -703,11 +701,15 @@ def _fetch_transcript_via_api(vid: str) -> list[tuple[int, str]]:
 
 
 def _fetch_transcript_via_scraper(vid: str) -> tuple[list[tuple[int, str]], str | None]:
-    _, watch_bytes, _ = urlreader._download(f"https://www.youtube.com/watch?v={vid}")
+    _, watch_bytes, _ = urlreader._call_download(
+        f"https://www.youtube.com/watch?v={vid}", allowed_hosts={"youtube.com"}
+    )
     track_url = _extract_caption_track_url(watch_bytes.decode("utf-8", errors="ignore"))
     if not track_url or not _is_youtube_https(track_url):
         return [], "No public English captions available for this video."
-    _, xml_bytes, _ = urlreader._download(track_url, extra_types=urlreader.XML_TYPES)   # served as text/xml
+    _, xml_bytes, _ = urlreader._call_download(
+        track_url, extra_types=urlreader.XML_TYPES, allowed_hosts={"youtube.com"}
+    )
     return _parse_timedtext_xml(xml_bytes), None
 
 

@@ -23,14 +23,17 @@ MAX_FSIZE_BYTES = 64 * 1024 * 1024   # 64 MiB cap on any file written inside the
 
 def _apply_limits(max_mem_mb: int, threads: int) -> None:
     torch.set_num_threads(max(1, threads))
-    for lim, value in (
+    limits = [
         (resource.RLIMIT_AS, int(max_mem_mb) * 1024 * 1024),
         (resource.RLIMIT_FSIZE, MAX_FSIZE_BYTES),
-    ):
+    ]
+    if hasattr(resource, "RLIMIT_NPROC"):
+        limits.append((resource.RLIMIT_NPROC, 64))
+    for lim, value in limits:
         try:
             _soft, hard = resource.getrlimit(lim)
-            if hard == resource.RLIM_INFINITY or value <= hard:
-                resource.setrlimit(lim, (value, hard))
+            eff = value if hard == resource.RLIM_INFINITY else min(value, hard)
+            resource.setrlimit(lim, (eff, eff))
         except (OSError, ValueError):
             pass
 

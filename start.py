@@ -57,8 +57,40 @@ def options(args: list[str]) -> list[str]:
     return ["--theme.base", theme, *args]
 
 
+def _requested_address(args: list[str]) -> str:
+    """Resolve the server address from CLI args or STREAMLIT_SERVER_ADDRESS (defaults to localhost)."""
+    import os
+    addr = os.getenv("STREAMLIT_SERVER_ADDRESS", "")
+    for i, arg in enumerate(args):
+        if arg.startswith("--server.address="):
+            addr = arg.split("=", 1)[1]
+        elif arg == "--server.address" and i + 1 < len(args):
+            addr = args[i + 1]
+    return addr or "localhost"
+
+
+def check_network_auth(args: list[str]) -> None:
+    """Refuse to bind beyond localhost unless a valid APP_PASSWORD_HASH is configured in .env."""
+    from ml_researcher import auth
+    addr = _requested_address(args)
+    state = auth.auth_state(addr)
+    if state == "misconfigured":
+        if auth.configured_hash():
+            msg = (
+                "Error: APP_PASSWORD_HASH in .env is invalid. "
+                "Regenerate it with: python -m ml_researcher.auth set-password"
+            )
+        else:
+            msg = (
+                f"Error: refusing to bind Residual to non-loopback address '{addr}' without login protection.\n"
+                "Run `python -m ml_researcher.auth set-password`, add APP_PASSWORD_HASH to .env, and retry."
+            )
+        raise SystemExit(msg)
+
+
 if __name__ == "__main__":
     from streamlit.web.cli import main
+    check_network_auth(sys.argv[1:])
     sys.argv = ["streamlit", "run", str(UI), *options(sys.argv[1:])]
     threading.Thread(target=load_first_page, daemon=True).start()
     main()

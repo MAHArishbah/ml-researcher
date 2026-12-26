@@ -118,12 +118,22 @@ def validate_document(blob: bytes, ext: str) -> None:
             raise ValueError(f"not a readable PDF ({type(e).__name__})") from e
     elif ext == "docx":
         try:
+            readers.check_ooxml_zip(blob)
             docx.Document(io.BytesIO(blob))
+        except ValueError as e:
+            if any(k in str(e).lower() for k in ("bomb", "limit", "too many entries", "invalid entry")):
+                raise
+            raise ValueError(f"not a readable Word .docx file ({type(e).__name__})") from e
         except Exception as e:
             raise ValueError(f"not a readable Word .docx file ({type(e).__name__})") from e
     elif ext == "pptx":
         try:
+            readers.check_ooxml_zip(blob)
             pptx.Presentation(io.BytesIO(blob))
+        except ValueError as e:
+            if any(k in str(e).lower() for k in ("bomb", "limit", "too many entries", "invalid entry")):
+                raise
+            raise ValueError(f"not a readable PowerPoint .pptx file ({type(e).__name__})") from e
         except Exception as e:
             raise ValueError(f"not a readable PowerPoint .pptx file ({type(e).__name__})") from e
     elif ext == "doc":
@@ -198,7 +208,7 @@ def _normalize_item(item: dict | str | Path) -> tuple[Path, str, str]:
     if isinstance(item, dict):
         p = Path(item["path"])
         name = safe_filename(item.get("name") or p.name)
-        ext = (item.get("ext") or p.suffix.lstrip(".")).lower()
+        ext = p.suffix.lower().lstrip(".")           # derive ext strictly from disk path, never caller metadata
         return p, name, ext
     p = Path(item)
     return p, safe_filename(p.name), p.suffix.lower().lstrip(".")
@@ -206,9 +216,16 @@ def _normalize_item(item: dict | str | Path) -> tuple[Path, str, str]:
 
 def extract_document(item: dict | str | Path, max_vision_pages: int | None = CHAT_VISION_MAX_PAGES) -> str:
     """Extract structured text from a saved or local PDF/Word/PowerPoint file, cached by SHA-256."""
+    from . import codeindex
     path, name, ext = _normalize_item(item)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"document is not a regular file: {name}")
+    if codeindex.is_secret_file(path) or codeindex.is_secret_file(Path(name)):
+        raise ValueError(f"refused secret file '{name}'")
     if ext not in DOC_TYPES:
         raise ValueError(f"unsupported document type '.{ext}' for {name}")
+    if path.stat().st_size > MAX_DOC_BYTES:
+        raise ValueError(f"file is too large (limit {MAX_DOC_BYTES // (1024 * 1024)} MB)")
     blob = path.read_bytes()
     validate_document(blob, ext)
     key = hashlib.sha256(blob).hexdigest()
@@ -223,7 +240,7 @@ def extract_document(item: dict | str | Path, max_vision_pages: int | None = CHA
         raise pdfworker.HelperDied(f"'{name}': {e}") from e         # a turn or an agent can have several files
     formatted = []
     for sec, body in sections:
-        body = body.strip()
+        body = codeindex.redact(body)[0].strip()
         if not body:
             continue
         if sec and not body.startswith(f"[Section: {sec}]"):
@@ -667,16 +684,16 @@ def prepare_document_block(
 
 
 def _cached_or_disk_text(meta: dict) -> str:
-    """Recover full extracted text for an attached file from DOC_CACHE (by sha) or disk if still present."""
+    """Recover full extracted text for an attached file from DOC_CACHE (by sha) or disk if still inside DOC_DIR."""
     sha = meta.get("sha") if isinstance(meta, dict) else None
     if sha:
         with _cache_lock:
             if (hit := _cache_get(sha)) is not None:
                 return hit
     p_str = meta.get("path") if isinstance(meta, dict) else str(meta or "")
-    if p_str and Path(p_str).is_file():
+    if p_str and (valid := _in_doc_dir(p_str)) is not None:
         with contextlib.suppress(Exception):
-            return extract_document(meta)
+            return extract_document({**meta, "path": str(valid)} if isinstance(meta, dict) else valid)
     return ""
 
 
@@ -726,9 +743,8 @@ def select_pdf_page_images(files: list, query: str = "", max_pages: int = 2) -> 
     for meta in files:
         if len(blocks) >= max_pages or not isinstance(meta, dict):
             break
-        path = Path(meta.get("path", ""))
-        ext = (meta.get("ext") or path.suffix.lstrip(".")).lower()
-        if ext != "pdf" or not path.is_file():
+        path = _in_doc_dir(meta.get("path", ""))
+        if path is None or path.suffix.lower() != ".pdf":
             continue
         try:
             total = readers.pdf_page_count(path)
@@ -764,29 +780,47 @@ def select_pdf_page_images(files: list, query: str = "", max_pages: int = 2) -> 
 
 
 def promote_to_notes(file_meta: dict, notes_dir: Path | None = None, store=None) -> dict:
-    """Copy an attached document into `<DOCS_DIR>/Imported` and upsert its sections into the Notes vector store."""
+    """Copy an attached document inside DOC_DIR into `<DOCS_DIR>/Imported` and upsert into the Notes vector store."""
     if not isinstance(file_meta, dict) or not file_meta.get("path"):
         raise ValueError("missing document path")
-    src = Path(file_meta["path"])
-    if not src.is_file():
-        raise ValueError(f"file is no longer on disk: {file_meta.get('name', src.name)}")
+    src = _in_doc_dir(file_meta["path"])
+    if src is None:
+        raise ValueError(f"file is no longer on disk: {file_meta.get('name', Path(str(file_meta['path'])).name)}")
     name = safe_filename(file_meta.get("name") or src.name)
-    suffix = Path(name).suffix.lower()
+    suffix = src.suffix.lower()
     if suffix not in readers.EXTS:
         raise ValueError(
             f"only note formats ({', '.join(sorted(readers.EXTS))}) can be added to the Notes index"
         )
+    if Path(name).suffix.lower() != suffix:
+        name = f"{Path(name).stem}{suffix}"
+    if src.stat().st_size > MAX_DOC_BYTES:
+        raise ValueError(f"file is too large (limit {MAX_DOC_BYTES // (1024 * 1024)} MB)")
     blob = src.read_bytes()
+    validate_document(blob, suffix.lstrip("."))
     sha = hashlib.sha256(blob).hexdigest()
     target_dir = Path(notes_dir or DOCS_DIR) / "Imported"
     target_dir.mkdir(parents=True, exist_ok=True)
     dest = target_dir / name
+    if dest.is_symlink():
+        raise ValueError(f"refused symlink destination: {dest.name}")
     if dest.exists():
         existing_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
         if existing_sha != sha:
             dest = target_dir / f"{Path(name).stem}_{sha[:8]}{suffix}"
+            if dest.is_symlink():
+                raise ValueError(f"refused symlink destination: {dest.name}")
     if new := not dest.exists():
-        dest.write_bytes(blob)
+        import tempfile
+        fd, tmp_name = tempfile.mkstemp(dir=target_dir, prefix=".import_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(blob)
+            os.replace(tmp_name, dest)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
     if store is None:
         from . import vectordb as store
     try:
@@ -801,13 +835,18 @@ def promote_to_notes(file_meta: dict, notes_dir: Path | None = None, store=None)
 
 
 def _in_doc_dir(path: str | Path) -> Path | None:
-    """Resolved path only if it lives directly inside DOC_DIR; never touches user files outside DOC_DIR."""
-    try:
-        p = Path(path).resolve()
-        root = DOC_DIR.resolve()
-    except OSError:
+    """Resolved regular file path directly inside DOC_DIR; never touches symlinks or files outside DOC_DIR."""
+    if not path:
         return None
-    return p if p.parent == root and p.is_file() else None
+    try:
+        raw = Path(path)
+        if ".." in raw.parts or raw.is_symlink():
+            return None
+        p = raw.resolve()
+        root = DOC_DIR.resolve()
+        return p if p.parent == root and not p.is_symlink() and p.is_file() else None
+    except (OSError, ValueError):
+        return None
 
 
 def delete_doc_uploads(paths) -> int:
@@ -833,4 +872,4 @@ def delete_doc_uploads(paths) -> int:
 
 
 def all_doc_uploads() -> list[Path]:
-    return sorted(DOC_DIR.glob("*")) if DOC_DIR.exists() else []
+    return sorted(p for p in DOC_DIR.glob("*") if not p.is_symlink() and p.is_file()) if DOC_DIR.exists() else []

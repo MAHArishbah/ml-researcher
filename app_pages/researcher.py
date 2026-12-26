@@ -1,11 +1,14 @@
 """Researcher page (registered in ui.py): the chat with the research agent."""
 import contextlib
+import functools
 import gc
 import importlib
 import inspect
 import json
 import logging
+import os
 import queue
+import stat
 import threading
 import time
 from pathlib import Path
@@ -14,6 +17,7 @@ import streamlit as st
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from app_pages.login import require_login
 from app_pages.module_check import remember_loaded_modules
 from app_pages.shared import backend, list_threads
 from ml_researcher import (
@@ -37,8 +41,9 @@ from ml_researcher.llm import text_of
 from ml_researcher.logging_config import setup_logging
 from ml_researcher.render import FOUND_SOURCES_CSS, found_line, no_images, to_streamlit_md
 from ml_researcher.runner import REPLY_NODES, TurnCancelled, run_turn
-from ml_researcher.vision import save_upload
+from ml_researcher.vision import _in_uploads, save_upload
 
+require_login()
 setup_logging(app="ui")
 
 STEP_LABELS = {
@@ -264,6 +269,18 @@ def copy_button(text: str, key: str, reply_no: int | None = None, generated_imag
         st.code(text, language="markdown", wrap_lines=True)
 
 
+def _js_json(obj) -> str:
+    """Serialize JSON safely for an inline <script> passed through Streamlit's DOMPurify sanitizer.
+    DOMPurify's SAFE_FOR_XML check deletes any <script> whose text matches `/<[/\\w!]/` (e.g. math like `F<d`
+    or `<tag>`), so escape `<`, `>`, and `&` as JS Unicode escapes."""
+    return (
+        json.dumps(obj)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
 # ↑ / ↓ in the chat box step through this conversation's earlier prompts (like a terminal). ↑ only acts with the
 # caret on the first line and ↓ on the last, so multi-line editing still works; ↓ past the newest restores the draft.
 PROMPT_HISTORY_JS = """
@@ -275,7 +292,9 @@ PROMPT_HISTORY_JS = """
   if (w.__historyHooked) return;
   w.__historyHooked = true;
   const setValue = (box, text) => {
+    const prev = box.value;
     Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype, "value").set.call(box, text);
+    if (box._valueTracker) box._valueTracker.setValue(prev);
     box.dispatchEvent(new w.Event("input", {bubbles: true}));
     box.setSelectionRange(text.length, text.length);
   };
@@ -284,7 +303,7 @@ PROMPT_HISTORY_JS = """
     if (!box.matches || !box.matches('[data-testid="stChatInputTextArea"]')) return;
     if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
     if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return;
-    const hist = w.__promptHistory, v = box.value;
+    const hist = w.__promptHistory || [], v = box.value;
     if (e.key === "ArrowUp") {
       if (v.slice(0, box.selectionStart).includes("\\n") || w.__historyIndex === 0 || !hist.length) return;
       if (w.__historyIndex === hist.length) w.__historyDraft = v;
@@ -425,15 +444,75 @@ def indexed_names() -> dict:
     return sources.name_index(paths)
 
 
+@functools.lru_cache(maxsize=32)
+def _resolve_root(root_str: str) -> Path | None:
+    """Resolve an allowed root directory once (avoids repeated WSL /mnt/* lstat walks on every render)."""
+    try:
+        return Path(root_str).resolve()
+    except (OSError, ValueError):
+        return None
+
+
+def _allowed_roots_key(*, allow_uploads: bool = False) -> tuple[str, ...]:
+    roots = [str(app_config.DOCS_DIR), *(str(d) for d in app_config.CODE_DIRS)]
+    if allow_uploads:
+        roots.append(str(attachments.DOC_DIR))
+    return tuple(roots)
+
+
+def _safe_local_file(path: str | Path, *, allow_uploads: bool = False) -> Path | None:
+    """Resolve a local file path ONLY if it is a regular non-symlink file inside DOCS_DIR, CODE_DIRS
+    (or attachments.DOC_DIR when allow_uploads=True) and is not a secret file."""
+    if not path:
+        return None
+    try:
+        raw = Path(path)
+        if ".." in raw.parts:
+            return None
+        from ml_researcher import codeindex
+        if codeindex.is_secret_file(raw):
+            return None
+        # Single lstat rejects missing files, directories, and direct symlinks before doing a full resolve().
+        st_info = os.lstat(raw)
+        if stat.S_ISLNK(st_info.st_mode) or not stat.S_ISREG(st_info.st_mode):
+            return None
+        resolved = raw.resolve()
+        if codeindex.is_secret_file(resolved):
+            return None
+        for root_str in _allowed_roots_key(allow_uploads=allow_uploads):
+            root_resolved = _resolve_root(root_str)
+            if root_resolved is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    if resolved.is_relative_to(root_resolved):
+                        return resolved
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_safe_local_file(path: str, roots_key: tuple[str, ...]) -> str | None:
+    """Cached render-time availability check for Sources panels (avoids hundreds of slow /mnt/* syscalls per rerun).
+    Actual file reads in `_download` and `pdf_preview_dialog` always re-verify via uncached `_safe_local_file`."""
+    _ = roots_key
+    p = _safe_local_file(path, allow_uploads=False)
+    return str(p) if p is not None else None
+
+
 def _download(path: str):
-    return lambda: Path(path).read_bytes()
+    def _read() -> bytes:
+        safe = _safe_local_file(path, allow_uploads=False)
+        if safe is None:
+            raise FileNotFoundError("File is outside allowed Notes/Code folders or unavailable.")
+        return safe.read_bytes()
+    return _read
 
 
 @st.dialog("📄 PDF Page Preview", width="large")
 def pdf_preview_dialog(path: str, initial_page: int = 1):
     """Inline PyMuPDF page viewer + extracted page text/tables so users can inspect equations without downloading."""
-    p = Path(path)
-    if not p.is_file() or p.suffix.lower() != ".pdf":
+    p = _safe_local_file(path, allow_uploads=True)
+    if p is None or p.suffix.lower() != ".pdf":
         st.warning("This PDF file is no longer available on disk.")
         return
     try:
@@ -459,6 +538,7 @@ def _promote_doc_button(file_meta: dict, btn_key: str):
             with st.spinner("Indexing into Notes…"):
                 res = attachments.promote_to_notes(file_meta)
             indexed_names.clear()
+            _cached_safe_local_file.clear()
             st.session_state.memory_note = (
                 f"Saved **{res['name']}** to your Notes library and indexed {res['chunks']} chunks."
             )
@@ -520,13 +600,15 @@ def sources_panel(message, key: str):
 
                 if local_entries:
                     st.caption(f"**Your Notes & Code** ({len(local_entries)})")
+                    roots_key = _allowed_roots_key(allow_uploads=False)
                     for f_no, (name, paths) in enumerate(local_entries):
                         for p_no, path in enumerate(paths):
                             p_obj = Path(path)
-                            exists = p_obj.is_file()
+                            safe_str = _cached_safe_local_file(str(path), roots_key)
+                            exists = safe_str is not None
                             file_hits = sources.passages(hits, [path])
                             first_page = next((int(h["page"]) for h in file_hits if h.get("page")), 1)
-                            is_pdf = p_obj.suffix.lower() == ".pdf"
+                            is_pdf = bool(safe_str and safe_str.lower().endswith(".pdf"))
                             cols = st.columns([5, 1, 1] if (is_pdf and exists) else [5, 1])
                             cols[0].markdown(no_images(f"**{name}**"))
                             cols[0].caption(no_images(p_obj.parent))
@@ -559,8 +641,8 @@ def sources_panel(message, key: str):
                     st.caption(f"**Attached Files** ({len(attached_docs)})")
                     for a_no, f in enumerate(attached_docs):
                         p_str = f.get("path", "")
-                        p_obj = Path(p_str) if p_str else None
-                        exists = bool(p_obj and p_obj.is_file())
+                        p_obj = attachments._in_doc_dir(p_str) if p_str else None
+                        exists = p_obj is not None
                         cov = f" — {f['coverage']}" if f.get("coverage") else ""
                         cols = st.columns([4, 1, 1])
                         cols[0].markdown(no_images(f"📄 **{f['name']}**{cov}"))
@@ -676,23 +758,26 @@ def user_bubble(m, key_prefix: str = "ub"):
     if not imgs and not docs:
         return
     if imgs:
-        shown = [p for p in imgs if Path(p).exists()]
+        shown = [str(vp) for p in imgs if (vp := _in_uploads(p)) is not None]
         if shown:
             st.image(shown, width=320)
         if len(shown) < len(imgs):
             st.caption("(an attached image is no longer on disk)")
     if docs:
         st.caption(_file_badges(docs))
-        live_docs = [(idx, f) for idx, f in enumerate(docs)
-                     if isinstance(f, dict) and f.get("path") and Path(f["path"]).is_file()]
-        for idx, f in live_docs:
-            ext = Path(f["path"]).suffix.lower()
+        live_docs = [
+            (idx, f, vp)
+            for idx, f in enumerate(docs)
+            if isinstance(f, dict) and f.get("path") and (vp := attachments._in_doc_dir(f["path"])) is not None
+        ]
+        for idx, f, vp in live_docs:
+            ext = vp.suffix.lower()
             if ext == ".pdf" or ext in readers.EXTS:
                 c1, c2, _ = st.columns([1.3, 1.6, 5])
                 if ext == ".pdf" and c1.button(
                     no_images(f"👁 Preview {f.get('name', 'PDF')[:22]}"), key=f"{key_prefix}_pdf_{idx}", type="tertiary"
                 ):
-                    pdf_preview_dialog(f["path"], 1)
+                    pdf_preview_dialog(str(vp), 1)
                 if ext in readers.EXTS:
                     with c2:
                         _promote_doc_button(f, f"{key_prefix}_prom_{idx}")
@@ -875,9 +960,9 @@ elif gaps:
         if gaps[-1] == len(messages) - 1:
             extra_last = getattr(messages[-1], "additional_kwargs", None) or {}
             last = extra_last.get("typed", text_of(messages[-1]))
-            last_imgs = [p for p in extra_last.get("images") or [] if Path(p).exists()]
+            last_imgs = [str(vp) for p in extra_last.get("images") or [] if (vp := _in_uploads(p)) is not None]
             last_docs = [f for f in extra_last.get("files") or []
-                         if isinstance(f, dict) and Path(f.get("path", "")).exists()]
+                         if isinstance(f, dict) and attachments._in_doc_dir(f.get("path", "")) is not None]
         with saver.lock:
             conversations.remove_messages(graph, config, gaps)
             conversations.prune(saver.conn, [st.session_state.thread])
@@ -913,7 +998,7 @@ if (restore := st.session_state.pop("restore_prompt", None)) is not None:
 
 past_prompts = [(m.additional_kwargs or {}).get("typed", text_of(m))     # typed text, not image transcripts
                 for m in messages if isinstance(m, HumanMessage)]
-st.html(PROMPT_HISTORY_JS % json.dumps(past_prompts).replace("</", "<\\/"), unsafe_allow_javascript=True)
+st.html(PROMPT_HISTORY_JS % _js_json(past_prompts), unsafe_allow_javascript=True)
 
 def chat_turn(prompt: str, images: list, files: list, token: object, check_math: bool = False):
     """Run one turn in a worker thread, streaming its steps and reply; undo it if it fails or is stopped."""
@@ -1003,10 +1088,10 @@ def chat_turn(prompt: str, images: list, files: list, token: object, check_math:
 # Attachments from a stopped/failed turn wait in pending_images / pending_files and go with the next question.
 st.session_state.setdefault("cam_n", 0)
 st.session_state.setdefault("picker_n", 0)
-st.session_state.pending_images = [p for p in st.session_state.get("pending_images", [])
-                                   if Path(p).exists()]      # its file may have been deleted with a conversation
+st.session_state.pending_images = [str(vp) for p in st.session_state.get("pending_images", [])
+                                   if (vp := _in_uploads(p)) is not None]      # deleted with a conversation
 st.session_state.pending_files = [f for f in st.session_state.get("pending_files", [])
-                                  if isinstance(f, dict) and Path(f.get("path", "")).exists()]
+                                  if isinstance(f, dict) and attachments._in_doc_dir(f.get("path", "")) is not None]
 if bad := st.session_state.pop("image_error", None):
     st.error(no_images(f"Not attached: {bad}"))
 cam_col, math_col, _ = st.columns([1.4, 2.2, 6.4], vertical_alignment="center")

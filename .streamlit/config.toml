@@ -1,4 +1,5 @@
 [server]
-# The app has no login, so only this computer can open it. To open it from another device on a network you trust:
+# Bound to this computer by default. To open Residual from another device on a trusted network,
+# first set APP_PASSWORD_HASH in .env (`python -m ml_researcher.auth set-password`), then run:
 #   python start.py --server.address 0.0.0.0
 address = "localhost"

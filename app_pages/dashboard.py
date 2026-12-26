@@ -8,8 +8,11 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+from app_pages.login import require_login
 from ml_researcher import log_data
 from ml_researcher.config import DASHBOARD_TZ
+
+require_login()
 
 RANGES = {"Last 24 hours": pd.Timedelta(hours=24), "Last 7 days": pd.Timedelta(days=7), "All": None}
 STATUS_COLORS = alt.Scale(domain=["ok", "degraded", "error", "unfinished"],
